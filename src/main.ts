@@ -15,6 +15,11 @@ import {
   openActiveTaskView,
 } from "./adapters/active-task-view";
 import {
+  AGENT_DECK_VIEW_TYPE,
+  createAgentDeckViewFactory,
+  openAgentDeckView,
+} from "./adapters/agent-deck-view";
+import {
   ExecutionCommandRegistry,
   V2JournalCommandRegistry,
 } from "./adapters/commands";
@@ -43,7 +48,14 @@ import {
   type SourceTaskReference,
 } from "./adapters/source-navigation";
 import { copyTaskMarkdownLink } from "./adapters/task-link";
+import { MAX_PRIMARY_AGENTS, normalizePrimaryAgents } from "./agent-deck/collectors/builtin-registry";
+import { createDesktopHostPort } from "./agent-deck/host/desktop-bridge";
+import type { LocalHostPort } from "./agent-deck/host/host-port";
+import { createMobileNoopHostPort } from "./agent-deck/host/mobile-noop-host";
+import { AgentDeckRuntime } from "./agent-deck/runtime/agent-deck-runtime";
+import { syncSessionToJournal } from "./agent-deck/runtime/auto-logger";
 import { calendarDayBounds, type LogicalDate } from "./core/day";
+import type { DeduplicatedSession } from "./core/dedup";
 import type { EpochInterval } from "./core/history";
 import {
   createIdlePomodoroState,
@@ -55,6 +67,9 @@ import {
 } from "./core/pomo-rail";
 import type { ReviewClock } from "./core/review";
 import type {
+  AgentProviderId,
+  CustomAcpProviderEntry,
+  InnerTrackSpan,
   JournalDocument,
   JournalTaskNode,
   PomodoroBoundTask,
@@ -337,6 +352,10 @@ export default class SpiralDayPlugin extends Plugin {
   #v2Settings: V2SettingsStore | undefined;
   #v2TextPort: ObsidianJournalTextPort | undefined;
   #v2JournalDoc: JournalDocument | undefined;
+  #hostPort: LocalHostPort | undefined;
+  #agentDeckRuntime: AgentDeckRuntime | undefined;
+  #agentDeckUnsubscribe: Unsubscribe | undefined;
+  #agentDeckRibbon: HTMLElement | undefined;
   #pomodoroState: PomodoroReservationState = createIdlePomodoroState();
   #pomodoroTimer: ReturnType<typeof setInterval> | undefined;
   readonly #v2Listeners = new Set<() => void>();
@@ -453,6 +472,45 @@ export default class SpiralDayPlugin extends Plugin {
     this.#v2Settings = new V2SettingsStore();
     this.#v2TextPort = new ObsidianJournalTextPort(this, editorResolver.editorForPath);
     this.#pomodoroState = createIdlePomodoroState();
+    this.#hostPort =
+      typeof globalThis !== "undefined" && "process" in globalThis
+        ? createDesktopHostPort()
+        : createMobileNoopHostPort();
+    this.#agentDeckRuntime = new AgentDeckRuntime({
+      host: this.#hostPort,
+      getSettings: () => this.#v2Settings!.settings,
+      now: () => this.#requireClock().now(),
+      minutesOfDay: (epochMs) => {
+        const parts = zonedTimeParts(epochMs, this.#requireClock().timeZone());
+        return parts.hour * 60 + parts.minute;
+      },
+    });
+    this.#agentDeckUnsubscribe = this.#agentDeckRuntime.subscribe((snap) => {
+      if (this.#stopping) return;
+      this.#emitV2();
+      if (this.#v2Settings?.settings.passiveAutoLogEnabled && snap.todaySessions.length > 0) {
+        void this.#syncPassiveSessionsToDaily(snap.todaySessions).catch((error) =>
+          this.#reportError(error),
+        );
+      }
+    });
+    this.registerView(AGENT_DECK_VIEW_TYPE, createAgentDeckViewFactory({
+      runtime: this.#agentDeckRuntime,
+      getSettings: () => this.#v2Settings!.settings,
+      locale: () => this.#requireMessages().locale,
+      subscribeLocale: (listener) => this.#requireMessages().subscribe(listener),
+      onOrganizeLayout: () => this.#organizeCurrentJournalLayout(),
+      onArchiveCompleted: () => this.#archiveCompletedAiFromToday(),
+      onJumpToDoing: () => this.#jumpToDoingTask(),
+      onSelectSession: (session) => this.#openSessionTarget(session),
+      onOpenWorkspaceFolder: async (workspacePath) => {
+        await this.#hostPort?.openExternalPath(workspacePath);
+      },
+      onTogglePrimaryAgent: (provider) => this.#togglePrimaryAgent(provider),
+      onAddCustomAcp: (config) => this.#addCustomAcpProvider(config),
+      onTogglePassiveAutoLog: (enabled) => this.#setPassiveAutoLog(enabled),
+      onSelectHistoryDate: (dateKey) => this.#openPlannerForDateKey(dateKey),
+    }));
     this.registerView(PLANNER_VIEW_TYPE, createPlannerViewFactory({
       runtime: this.#projectionRuntime,
       defaultLogicalDate: () => logicalDateAt(this.#requireClock()),
@@ -526,6 +584,13 @@ export default class SpiralDayPlugin extends Plugin {
           .catch((error) => this.#reportError(error));
       },
     );
+    this.#agentDeckRibbon = this.addRibbonIcon(
+      "bot",
+      this.#requireMessages().t("planner", "v2.cmdOpenAgentDeck"),
+      () => {
+        void openAgentDeckView(this.app).catch((error) => this.#reportError(error));
+      },
+    );
     this.addSettingTab(new SpiralDaySettingTab({
       app: this.app,
       plugin: this,
@@ -541,6 +606,14 @@ export default class SpiralDayPlugin extends Plugin {
       planSnapshot: () => this.#planSnapshot,
       subscribePlan: (listener) => this.#subscribePlan(listener),
       hostDailyNote: () => this.#hostDailyNote,
+      v2: {
+        settings: () => this.#v2Settings!.settings,
+        update: async (patch) => {
+          const updated = await this.#v2Settings!.update(patch);
+          this.#emitV2();
+          return updated;
+        },
+      },
       onError: (error) => this.#reportError(error),
     }));
     registerExecutionEditorMenu({
@@ -571,9 +644,22 @@ export default class SpiralDayPlugin extends Plugin {
       archiveCompletedAi: () => this.#archiveCompletedAiFromToday(),
       togglePomodoro: () => this.#togglePomodoroCommand(),
       confirmReviewTask: () => this.#confirmActiveReviewTask(),
+      openAgentDeck: async () => {
+        await openAgentDeckView(this.app);
+      },
+      scanAgentSessions: () => this.#scanAgentSessionsCommand(),
+      togglePassiveAutoLog: () => this.#setPassiveAutoLog(!(this.#v2Settings?.settings.passiveAutoLogEnabled ?? false)),
       onError: (error) => this.#reportError(error),
     });
     this.#v2Commands.start();
+
+    if (typeof this.app.workspace.onLayoutReady === "function") {
+      this.app.workspace.onLayoutReady(() => {
+        if (!this.#stopping && this.#v2Settings?.settings.agentDeckEnabled) {
+          this.#agentDeckRuntime?.scheduleLazyStart(1_200, 30_000);
+        }
+      });
+    }
 
     if (this.#pluginData.data.settings.executionEnabled) {
       await this.#activateExecution(true);
@@ -586,6 +672,9 @@ export default class SpiralDayPlugin extends Plugin {
     if (this.#stopping) return;
     this.#stopping = true;
     this.#clearPomodoroTimer();
+    this.#agentDeckUnsubscribe?.();
+    this.#agentDeckUnsubscribe = undefined;
+    this.#agentDeckRuntime?.dispose();
     this.#executionEntry?.stop();
     this.#commands?.stop();
     this.#v2Commands?.stop();
@@ -866,6 +955,9 @@ export default class SpiralDayPlugin extends Plugin {
     const title = this.#requireMessages().t("planner", "ribbon.openPlanner");
     this.#plannerRibbon?.setAttribute("aria-label", title);
     this.#plannerRibbon?.setAttribute("title", title);
+    const deckTitle = this.#requireMessages().t("planner", "v2.cmdOpenAgentDeck");
+    this.#agentDeckRibbon?.setAttribute("aria-label", deckTitle);
+    this.#agentDeckRibbon?.setAttribute("title", deckTitle);
     this.#commands?.refresh();
     this.#v2Commands?.refresh();
   }
@@ -1131,6 +1223,9 @@ export default class SpiralDayPlugin extends Plugin {
     readonly archiveCompletedAi: string;
     readonly togglePomodoro: string;
     readonly confirmReviewTask: string;
+    readonly openAgentDeck: string;
+    readonly scanAgentSessions: string;
+    readonly togglePassiveAutoLog: string;
   } {
     const messages = this.#requireMessages();
     return {
@@ -1138,6 +1233,9 @@ export default class SpiralDayPlugin extends Plugin {
       archiveCompletedAi: messages.t("planner", "v2.cmdArchiveCompletedAi"),
       togglePomodoro: messages.t("planner", "v2.cmdTogglePomodoro"),
       confirmReviewTask: messages.t("planner", "v2.cmdConfirmReviewTask"),
+      openAgentDeck: messages.t("planner", "v2.cmdOpenAgentDeck"),
+      scanAgentSessions: messages.t("planner", "v2.cmdScanAgentSessions"),
+      togglePassiveAutoLog: messages.t("planner", "v2.cmdTogglePassiveAutoLog"),
     };
   }
 
@@ -1173,9 +1271,19 @@ export default class SpiralDayPlugin extends Plugin {
     const pluginData = this.#pluginData;
     const v2Settings = this.#v2Settings?.settings;
     if (!doc || !clock || !pluginData || !v2Settings) return undefined;
+    const journalSpans = extractInnerTrackSpansFromJournal(doc);
+    const liveSpans = this.#agentDeckRuntime?.snapshot.innerTrackSpans ?? [];
+    const seenSessionIds = new Set(journalSpans.map((s) => s.sessionId));
+    const mergedSpans: InnerTrackSpan[] = [...journalSpans];
+    for (const span of liveSpans) {
+      if (!seenSessionIds.has(span.sessionId)) {
+        seenSessionIds.add(span.sessionId);
+        mergedSpans.push(span);
+      }
+    }
     return Object.freeze({
       journal: doc,
-      innerTracks: extractInnerTrackSpansFromJournal(doc),
+      innerTracks: Object.freeze(mergedSpans),
       pomodoroState: this.#pomodoroState,
       nowEpochMs: clock.now(),
       defaultDurationMinutes: pluginData.data.settings.defaultDurationMinutes,
@@ -1501,8 +1609,121 @@ export default class SpiralDayPlugin extends Plugin {
     await this.#refreshV2Journal();
   }
 
+  async #scanAgentSessionsCommand(): Promise<void> {
+    if (!this.#agentDeckRuntime) return;
+    const snap = await this.#agentDeckRuntime.scanNow();
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticeAgentScanComplete", {
+        count: snap.allSessions.length,
+      }),
+      4_000,
+    );
+  }
+
+  async #setPassiveAutoLog(enabled: boolean): Promise<void> {
+    if (!this.#v2Settings) return;
+    await this.#v2Settings.update({ passiveAutoLogEnabled: enabled });
+    new Notice(
+      this.#requireMessages().t(
+        "planner",
+        enabled ? "v2.noticePassiveAutoLogOn" : "v2.noticePassiveAutoLogOff",
+      ),
+      4_000,
+    );
+    this.#emitV2();
+  }
+
+  async #togglePrimaryAgent(provider: AgentProviderId): Promise<void> {
+    if (!this.#v2Settings) return;
+    const current = [...this.#v2Settings.settings.primaryAgents];
+    const idx = current.indexOf(provider);
+    if (idx >= 0) {
+      current.splice(idx, 1);
+    } else {
+      if (current.length >= MAX_PRIMARY_AGENTS) current.shift();
+      current.push(provider);
+    }
+    await this.#v2Settings.update({ primaryAgents: normalizePrimaryAgents(current) });
+    await this.#agentDeckRuntime?.scanNow();
+  }
+
+  async #addCustomAcpProvider(config: CustomAcpProviderEntry): Promise<void> {
+    if (!this.#v2Settings) return;
+    const next = [
+      ...this.#v2Settings.settings.customAcpProviders.filter((c) => c.id !== config.id),
+      config,
+    ];
+    await this.#v2Settings.update({ customAcpProviders: next });
+    await this.#agentDeckRuntime?.scanNow();
+  }
+
+  async #jumpToDoingTask(): Promise<void> {
+    const path = this.#primaryPath();
+    if (!path) return;
+    const doc = this.#v2JournalDoc;
+    const doingTask = doc?.tasks.find(
+      (t) => t.status === "DOING" || t.status === "DELEGATED" || t.status === "NEEDOK?",
+    );
+    const doingSection = doc?.sections.find((s) => s.heading.includes("正在做"));
+    const targetLine = doingTask?.lineNumber ?? doingSection?.startLine ?? 0;
+    await this.#requireNavigator().openLine(path, targetLine);
+  }
+
+  async #openSessionTarget(session: DeduplicatedSession): Promise<void> {
+    const path = session.boundNotePath ?? this.#primaryPath();
+    if (!path) return;
+    const doc = this.#v2JournalDoc;
+    const matched = doc?.tasks.find(
+      (t) =>
+        (session.boundBlockId && t.blockId === session.boundBlockId)
+        || t.sessionLinks.some((link) => link.sessionId === session.sessionId),
+    );
+    if (matched) {
+      await this.#requireNavigator().openLine(path, matched.lineNumber);
+      return;
+    }
+    await this.#requireNavigator().openPrimary(path);
+  }
+
+  async #openPlannerForDateKey(dateKey: string): Promise<void> {
+    const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(dateKey);
+    if (!match) return;
+    await openPlannerView(this.app, {
+      year: Number.parseInt(match[1]!, 10),
+      month: Number.parseInt(match[2]!, 10),
+      day: Number.parseInt(match[3]!, 10),
+    });
+  }
+
+  async #syncPassiveSessionsToDaily(sessions: readonly DeduplicatedSession[]): Promise<void> {
+    const path = this.#primaryPath();
+    if (!path || !this.#v2Queue || !this.#v2TextPort || !this.#v2Settings || !this.#clock) return;
+    const settings = this.#v2Settings.settings;
+    const tz = this.#clock.timeZone();
+    for (const session of sessions) {
+      if (this.#stopping) return;
+      await syncSessionToJournal(this.#v2Queue, this.#v2TextPort, path, session, {
+        verbosity: settings.recordVerbosity,
+        timingWriteStyle: settings.timingWriteStyle,
+        maxInlineReplyChars: settings.maxInlineReplyChars,
+        longReplyFolder: settings.longReplyFolder,
+        unboundInsertHeading: settings.unboundInsertHeading,
+        minutesOfDayFromEpoch: (epochMs) => {
+          const parts = zonedTimeParts(epochMs, tz);
+          return parts.hour * 60 + parts.minute;
+        },
+      });
+    }
+    await this.#refreshV2Journal();
+  }
+
   async #shutdown(): Promise<void> {
     this.#clearPomodoroTimer();
+    this.#agentDeckUnsubscribe?.();
+    this.#agentDeckUnsubscribe = undefined;
+    this.#agentDeckRuntime?.dispose();
+    this.#agentDeckRuntime = undefined;
+    this.#hostPort = undefined;
     this.#v2Commands?.stop();
     this.#v2Commands = undefined;
     this.#v2Listeners.clear();

@@ -412,6 +412,17 @@ function makeBanner(packageJson, ledger, notices) {
   return `/*!\n${legalText}\n*/`;
 }
 
+const DESKTOP_BRIDGE_SOURCE = "src/agent-deck/host/desktop-bridge.ts";
+
+const allowedDesktopBridgeNodeModules = new Set([
+  "node:fs",
+  "node:fs/promises",
+  "node:path",
+  "node:os",
+  "node:child_process",
+  "node:sqlite",
+]);
+
 const allowedHostExternals = new Set([
   "obsidian",
   "@codemirror/autocomplete",
@@ -428,11 +439,32 @@ const allowedHostExternals = new Set([
 ]);
 
 function validateRuntimeImports(result) {
+  for (const [inputPath, input] of Object.entries(result.metafile?.inputs ?? {})) {
+    const normalizedInput = inputPath.replaceAll("\\", "/");
+    for (const imported of input.imports ?? []) {
+      if (!imported.external || imported.path === "<runtime>" || imported.path.startsWith(".")) continue;
+      if (allowedHostExternals.has(imported.path)) continue;
+      if (allowedDesktopBridgeNodeModules.has(imported.path)) {
+        if (normalizedInput !== DESKTOP_BRIDGE_SOURCE) {
+          fail(`${normalizedInput}: Node builtin ${imported.path} is restricted strictly to ${DESKTOP_BRIDGE_SOURCE}`);
+        }
+        continue;
+      }
+      fail(`${normalizedInput}: runtime import ${imported.path} is not an allowed Obsidian host external`);
+    }
+  }
   for (const [outputPath, output] of Object.entries(result.metafile?.outputs ?? {})) {
     for (const imported of output.imports ?? []) {
-      if (imported.external && !allowedHostExternals.has(imported.path)) {
-        fail(`${outputPath}: runtime import ${imported.path} is not an allowed Obsidian host external`);
+      if (!imported.external) continue;
+      if (allowedHostExternals.has(imported.path)) continue;
+      if (allowedDesktopBridgeNodeModules.has(imported.path)) {
+        // When inputs metadata is absent (e.g. synthetic policy check), require exact bridge path.
+        if (!result.metafile?.inputs && outputPath.replaceAll("\\", "/") !== DESKTOP_BRIDGE_SOURCE) {
+          fail(`${outputPath}: Node builtin ${imported.path} is restricted strictly to ${DESKTOP_BRIDGE_SOURCE}`);
+        }
+        continue;
       }
+      fail(`${outputPath}: runtime import ${imported.path} is not an allowed Obsidian host external`);
     }
   }
 }
@@ -448,7 +480,7 @@ async function createProductionBundle() {
     bundle: true,
     charset: "utf8",
     entryPoints: ["src/main.ts"],
-    external: [...allowedHostExternals],
+    external: [...allowedHostExternals, ...allowedDesktopBridgeNodeModules],
     format: "cjs",
     legalComments: "none",
     logLevel: "silent",
@@ -499,7 +531,7 @@ function scanBundle(bundleBytes) {
     fail("main.js is missing the minifier-preserved Spiral Day banner");
   }
   for (const match of bundle.matchAll(/\brequire\(["']([^"']+)["']\)/g)) {
-    if (!allowedHostExternals.has(match[1])) {
+    if (!allowedHostExternals.has(match[1]) && !allowedDesktopBridgeNodeModules.has(match[1])) {
       fail(`main.js contains non-host runtime import ${match[1]}`);
     }
   }
@@ -614,25 +646,39 @@ function runProvenanceNegativeTests(knownNotices) {
 }
 
 function runRuntimeImportPolicyTests() {
-  const resultFor = (path) => ({
+  const resultFor = (importPath, sourcePath = "src/main.ts") => ({
     metafile: {
+      inputs: {
+        [sourcePath]: { imports: [{ external: true, kind: "import-statement", path: importPath }] },
+      },
       outputs: {
-        "src/main.ts": { imports: [{ external: true, kind: "import-statement", path }] },
+        "main.js": { imports: [{ external: true, kind: "import-statement", path: importPath }] },
       },
     },
   });
 
   validateRuntimeImports(resultFor("obsidian"));
+  for (const scoped of allowedDesktopBridgeNodeModules) {
+    validateRuntimeImports(resultFor(scoped, DESKTOP_BRIDGE_SOURCE));
+    assert.throws(
+      () => validateRuntimeImports(resultFor(scoped, "src/main.ts")),
+      /restricted strictly to src\/agent-deck\/host\/desktop-bridge\.ts/,
+    );
+  }
   assert.throws(
     () => validateRuntimeImports(resultFor("http")),
     /runtime import http is not an allowed/,
   );
   assert.throws(
-    () => validateRuntimeImports(resultFor("node:http")),
+    () => validateRuntimeImports(resultFor("node:http", DESKTOP_BRIDGE_SOURCE)),
     /runtime import node:http is not an allowed/,
   );
   assert.throws(
-    () => validateRuntimeImports(resultFor("electron")),
+    () => validateRuntimeImports(resultFor("node:net", DESKTOP_BRIDGE_SOURCE)),
+    /runtime import node:net is not an allowed/,
+  );
+  assert.throws(
+    () => validateRuntimeImports(resultFor("electron", DESKTOP_BRIDGE_SOURCE)),
     /runtime import electron is not an allowed/,
   );
 }
@@ -641,6 +687,53 @@ async function createLifecycleBundle() {
   const hostPlugin = {
     name: "foundation-host-stub",
     setup(build) {
+      build.onResolve({ filter: /^node:(fs|fs\/promises|path|os|child_process|sqlite)$/ }, (args) => ({
+        path: args.path,
+        namespace: "foundation-node-stub",
+      }));
+      build.onLoad({ filter: /.*/, namespace: "foundation-node-stub" }, (args) => {
+        if (args.path === "node:path") {
+          return {
+            contents: `
+              export const sep = "/";
+              export function join(...parts) { return parts.filter(Boolean).join("/").replace(/\\/+/g, "/"); }
+              export function resolve(...parts) { return join(...parts); }
+              export function dirname(p) { const i = p.lastIndexOf("/"); return i <= 0 ? "/" : p.slice(0, i); }
+              export function basename(p) { const i = p.lastIndexOf("/"); return i < 0 ? p : p.slice(i + 1); }
+              export function extname(p) { const b = basename(p); const i = b.lastIndexOf("."); return i <= 0 ? "" : b.slice(i); }
+              export default { sep, join, resolve, dirname, basename, extname };
+            `,
+            loader: "js",
+          };
+        }
+        if (args.path === "node:os") {
+          return {
+            contents: `
+              export function homedir() { return "/sandbox-home"; }
+              export function platform() { return "darwin"; }
+              export default { homedir, platform };
+            `,
+            loader: "js",
+          };
+        }
+        return {
+          contents: `
+            const touch = () => { globalThis.__foundationState.markdownReads += 1; throw new Error("Node IO forbidden during onload"); };
+            export const existsSync = touch;
+            export const stat = touch;
+            export const readFile = touch;
+            export const open = touch;
+            export const writeFile = touch;
+            export const rename = touch;
+            export const mkdir = touch;
+            export const readdir = touch;
+            export const spawn = touch;
+            export class DatabaseSync { constructor() { touch(); } }
+            export default { existsSync, stat, readFile, open, writeFile, rename, mkdir, readdir, spawn, DatabaseSync };
+          `,
+          loader: "js",
+        };
+      });
       build.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "foundation" }));
       build.onLoad({ filter: /.*/, namespace: "foundation" }, () => ({
         contents: `

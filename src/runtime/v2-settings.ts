@@ -1,4 +1,9 @@
+import { validateCustomAcpConfig } from "../agent-deck/collectors/acp-collector";
+import { normalizePrimaryAgents } from "../agent-deck/collectors/builtin-registry";
+import { normalizeProviderId } from "../core/grammar-v2";
 import type {
+  AgentProviderId,
+  CustomAcpProviderEntry,
   RecordViewMode,
   SchedulePresetId,
   TimingWriteStyle,
@@ -18,6 +23,12 @@ export const DEFAULT_V2_SETTINGS: Readonly<V2Settings> = Object.freeze({
   archiveNotePath: "AI 任务归档.md",
   agentDeckEnabled: true,
   passiveAutoLogEnabled: false,
+  primaryAgents: Object.freeze(["claude", "codex"] as const),
+  customAcpProviders: Object.freeze([]),
+  maxInlineReplyChars: 1_200,
+  longReplyFolder: "Agent Deck/长回复",
+  unboundInsertHeading: "### 正在做",
+  historyWindowDays: 7,
   defaultRecordView: "outline",
   recordVerbosity: "standard",
   dreamingEnabled: false,
@@ -134,6 +145,50 @@ export function validateV2Settings(raw: unknown): V2SettingsValidationResult {
     markRepaired();
   }
 
+  let primaryAgents: readonly AgentProviderId[] = DEFAULT_V2_SETTINGS.primaryAgents;
+  if (raw.primaryAgents !== undefined) {
+    if (Array.isArray(raw.primaryAgents)) {
+      const normalized = normalizePrimaryAgents(
+        raw.primaryAgents
+          .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+          .map((entry) => normalizeProviderId(entry)),
+      );
+      if (normalized.length !== raw.primaryAgents.length) markRepaired();
+      primaryAgents = normalized;
+    } else {
+      markRepaired();
+    }
+  }
+
+  let customAcpProviders: readonly CustomAcpProviderEntry[] = DEFAULT_V2_SETTINGS.customAcpProviders;
+  if (raw.customAcpProviders !== undefined) {
+    if (Array.isArray(raw.customAcpProviders)) {
+      const valid: CustomAcpProviderEntry[] = [];
+      const seen = new Set<string>();
+      for (const item of raw.customAcpProviders) {
+        const parsed = validateCustomAcpConfig(item);
+        if (!parsed || seen.has(parsed.id)) {
+          markRepaired();
+          continue;
+        }
+        seen.add(parsed.id);
+        valid.push(parsed);
+      }
+      customAcpProviders = Object.freeze(valid);
+    } else {
+      markRepaired();
+    }
+  }
+
+  let historyWindowDays: 7 | 30 | 120 = DEFAULT_V2_SETTINGS.historyWindowDays;
+  if (raw.historyWindowDays !== undefined) {
+    if (raw.historyWindowDays === 7 || raw.historyWindowDays === 30 || raw.historyWindowDays === 120) {
+      historyWindowDays = raw.historyWindowDays;
+    } else {
+      markRepaired();
+    }
+  }
+
   const settings: V2Settings = Object.freeze({
     schemaVersion: 1,
     journalModeEnabled: readBool(raw, "journalModeEnabled", DEFAULT_V2_SETTINGS.journalModeEnabled, markRepaired),
@@ -160,6 +215,24 @@ export function validateV2Settings(raw: unknown): V2SettingsValidationResult {
     archiveNotePath: readNonEmptyString(raw, "archiveNotePath", DEFAULT_V2_SETTINGS.archiveNotePath, markRepaired),
     agentDeckEnabled: readBool(raw, "agentDeckEnabled", DEFAULT_V2_SETTINGS.agentDeckEnabled, markRepaired),
     passiveAutoLogEnabled: readBool(raw, "passiveAutoLogEnabled", DEFAULT_V2_SETTINGS.passiveAutoLogEnabled, markRepaired),
+    primaryAgents,
+    customAcpProviders,
+    maxInlineReplyChars: readIntRange(
+      raw,
+      "maxInlineReplyChars",
+      200,
+      20_000,
+      DEFAULT_V2_SETTINGS.maxInlineReplyChars,
+      markRepaired,
+    ),
+    longReplyFolder: readNonEmptyString(raw, "longReplyFolder", DEFAULT_V2_SETTINGS.longReplyFolder, markRepaired),
+    unboundInsertHeading: readNonEmptyString(
+      raw,
+      "unboundInsertHeading",
+      DEFAULT_V2_SETTINGS.unboundInsertHeading,
+      markRepaired,
+    ),
+    historyWindowDays,
     defaultRecordView: readEnum(raw, "defaultRecordView", RECORD_VIEWS, DEFAULT_V2_SETTINGS.defaultRecordView, markRepaired),
     recordVerbosity: readEnum(raw, "recordVerbosity", VERBOSITIES, DEFAULT_V2_SETTINGS.recordVerbosity, markRepaired),
     dreamingEnabled: readBool(raw, "dreamingEnabled", DEFAULT_V2_SETTINGS.dreamingEnabled, markRepaired),

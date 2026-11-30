@@ -277,6 +277,16 @@ export interface DayCutoffConfig {
 
 export type TimingWriteStyle = "child-block" | "inline-prefix";
 
+export interface CustomAcpProviderEntry {
+  readonly id: `acp:${string}`;
+  readonly displayName: string;
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly sessionDir?: string;
+  readonly sshHost?: string;
+  readonly enabled: boolean;
+}
+
 export interface V2Settings {
   readonly schemaVersion: 1;
   readonly journalModeEnabled: boolean;
@@ -290,6 +300,12 @@ export interface V2Settings {
   readonly archiveNotePath: string;
   readonly agentDeckEnabled: boolean;
   readonly passiveAutoLogEnabled: boolean;
+  readonly primaryAgents: readonly AgentProviderId[];
+  readonly customAcpProviders: readonly CustomAcpProviderEntry[];
+  readonly maxInlineReplyChars: number;
+  readonly longReplyFolder: string;
+  readonly unboundInsertHeading: string;
+  readonly historyWindowDays: 7 | 30 | 120;
   readonly defaultRecordView: RecordViewMode;
   readonly recordVerbosity: "concise" | "standard" | "detailed";
   readonly dreamingEnabled: boolean;

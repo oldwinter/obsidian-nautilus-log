@@ -1,0 +1,794 @@
+import type { AgentProviderId, SessionStatus, TokenUsage } from "../../../core/v2-types";
+import type { LocalHostPort } from "../../host/host-port";
+import type {
+  AgentCollector,
+  CollectedRound,
+  CollectedSession,
+  CollectedToolCall,
+  CollectorScanOptions,
+  CollectorScanResult,
+  ProviderCatalogEntry,
+} from "../collector-types";
+import { readAllJsonlRecordsIncremental } from "../jsonl-cursor";
+import { readSqliteRowsSafe, type SqliteCandidateQuery } from "../sqlite-reader";
+
+const RUNNING_THRESHOLD_MS = 3 * 60_000;
+
+export function asString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+export function asNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+export function asEpochMs(value: unknown): number | undefined {
+  const num = asNumber(value);
+  if (num !== undefined) {
+    // Heuristic: epoch seconds (< 1e11) vs epoch milliseconds
+    return num > 0 && num < 100_000_000_000 ? Math.round(num * 1_000) : Math.round(num);
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+export function asRecord(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Readonly<Record<string, unknown>>)
+    : undefined;
+}
+
+export function summarizeText(raw: string, maxChars = 72): string {
+  const oneLine = raw.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= maxChars) return oneLine;
+  return `${oneLine.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+export function projectNameFromPath(workspacePath?: string): string | undefined {
+  if (!workspacePath) return undefined;
+  const cleaned = workspacePath.replaceAll("\\", "/").replace(/\/+$/, "");
+  const segments = cleaned.split("/").filter(Boolean);
+  return segments[segments.length - 1];
+}
+
+export function normalizeSessionStatus(
+  rawStatus: unknown,
+  lastActiveAtEpochMs: number,
+  nowEpochMs: number,
+  hasPendingQuestion = false,
+): SessionStatus {
+  const lower = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
+  if (lower === "error" || lower === "failed") return "error";
+  if (
+    hasPendingQuestion
+    || lower === "waiting"
+    || lower === "waiting-reply"
+    || lower === "waiting_reply"
+    || lower === "needs_approval"
+    || lower === "needok"
+    || lower === "pending_input"
+  ) {
+    return "waiting-reply";
+  }
+  if (lower === "unclaimed") return "unclaimed";
+  if (lower === "completed" || lower === "done" || lower === "idle" || lower === "finished") {
+    return "completed";
+  }
+  if (lower === "running" || lower === "active" || lower === "in_progress") {
+    return nowEpochMs - lastActiveAtEpochMs <= RUNNING_THRESHOLD_MS * 2 ? "running" : "completed";
+  }
+  return nowEpochMs - lastActiveAtEpochMs <= RUNNING_THRESHOLD_MS ? "running" : "completed";
+}
+
+export function extractTextContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item === "string") {
+        parts.push(item);
+      } else {
+        const rec = asRecord(item);
+        const txt = asString(rec?.text) ?? asString(rec?.content) ?? asString(rec?.value);
+        if (txt) parts.push(txt);
+      }
+    }
+    return parts.join("\n").trim();
+  }
+  const rec = asRecord(content);
+  return asString(rec?.text) ?? asString(rec?.content) ?? "";
+}
+
+export function extractTokenUsageFromRecord(record: Readonly<Record<string, unknown>>): TokenUsage {
+  const usageObj = asRecord(record.usage) ?? asRecord(asRecord(record.message)?.usage) ?? record;
+  const inputTokens =
+    asNumber(usageObj.input_tokens)
+    ?? asNumber(usageObj.inputTokens)
+    ?? asNumber(usageObj.prompt_tokens)
+    ?? asNumber(usageObj.promptTokens);
+  const outputTokens =
+    asNumber(usageObj.output_tokens)
+    ?? asNumber(usageObj.outputTokens)
+    ?? asNumber(usageObj.completion_tokens)
+    ?? asNumber(usageObj.completionTokens);
+  const cacheReadTokens =
+    asNumber(usageObj.cache_read_input_tokens)
+    ?? asNumber(usageObj.cacheReadTokens)
+    ?? asNumber(usageObj.cached_tokens);
+  const cacheWriteTokens =
+    asNumber(usageObj.cache_creation_input_tokens)
+    ?? asNumber(usageObj.cacheWriteTokens);
+  const explicitTotal = asNumber(usageObj.total_tokens) ?? asNumber(usageObj.totalTokens);
+  const summedParts = [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens].filter(
+    (v): v is number => v !== undefined,
+  );
+  const totalTokens =
+    explicitTotal ?? (summedParts.length > 0 ? summedParts.reduce((a, b) => a + b, 0) : undefined);
+
+  return Object.freeze({
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  });
+}
+
+export function sumTokenUsages(usages: readonly TokenUsage[]): TokenUsage {
+  let hasIn = false;
+  let hasOut = false;
+  let hasCacheRead = false;
+  let hasCacheWrite = false;
+  let hasTotal = false;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let totalTokens = 0;
+
+  for (const u of usages) {
+    if (u.inputTokens !== undefined) {
+      hasIn = true;
+      inputTokens += u.inputTokens;
+    }
+    if (u.outputTokens !== undefined) {
+      hasOut = true;
+      outputTokens += u.outputTokens;
+    }
+    if (u.cacheReadTokens !== undefined) {
+      hasCacheRead = true;
+      cacheReadTokens += u.cacheReadTokens;
+    }
+    if (u.cacheWriteTokens !== undefined) {
+      hasCacheWrite = true;
+      cacheWriteTokens += u.cacheWriteTokens;
+    }
+    if (u.totalTokens !== undefined) {
+      hasTotal = true;
+      totalTokens += u.totalTokens;
+    }
+  }
+  if (!hasTotal && (hasIn || hasOut || hasCacheRead || hasCacheWrite)) {
+    hasTotal = true;
+    totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+  }
+
+  return Object.freeze({
+    ...(hasIn ? { inputTokens } : {}),
+    ...(hasOut ? { outputTokens } : {}),
+    ...(hasCacheRead ? { cacheReadTokens } : {}),
+    ...(hasCacheWrite ? { cacheWriteTokens } : {}),
+    ...(hasTotal ? { totalTokens } : {}),
+  });
+}
+
+/**
+ * Parses a sequence of structured JSONL/JSON event records into a normalized `CollectedSession`.
+ * Handles Claude Code, Codex, Antigravity, Hermes, DeepSeek, MiniMax, QwenWork, Qoder, WorkBuddy,
+ * Kimi, Doubao, T3 Code, Orca, Trae, and generic ACP JSONL transcripts cleanly.
+ */
+export function buildSessionFromTranscriptRecords(
+  provider: AgentProviderId,
+  filePath: string,
+  fallbackSessionId: string,
+  records: readonly Readonly<Record<string, unknown>>[],
+  fileMtimeMs: number,
+  nowEpochMs: number,
+  isContainerAggregator = false,
+): CollectedSession | undefined {
+  if (records.length === 0) return undefined;
+
+  let sessionId = fallbackSessionId;
+  let nativeSessionId: string | undefined;
+  let sessionUuid: string | undefined;
+  let parentSessionId: string | undefined;
+  let title: string | undefined;
+  let firstPrompt: string | undefined;
+  let workspacePath: string | undefined;
+  let model: string | undefined;
+  let rawStatus: unknown;
+  let hasPendingQuestion = false;
+  let startedAtEpochMs = Number.POSITIVE_INFINITY;
+  let lastActiveAtEpochMs = 0;
+
+  const usages: TokenUsage[] = [];
+  const allToolCalls: CollectedToolCall[] = [];
+  const rounds: CollectedRound[] = [];
+
+  let currentPrompt: string | undefined;
+  let currentRoundStart: number | undefined;
+  let currentRoundTools: CollectedToolCall[] = [];
+
+  for (const record of records) {
+    const sid = asString(record.sessionId) ?? asString(record.session_id) ?? asString(record.id);
+    if (sid && sessionId === fallbackSessionId) sessionId = sid;
+
+    const nativeId = asString(record.nativeSessionId) ?? asString(record.native_session_id);
+    if (nativeId && !nativeSessionId) nativeSessionId = nativeId;
+
+    const uuid = asString(record.sessionUuid) ?? asString(record.session_uuid) ?? asString(record.uuid);
+    if (uuid && !sessionUuid) sessionUuid = uuid;
+
+    const parent =
+      asString(record.parentSessionId)
+      ?? asString(record.parent_session_id)
+      ?? asString(record.parentUuid);
+    if (parent && !parentSessionId && parent !== sessionId) parentSessionId = parent;
+
+    const recTitle = asString(record.title) ?? asString(record.summary) ?? asString(record.sessionTitle);
+    if (recTitle && !title) title = recTitle;
+
+    const cwd =
+      asString(record.cwd)
+      ?? asString(record.workspacePath)
+      ?? asString(record.workspace)
+      ?? asString(record.projectPath);
+    if (cwd && !workspacePath) workspacePath = cwd;
+
+    const msgObj = asRecord(record.message);
+    const recModel = asString(record.model) ?? asString(msgObj?.model);
+    if (recModel) model = recModel;
+
+    if (record.status !== undefined) rawStatus = record.status;
+    if (
+      record.needsApproval === true
+      || record.waitingForUser === true
+      || record.type === "permission_request"
+      || record.type === "approval_required"
+    ) {
+      hasPendingQuestion = true;
+    }
+
+    const ts =
+      asEpochMs(record.timestamp)
+      ?? asEpochMs(record.createdAt)
+      ?? asEpochMs(record.created_at)
+      ?? asEpochMs(record.time)
+      ?? asEpochMs(record.ts);
+    if (ts !== undefined) {
+      if (ts < startedAtEpochMs) startedAtEpochMs = ts;
+      if (ts > lastActiveAtEpochMs) lastActiveAtEpochMs = ts;
+    }
+
+    const usage = extractTokenUsageFromRecord(record);
+    if (usage.totalTokens !== undefined) usages.push(usage);
+
+    // Extract tool calls
+    const toolName = asString(record.tool) ?? asString(record.toolName) ?? asString(record.tool_name);
+    if (toolName) {
+      const tc: CollectedToolCall = Object.freeze({
+        name: toolName,
+        ...(asString(record.toolSummary) ? { summary: asString(record.toolSummary)! } : {}),
+        ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
+        ...(record.isError === true || record.failed === true ? { failed: true } : {}),
+      });
+      allToolCalls.push(tc);
+      currentRoundTools.push(tc);
+    }
+    if (Array.isArray(msgObj?.content)) {
+      for (const block of msgObj.content) {
+        const b = asRecord(block);
+        if (b?.type === "tool_use" && asString(b.name)) {
+          const tc: CollectedToolCall = Object.freeze({
+            name: asString(b.name)!,
+            ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
+          });
+          allToolCalls.push(tc);
+          currentRoundTools.push(tc);
+        }
+      }
+    }
+
+    const role = (asString(record.role) ?? asString(msgObj?.role) ?? asString(record.type) ?? "").toLowerCase();
+    const text = extractTextContent(msgObj?.content ?? record.content ?? record.text ?? record.prompt ?? record.output);
+
+    if (role === "user" || role === "human" || role === "prompt") {
+      if (text) {
+        if (!firstPrompt) firstPrompt = text;
+        if (currentPrompt) {
+          // Close previous round without explicit assistant message
+          rounds.push(
+            Object.freeze({
+              roundNumber: rounds.length + 1,
+              userPrompt: currentPrompt,
+              taskSummary: summarizeText(currentPrompt, 48),
+              conclusion: "",
+              ...(currentRoundStart !== undefined ? { startedAtEpochMs: currentRoundStart } : {}),
+              ...(ts !== undefined ? { endedAtEpochMs: ts } : {}),
+              toolCalls: Object.freeze(currentRoundTools),
+            }),
+          );
+        }
+        currentPrompt = text;
+        currentRoundStart = ts;
+        currentRoundTools = [];
+      }
+    } else if (role === "assistant" || role === "model" || role === "response") {
+      if (text || usage.totalTokens !== undefined) {
+        const promptForRound = currentPrompt ?? firstPrompt ?? title ?? "";
+        rounds.push(
+          Object.freeze({
+            roundNumber: rounds.length + 1,
+            userPrompt: promptForRound,
+            taskSummary: summarizeText(promptForRound || "Agent turn", 48),
+            conclusion: summarizeText(text || "Completed step", 96),
+            ...(text ? { assistantReply: text } : {}),
+            ...(currentRoundStart !== undefined ? { startedAtEpochMs: currentRoundStart } : {}),
+            ...(ts !== undefined ? { endedAtEpochMs: ts } : {}),
+            ...(usage.totalTokens !== undefined ? { tokens: usage.totalTokens } : {}),
+            toolCalls: Object.freeze(currentRoundTools),
+          }),
+        );
+        currentPrompt = undefined;
+        currentRoundStart = undefined;
+        currentRoundTools = [];
+      }
+    }
+  }
+
+  if (currentPrompt) {
+    rounds.push(
+      Object.freeze({
+        roundNumber: rounds.length + 1,
+        userPrompt: currentPrompt,
+        taskSummary: summarizeText(currentPrompt, 48),
+        conclusion: "",
+        ...(currentRoundStart !== undefined ? { startedAtEpochMs: currentRoundStart } : {}),
+        ...(lastActiveAtEpochMs > 0 ? { endedAtEpochMs: lastActiveAtEpochMs } : {}),
+        toolCalls: Object.freeze(currentRoundTools),
+      }),
+    );
+  }
+
+  if (!Number.isFinite(startedAtEpochMs)) startedAtEpochMs = fileMtimeMs;
+  if (lastActiveAtEpochMs <= 0) lastActiveAtEpochMs = Math.max(startedAtEpochMs, fileMtimeMs);
+  const activeMinutes = Math.max(1, Math.round((lastActiveAtEpochMs - startedAtEpochMs) / 60_000));
+  const resolvedTitle = title ?? (firstPrompt ? summarizeText(firstPrompt, 56) : sessionId);
+  const projectName = projectNameFromPath(workspacePath);
+  const status = normalizeSessionStatus(rawStatus, lastActiveAtEpochMs, nowEpochMs, hasPendingQuestion);
+
+  return Object.freeze({
+    sessionId,
+    provider,
+    ...(nativeSessionId ? { nativeSessionId } : {}),
+    ...(sessionUuid ? { sessionUuid } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(isContainerAggregator ? { isContainerAggregator: true } : {}),
+    title: resolvedTitle,
+    ...(firstPrompt ? { firstPrompt } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(workspacePath ? { workspacePath } : {}),
+    ...(model ? { model } : {}),
+    status,
+    startedAtEpochMs,
+    lastActiveAtEpochMs,
+    activeMinutes,
+    usage: sumTokenUsages(usages),
+    rounds: Object.freeze(rounds),
+    toolCalls: Object.freeze(allToolCalls),
+    sourcePath: filePath,
+  });
+}
+
+export function buildSessionFromJsonDocument(
+  provider: AgentProviderId,
+  filePath: string,
+  fallbackSessionId: string,
+  rawText: string,
+  fileMtimeMs: number,
+  nowEpochMs: number,
+  isContainerAggregator = false,
+): CollectedSession | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return undefined;
+  }
+
+  if (Array.isArray(parsed)) {
+    const records = parsed.map(asRecord).filter((r): r is Readonly<Record<string, unknown>> => r !== undefined);
+    return buildSessionFromTranscriptRecords(
+      provider,
+      filePath,
+      fallbackSessionId,
+      records,
+      fileMtimeMs,
+      nowEpochMs,
+      isContainerAggregator,
+    );
+  }
+
+  const root = asRecord(parsed);
+  if (!root) return undefined;
+
+  const messagesRaw =
+    (Array.isArray(root.messages) ? root.messages : undefined)
+    ?? (Array.isArray(root.turns) ? root.turns : undefined)
+    ?? (Array.isArray(root.history) ? root.history : undefined)
+    ?? (Array.isArray(root.events) ? root.events : undefined);
+
+  const syntheticMeta: Record<string, unknown> = {
+    ...(root.sessionId ?? root.session_id ?? root.id
+      ? { sessionId: root.sessionId ?? root.session_id ?? root.id }
+      : {}),
+    ...(root.nativeSessionId ?? root.native_session_id
+      ? { nativeSessionId: root.nativeSessionId ?? root.native_session_id }
+      : {}),
+    ...(root.sessionUuid ?? root.uuid ? { sessionUuid: root.sessionUuid ?? root.uuid } : {}),
+    ...(root.parentSessionId ?? root.parent_session_id
+      ? { parentSessionId: root.parentSessionId ?? root.parent_session_id }
+      : {}),
+    ...(root.title ?? root.name ? { title: root.title ?? root.name } : {}),
+    ...(root.cwd ?? root.workspacePath ?? root.workspace ?? root.projectPath
+      ? { cwd: root.cwd ?? root.workspacePath ?? root.workspace ?? root.projectPath }
+      : {}),
+    ...(root.model ? { model: root.model } : {}),
+    ...(root.status ? { status: root.status } : {}),
+    ...(root.createdAt ?? root.startedAt ?? root.created_at
+      ? { timestamp: root.createdAt ?? root.startedAt ?? root.created_at }
+      : {}),
+    ...(root.usage ? { usage: root.usage } : {}),
+  };
+
+  if (messagesRaw && messagesRaw.length > 0) {
+    const records: Readonly<Record<string, unknown>>[] = [
+      syntheticMeta,
+      ...messagesRaw.map(asRecord).filter((r): r is Readonly<Record<string, unknown>> => r !== undefined),
+    ];
+    if (root.updatedAt ?? root.lastActiveAt ?? root.updated_at) {
+      records.push({ timestamp: root.updatedAt ?? root.lastActiveAt ?? root.updated_at });
+    }
+    return buildSessionFromTranscriptRecords(
+      provider,
+      filePath,
+      fallbackSessionId,
+      records,
+      fileMtimeMs,
+      nowEpochMs,
+      isContainerAggregator,
+    );
+  }
+
+  // Flat session metadata JSON object
+  const startedAt = asEpochMs(root.startedAt ?? root.createdAt ?? root.created_at) ?? fileMtimeMs;
+  const lastActiveAt = asEpochMs(root.lastActiveAt ?? root.updatedAt ?? root.updated_at) ?? Math.max(startedAt, fileMtimeMs);
+  const firstPrompt = asString(root.firstPrompt ?? root.prompt ?? root.userPrompt);
+  const title = asString(root.title ?? root.name) ?? (firstPrompt ? summarizeText(firstPrompt, 56) : fallbackSessionId);
+  const workspacePath = asString(root.workspacePath ?? root.cwd ?? root.workspace ?? root.projectPath);
+  const projectName = asString(root.projectName) ?? projectNameFromPath(workspacePath);
+  const usage = extractTokenUsageFromRecord(root);
+  const sid = asString(root.sessionId ?? root.session_id ?? root.id) ?? fallbackSessionId;
+  const nativeSessionId = asString(root.nativeSessionId ?? root.native_session_id);
+  const sessionUuid = asString(root.sessionUuid ?? root.uuid);
+  const parentSessionId = asString(root.parentSessionId ?? root.parent_session_id);
+  const model = asString(root.model);
+  const activeMinutes =
+    asNumber(root.activeMinutes) ?? Math.max(1, Math.round((lastActiveAt - startedAt) / 60_000));
+
+  return Object.freeze({
+    sessionId: sid,
+    provider,
+    ...(nativeSessionId ? { nativeSessionId } : {}),
+    ...(sessionUuid ? { sessionUuid } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(isContainerAggregator ? { isContainerAggregator: true } : {}),
+    title,
+    ...(firstPrompt ? { firstPrompt } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(workspacePath ? { workspacePath } : {}),
+    ...(model ? { model } : {}),
+    status: normalizeSessionStatus(root.status, lastActiveAt, nowEpochMs),
+    startedAtEpochMs: startedAt,
+    lastActiveAtEpochMs: lastActiveAt,
+    activeMinutes,
+    usage,
+    rounds: firstPrompt
+      ? Object.freeze([
+          Object.freeze({
+            roundNumber: 1,
+            userPrompt: firstPrompt,
+            taskSummary: summarizeText(firstPrompt, 48),
+            conclusion: summarizeText(asString(root.conclusion ?? root.summary) ?? "", 96),
+            startedAtEpochMs: startedAt,
+            endedAtEpochMs: lastActiveAt,
+            ...(usage.totalTokens !== undefined ? { tokens: usage.totalTokens } : {}),
+            toolCalls: Object.freeze([]),
+          }),
+        ])
+      : Object.freeze([]),
+    toolCalls: Object.freeze([]),
+    sourcePath: filePath,
+  });
+}
+
+export function buildSessionFromSqliteRow(
+  provider: AgentProviderId,
+  dbPath: string,
+  row: Readonly<Record<string, unknown>>,
+  nowEpochMs: number,
+  isContainerAggregator = false,
+): CollectedSession | undefined {
+  const sid = asString(row.session_id ?? row.sessionId ?? row.id);
+  if (!sid) return undefined;
+  const startedAt = asEpochMs(row.started_at ?? row.created_at ?? row.createdAt ?? row.time_created) ?? nowEpochMs - 60_000;
+  const lastActiveAt = asEpochMs(row.updated_at ?? row.last_active_at ?? row.updatedAt ?? row.time_updated) ?? startedAt;
+  const workspacePath = asString(row.cwd ?? row.workspace_path ?? row.workspacePath ?? row.directory ?? row.project_path);
+  const projectName = asString(row.project_name ?? row.projectName) ?? projectNameFromPath(workspacePath);
+  const firstPrompt = asString(row.first_prompt ?? row.firstPrompt ?? row.prompt);
+  const title = asString(row.title ?? row.name) ?? (firstPrompt ? summarizeText(firstPrompt, 56) : sid);
+  const nativeSessionId = asString(row.native_session_id ?? row.nativeSessionId ?? row.underlying_session_id);
+  const parentSessionId = asString(row.parent_session_id ?? row.parentSessionId ?? row.parent_id);
+  const model = asString(row.model);
+  const usage = extractTokenUsageFromRecord(row);
+  const activeMinutes =
+    asNumber(row.active_minutes ?? row.activeMinutes) ?? Math.max(1, Math.round((lastActiveAt - startedAt) / 60_000));
+
+  return Object.freeze({
+    sessionId: sid,
+    provider,
+    ...(nativeSessionId ? { nativeSessionId } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(isContainerAggregator ? { isContainerAggregator: true } : {}),
+    title,
+    ...(firstPrompt ? { firstPrompt } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(workspacePath ? { workspacePath } : {}),
+    ...(model ? { model } : {}),
+    status: normalizeSessionStatus(row.status, lastActiveAt, nowEpochMs),
+    startedAtEpochMs: startedAt,
+    lastActiveAtEpochMs: lastActiveAt,
+    activeMinutes,
+    usage,
+    rounds: firstPrompt
+      ? Object.freeze([
+          Object.freeze({
+            roundNumber: 1,
+            userPrompt: firstPrompt,
+            taskSummary: summarizeText(firstPrompt, 48),
+            conclusion: summarizeText(asString(row.summary ?? row.conclusion) ?? "", 96),
+            startedAtEpochMs: startedAt,
+            endedAtEpochMs: lastActiveAt,
+            ...(usage.totalTokens !== undefined ? { tokens: usage.totalTokens } : {}),
+            toolCalls: Object.freeze([]),
+          }),
+        ])
+      : Object.freeze([]),
+    toolCalls: Object.freeze([]),
+    sourcePath: dbPath,
+  });
+}
+
+export interface DirectoryCollectorSpec {
+  readonly catalog: ProviderCatalogEntry;
+  readonly resolveRoots: (host: LocalHostPort) => readonly string[];
+  readonly extensions?: readonly string[];
+  readonly maxDepth?: number;
+}
+
+/**
+ * Factory for clean, low-overhead file-based (JSONL + JSON) local agent collectors.
+ */
+export function createDirectorySessionCollector(spec: DirectoryCollectorSpec): AgentCollector {
+  const extensions = spec.extensions ?? [".jsonl", ".json"];
+  const maxDepth = spec.maxDepth ?? 6;
+
+  return Object.freeze({
+    catalog: spec.catalog,
+
+    async detect(host: LocalHostPort): Promise<boolean> {
+      for (const root of spec.resolveRoots(host)) {
+        if (await host.pathExists(root)) return true;
+      }
+      return false;
+    },
+
+    async scan(host: LocalHostPort, options: CollectorScanOptions): Promise<CollectorScanResult> {
+      const t0 = Date.now();
+      const roots = spec.resolveRoots(host);
+      const existingRoots: string[] = [];
+      for (const root of roots) {
+        if (await host.pathExists(root)) existingRoots.push(root);
+      }
+      if (existingRoots.length === 0) {
+        return Object.freeze({
+          provider: spec.catalog.id,
+          installed: false,
+          sessions: Object.freeze([]),
+          scannedFiles: 0,
+          durationMs: Date.now() - t0,
+        });
+      }
+
+      const fileSet = new Set<string>();
+      for (const root of existingRoots) {
+        const stat = await host.stat(root);
+        if (stat?.isFile) {
+          fileSet.add(root);
+        } else if (stat?.isDirectory) {
+          const found = await host.listFilesRecursive(root, {
+            extensions,
+            maxDepth,
+            ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+          });
+          for (const filePath of found) fileSet.add(filePath);
+        }
+      }
+      const files = [...fileSet];
+
+      const sessions: CollectedSession[] = [];
+      let scannedFiles = 0;
+
+      for (const filePath of files) {
+        const stat = await host.stat(filePath);
+        if (!stat || !stat.isFile) continue;
+        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
+        scannedFiles += 1;
+
+        const base = host.basename(filePath).replace(/\.(jsonl|json)$/i, "");
+        if (filePath.toLowerCase().endsWith(".jsonl")) {
+          const records = await readAllJsonlRecordsIncremental(host, filePath, options.cursorStore);
+          const session = buildSessionFromTranscriptRecords(
+            spec.catalog.id,
+            filePath,
+            base,
+            records,
+            stat.mtimeMs,
+            options.nowEpochMs,
+            spec.catalog.isContainerAggregator,
+          );
+          if (session) sessions.push(session);
+        } else {
+          const text = await host.readText(filePath);
+          if (!text) continue;
+          const session = buildSessionFromJsonDocument(
+            spec.catalog.id,
+            filePath,
+            base,
+            text,
+            stat.mtimeMs,
+            options.nowEpochMs,
+            spec.catalog.isContainerAggregator,
+          );
+          if (session) sessions.push(session);
+        }
+      }
+
+      return Object.freeze({
+        provider: spec.catalog.id,
+        installed: true,
+        sessions: Object.freeze(sessions),
+        scannedFiles,
+        durationMs: Date.now() - t0,
+      });
+    },
+  });
+}
+
+export interface SqliteCollectorSpec {
+  readonly catalog: ProviderCatalogEntry;
+  readonly resolveDbPaths: (host: LocalHostPort) => Promise<readonly string[]>;
+  readonly queries: readonly SqliteCandidateQuery[];
+  readonly fallbackJsonRoots?: (host: LocalHostPort) => readonly string[];
+}
+
+export const DEFAULT_SQLITE_SESSION_QUERIES: readonly SqliteCandidateQuery[] = Object.freeze([
+  Object.freeze({
+    sql: "SELECT id, title, directory, cwd, workspace_path, model, status, time_created, time_updated, created_at, updated_at, input_tokens, output_tokens, cache_read_tokens, total_tokens, native_session_id, parent_id, first_prompt, summary FROM sessions ORDER BY updated_at DESC LIMIT 200",
+  }),
+  Object.freeze({
+    sql: "SELECT id, title, directory, time_created, time_updated, parent_id FROM session ORDER BY time_updated DESC LIMIT 200",
+  }),
+  Object.freeze({
+    sql: "SELECT * FROM sessions LIMIT 200",
+  }),
+  Object.freeze({
+    sql: "SELECT * FROM conversations LIMIT 200",
+  }),
+]);
+
+/**
+ * Factory for read-only SQLite local agent collectors (OpenCode, TeleAgent, Cindy)
+ * with graceful fallback if `node:sqlite` is unavailable or JSON sidecars exist.
+ */
+export function createSqliteSessionCollector(spec: SqliteCollectorSpec): AgentCollector {
+  return Object.freeze({
+    catalog: spec.catalog,
+
+    async detect(host: LocalHostPort): Promise<boolean> {
+      const dbPaths = await spec.resolveDbPaths(host);
+      if (dbPaths.length > 0) return true;
+      if (spec.fallbackJsonRoots) {
+        for (const root of spec.fallbackJsonRoots(host)) {
+          if (await host.pathExists(root)) return true;
+        }
+      }
+      return false;
+    },
+
+    async scan(host: LocalHostPort, options: CollectorScanOptions): Promise<CollectorScanResult> {
+      const t0 = Date.now();
+      const dbPaths = await spec.resolveDbPaths(host);
+      const sessions: CollectedSession[] = [];
+      let scannedFiles = 0;
+      let warning: string | undefined;
+
+      for (const dbPath of dbPaths) {
+        scannedFiles += 1;
+        const result = await readSqliteRowsSafe(host, dbPath, spec.queries);
+        if (!result.ok) {
+          if (result.unavailable) warning = "node:sqlite unavailable in current runtime";
+          continue;
+        }
+        for (const row of result.rows) {
+          const session = buildSessionFromSqliteRow(
+            spec.catalog.id,
+            dbPath,
+            row,
+            options.nowEpochMs,
+            spec.catalog.isContainerAggregator,
+          );
+          if (!session) continue;
+          if (options.sinceEpochMs !== undefined && session.lastActiveAtEpochMs < options.sinceEpochMs) {
+            continue;
+          }
+          sessions.push(session);
+        }
+      }
+
+      if (sessions.length === 0 && spec.fallbackJsonRoots) {
+        const jsonCollector = createDirectorySessionCollector({
+          catalog: spec.catalog,
+          resolveRoots: spec.fallbackJsonRoots,
+          extensions: [".json", ".jsonl"],
+        });
+        const fallbackRes = await jsonCollector.scan(host, options);
+        return Object.freeze({
+          provider: spec.catalog.id,
+          installed: dbPaths.length > 0 || fallbackRes.installed,
+          sessions: fallbackRes.sessions,
+          scannedFiles: scannedFiles + fallbackRes.scannedFiles,
+          durationMs: Date.now() - t0,
+          ...(warning ? { warning } : {}),
+        });
+      }
+
+      return Object.freeze({
+        provider: spec.catalog.id,
+        installed: dbPaths.length > 0,
+        sessions: Object.freeze(sessions),
+        scannedFiles,
+        durationMs: Date.now() - t0,
+        ...(warning ? { warning } : {}),
+      });
+    },
+  });
+}

@@ -150,7 +150,10 @@ export type PlannerCatalog = Readonly<{
   "warning.plan": string;
   "v2.cmdArchiveCompletedAi": string;
   "v2.cmdConfirmReviewTask": string;
+  "v2.cmdOpenAgentDeck": string;
   "v2.cmdOrganizeLayout": string;
+  "v2.cmdScanAgentSessions": string;
+  "v2.cmdTogglePassiveAutoLog": string;
   "v2.cmdTogglePomodoro": string;
   "v2.collabSummary": MessageFunction<{ duration: string; tokens: string }>;
   "v2.footerBias": MessageFunction<{ sign: string; duration: string }>;
@@ -173,10 +176,13 @@ export type PlannerCatalog = Readonly<{
   "v2.menuPomodoro": string;
   "v2.menuPriority": string;
   "v2.menuStatus": string;
+  "v2.noticeAgentScanComplete": MessageFunction<{ count: number }>;
   "v2.noticeArchiveNone": string;
   "v2.noticeArchived": MessageFunction<{ count: number; duration: string }>;
   "v2.noticeOrganizeUnchanged": string;
   "v2.noticeOrganized": MessageFunction<{ doing: number; todo: number; done: number }>;
+  "v2.noticePassiveAutoLogOff": string;
+  "v2.noticePassiveAutoLogOn": string;
   "v2.noticePomodoroCancelledShort": string;
   "v2.noticePomodoroStarted": MessageFunction<{ minutes: number }>;
   "v2.noticePomodoroStopped": MessageFunction<{ minutes: number }>;

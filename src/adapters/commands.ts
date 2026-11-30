@@ -79,6 +79,9 @@ export interface V2JournalCommandTitles {
   readonly archiveCompletedAi: string;
   readonly togglePomodoro: string;
   readonly confirmReviewTask: string;
+  readonly openAgentDeck?: string;
+  readonly scanAgentSessions?: string;
+  readonly togglePassiveAutoLog?: string;
 }
 
 export interface V2JournalCommandDependencies {
@@ -88,11 +91,14 @@ export interface V2JournalCommandDependencies {
   readonly archiveCompletedAi: () => void | Promise<void>;
   readonly togglePomodoro: () => void | Promise<void>;
   readonly confirmReviewTask: () => void | Promise<void>;
+  readonly openAgentDeck?: () => void | Promise<void>;
+  readonly scanAgentSessions?: () => void | Promise<void>;
+  readonly togglePassiveAutoLog?: () => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
 }
 
 /**
- * Separate command registry for Spiral Day v2 journal & Pomodoro commands,
+ * Separate command registry for Spiral Day v2 journal, Pomodoro, and Agent Deck commands,
  * keeping `ExecutionCommandRegistry` strictly invariant for v1 contracts (`TC-UP-CMD-01`).
  */
 export class V2JournalCommandRegistry {
@@ -110,7 +116,7 @@ export class V2JournalCommandRegistry {
   start(): void {
     if (this.active) return;
     const titles = this.#dependencies.titles();
-    const entries: readonly Command[] = [
+    const entries: Command[] = [
       {
         id: "v2-organize-layout",
         name: titles.organizeLayout,
@@ -136,6 +142,33 @@ export class V2JournalCommandRegistry {
         callback: () => this.#run(this.#dependencies.confirmReviewTask),
       },
     ];
+    if (this.#dependencies.openAgentDeck && titles.openAgentDeck) {
+      const action = this.#dependencies.openAgentDeck;
+      entries.push({
+        id: "v2-open-agent-deck",
+        name: titles.openAgentDeck,
+        icon: "bot",
+        callback: () => this.#run(action),
+      });
+    }
+    if (this.#dependencies.scanAgentSessions && titles.scanAgentSessions) {
+      const action = this.#dependencies.scanAgentSessions;
+      entries.push({
+        id: "v2-scan-agent-sessions",
+        name: titles.scanAgentSessions,
+        icon: "refresh-cw",
+        callback: () => this.#run(action),
+      });
+    }
+    if (this.#dependencies.togglePassiveAutoLog && titles.togglePassiveAutoLog) {
+      const action = this.#dependencies.togglePassiveAutoLog;
+      entries.push({
+        id: "v2-toggle-passive-auto-log",
+        name: titles.togglePassiveAutoLog,
+        icon: "sparkles",
+        callback: () => this.#run(action),
+      });
+    }
     for (const command of entries) {
       this.#dependencies.plugin.addCommand(command);
       this.#registered.push(command.id);

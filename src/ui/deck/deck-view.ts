@@ -1,0 +1,685 @@
+import { validateCustomAcpConfig } from "../../agent-deck/collectors/acp-collector";
+import { MAX_PRIMARY_AGENTS } from "../../agent-deck/collectors/builtin-registry";
+import type {
+  AgentDeckRuntime,
+  AgentDeckRuntimeSnapshot,
+} from "../../agent-deck/runtime/agent-deck-runtime";
+import type { DeduplicatedSession } from "../../core/dedup";
+import { formatMetricTokens } from "../../core/metrics";
+import { formatDurationCompact } from "../../core/pomo-rail";
+import type {
+  AgentProviderId,
+  CustomAcpProviderEntry,
+  DeckGroupMode,
+  SessionStatus,
+  V2Settings,
+} from "../../core/v2-types";
+import { enAgentDeck, type AgentDeckCatalog } from "../../i18n/locales/en/agent-deck";
+import { zhCNAgentDeck } from "../../i18n/locales/zh-CN/agent-deck";
+import { createMessages, defineLocaleNamespace } from "../../i18n/resolver";
+import type { Messages } from "../../i18n/types";
+import { providerVisualMeta } from "../planner/inner-tracks";
+
+export const agentDeckNamespace = defineLocaleNamespace(
+  "agentDeck",
+  enAgentDeck,
+  zhCNAgentDeck,
+);
+
+export type AgentDeckMessages = Messages<{ readonly agentDeck: AgentDeckCatalog }>;
+
+export interface AgentDeckSurfaceOptions {
+  readonly runtime: AgentDeckRuntime;
+  readonly getSettings: () => V2Settings;
+  readonly locale?: string;
+  readonly onOrganizeLayout?: () => void | Promise<void>;
+  readonly onArchiveCompleted?: () => void | Promise<void>;
+  readonly onJumpToDoing?: () => void | Promise<void>;
+  readonly onSelectSession?: (session: DeduplicatedSession) => void | Promise<void>;
+  readonly onOpenWorkspaceFolder?: (workspacePath: string) => void | Promise<void>;
+  readonly onOpenWorkbench?: () => void | Promise<void>;
+  readonly onOpenDashboard?: () => void | Promise<void>;
+  readonly onOpenSettings?: () => void | Promise<void>;
+  readonly onTogglePrimaryAgent?: (provider: AgentProviderId) => void | Promise<void>;
+  readonly onAddCustomAcp?: (config: CustomAcpProviderEntry) => void | Promise<void>;
+  readonly onTogglePassiveAutoLog?: (enabled: boolean) => void | Promise<void>;
+  readonly onSelectHistoryDate?: (dateKey: string) => void | Promise<void>;
+}
+
+export interface AgentDeckSurface {
+  setLocale(locale: string): void;
+  rerender(): void;
+  destroy(): void;
+}
+
+type RecentStackMode = "agent" | "project";
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  doc: Document,
+  tag: K,
+  className?: string,
+): HTMLElementTagNameMap[K] {
+  const node = doc.createElement(tag);
+  if (className) node.className = className;
+  return node;
+}
+
+const STATUS_ORDER: readonly SessionStatus[] = [
+  "waiting-reply",
+  "unclaimed",
+  "running",
+  "error",
+  "completed",
+];
+
+function statusLabelKey(status: SessionStatus): keyof AgentDeckCatalog {
+  if (status === "waiting-reply") return "status.waiting";
+  if (status === "unclaimed") return "status.unclaimed";
+  if (status === "running") return "status.running";
+  if (status === "error") return "status.error";
+  return "status.completed";
+}
+
+function buildSessionTree(
+  sessions: readonly DeduplicatedSession[],
+): readonly Readonly<{ readonly session: DeduplicatedSession; readonly depth: number }>[] {
+  const byId = new Map(sessions.map((s) => [s.sessionId, s]));
+  const childrenMap = new Map<string, DeduplicatedSession[]>();
+  const roots: DeduplicatedSession[] = [];
+
+  for (const session of sessions) {
+    if (session.parentSessionId && byId.has(session.parentSessionId)) {
+      const list = childrenMap.get(session.parentSessionId) ?? [];
+      list.push(session);
+      childrenMap.set(session.parentSessionId, list);
+    } else {
+      roots.push(session);
+    }
+  }
+
+  const ordered: Array<{ readonly session: DeduplicatedSession; readonly depth: number }> = [];
+  const visit = (node: DeduplicatedSession, depth: number): void => {
+    ordered.push(Object.freeze({ session: node, depth }));
+    for (const child of childrenMap.get(node.sessionId) ?? []) {
+      visit(child, Math.min(3, depth + 1));
+    }
+  };
+  for (const root of roots) visit(root, 0);
+  return Object.freeze(ordered);
+}
+
+/**
+ * Pure DOM surface controller for the Agent Deck right-hand sidebar (`M03`, `M08`, `M10`, `M19`).
+ */
+export function mountAgentDeckSurface(
+  root: HTMLElement,
+  options: AgentDeckSurfaceOptions,
+): AgentDeckSurface {
+  const doc = root.ownerDocument;
+  const messages = createMessages({
+    locale: options.locale ?? "zh-CN",
+    namespaces: { agentDeck: agentDeckNamespace },
+  }) as unknown as AgentDeckMessages;
+
+  let searchQuery = "";
+  let activeTab: DeckGroupMode = "project";
+  let recentWindow: 7 | 30 | 120 = options.getSettings().historyWindowDays;
+  let recentStackMode: RecentStackMode = "agent";
+  let selectedDateKey: string | undefined;
+  let showAcpForm = false;
+  let destroyed = false;
+
+  const renderCleanups: Array<() => void> = [];
+  const clearRenderCleanups = (): void => {
+    for (const fn of renderCleanups.splice(0)) fn();
+  };
+
+  root.classList.add("spiral-day-deck");
+
+  const bind = (
+    target: HTMLElement,
+    type: string,
+    handler: (event: Event) => void,
+  ): void => {
+    target.addEventListener(type, handler);
+    renderCleanups.push(() => target.removeEventListener(type, handler));
+  };
+
+  const renderSessionRow = (session: DeduplicatedSession, depth: number): HTMLLIElement => {
+    const row = el(doc, "li", "spiral-day-deck__session-row");
+    row.dataset.sessionId = session.sessionId;
+    row.dataset.provider = session.provider;
+    row.dataset.status = session.status;
+    row.dataset.depth = String(depth);
+    if (depth > 0) row.style.paddingLeft = `${depth * 14 + 6}px`;
+
+    const meta = providerVisualMeta(session.provider);
+    const dot = el(doc, "span", "spiral-day-deck__provider-dot");
+    dot.style.backgroundColor = `var(${meta.colorVar}, ${meta.fallbackColor})`;
+    dot.setAttribute("aria-hidden", "true");
+
+    const main = el(doc, "div", "spiral-day-deck__session-main");
+    const title = el(doc, "span", "spiral-day-deck__session-title");
+    title.textContent = session.title;
+
+    const subParts = [meta.label, formatDurationCompact(session.activeMinutes)];
+    if (session.usage.totalTokens !== undefined) {
+      subParts.push(`${formatMetricTokens(session.usage.totalTokens)} tok`);
+    }
+    if (session.hostedBy) {
+      subParts.push(
+        messages.t("agentDeck", "session.hostedBy", {
+          container: providerVisualMeta(session.hostedBy).label,
+        }),
+      );
+    }
+    if (session.subsessionCount > 0) {
+      subParts.push(
+        messages.t("agentDeck", "session.subagents", { count: session.subsessionCount }),
+      );
+    }
+    const sub = el(doc, "span", "spiral-day-deck__session-meta");
+    sub.textContent = subParts.join(" · ");
+    main.append(title, sub);
+
+    const statusBadge = el(doc, "span", "spiral-day-deck__status-badge");
+    statusBadge.dataset.status = session.status;
+    statusBadge.textContent = messages.t("agentDeck", statusLabelKey(session.status) as "status.running");
+
+    row.append(dot, main, statusBadge);
+    bind(row, "click", () => void options.onSelectSession?.(session));
+    return row;
+  };
+
+  const render = (): void => {
+    if (destroyed) return;
+    clearRenderCleanups();
+    root.replaceChildren();
+
+    const snap: AgentDeckRuntimeSnapshot = options.runtime.snapshot;
+    const settings = options.getSettings();
+
+    // 1. Top Search + Action Icon Row
+    const topBar = el(doc, "div", "spiral-day-deck__topbar");
+    const searchInput = el(doc, "input", "spiral-day-deck__search");
+    searchInput.type = "search";
+    searchInput.value = searchQuery;
+    searchInput.placeholder = messages.t("agentDeck", "search.placeholder");
+    searchInput.setAttribute("aria-label", messages.t("agentDeck", "search.placeholder"));
+    bind(searchInput, "input", () => {
+      searchQuery = searchInput.value;
+      render();
+    });
+    topBar.append(searchInput);
+
+    const iconActions = el(doc, "div", "spiral-day-deck__top-actions");
+    const addTopBtn = (actionId: string, glyph: string, titleKey: keyof AgentDeckCatalog, cb: () => void): void => {
+      const btn = el(doc, "button", "spiral-day-deck__icon-btn");
+      btn.type = "button";
+      btn.dataset.deckAction = actionId;
+      btn.textContent = glyph;
+      const label = messages.t("agentDeck", titleKey as "action.refresh");
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+      bind(btn, "click", cb);
+      iconActions.append(btn);
+    };
+    addTopBtn("refresh", "↻", "action.refresh", () => void options.runtime.scanNow());
+    if (options.onOpenWorkbench) {
+      addTopBtn("workbench", "⌘", "action.workbench", () => void options.onOpenWorkbench?.());
+    }
+    if (options.onOpenDashboard) {
+      addTopBtn("dashboard", "▤", "action.dashboard", () => void options.onOpenDashboard?.());
+    }
+    if (options.onOpenSettings) {
+      addTopBtn("settings", "⚙", "action.settings", () => void options.onOpenSettings?.());
+    }
+    topBar.append(iconActions);
+    root.append(topBar);
+
+    // 2. Three Quick-Action Pills (wired to Wave 1 organizer & archive!)
+    const pillsRow = el(doc, "div", "spiral-day-deck__pills");
+    const addPill = (id: string, key: "pill.organizeLayout" | "pill.archiveCompleted" | "pill.jumpDoing", cb?: () => void | Promise<void>): void => {
+      const btn = el(doc, "button", "spiral-day-deck__pill");
+      btn.type = "button";
+      btn.dataset.deckPill = id;
+      btn.textContent = messages.t("agentDeck", key);
+      bind(btn, "click", () => void cb?.());
+      pillsRow.append(btn);
+    };
+    addPill("organize", "pill.organizeLayout", options.onOrganizeLayout);
+    addPill("archive", "pill.archiveCompleted", options.onArchiveCompleted);
+    addPill("jump-doing", "pill.jumpDoing", options.onJumpToDoing);
+    root.append(pillsRow);
+
+    // 3. Hero KPI Card + 24h Horizontal Concurrency Track Bar
+    const hero = el(doc, "section", "spiral-day-deck__hero");
+    const kpiGrid = el(doc, "div", "spiral-day-deck__kpi-grid");
+
+    const durCard = el(doc, "div", "spiral-day-deck__kpi-card");
+    const durLabel = el(doc, "span", "spiral-day-deck__kpi-label");
+    durLabel.textContent = messages.t("agentDeck", "kpi.collabDuration");
+    const durVal = el(doc, "strong", "spiral-day-deck__kpi-value");
+    durVal.textContent = formatDurationCompact(snap.dayMetrics.dedupActiveMinutes);
+    const durDelta = el(doc, "span", "spiral-day-deck__kpi-sub");
+    if (snap.dayMetrics.sevenDayDeltaPercent !== null) {
+      const sign = snap.dayMetrics.sevenDayDeltaPercent >= 0 ? "+" : "-";
+      durDelta.textContent = messages.t("agentDeck", "kpi.sevenDayDelta", {
+        sign,
+        percent: Math.abs(snap.dayMetrics.sevenDayDeltaPercent),
+      });
+    } else {
+      durDelta.textContent = messages.t("agentDeck", "kpi.sevenDayBaselineNone");
+    }
+    durCard.append(durLabel, durVal, durDelta);
+
+    const tokCard = el(doc, "div", "spiral-day-deck__kpi-card");
+    const tokLabel = el(doc, "span", "spiral-day-deck__kpi-label");
+    tokLabel.textContent = messages.t("agentDeck", "kpi.tokens");
+    const tokVal = el(doc, "strong", "spiral-day-deck__kpi-value");
+    tokVal.textContent = snap.dayMetrics.totalTokens !== null
+      ? formatMetricTokens(snap.dayMetrics.totalTokens)
+      : messages.t("agentDeck", "kpi.tokensUnavailable");
+    const tokCyl = el(doc, "span", "spiral-day-deck__kpi-sub");
+    tokCyl.textContent = snap.dayMetrics.tokenCylinders > 0
+      ? "🟣".repeat(Math.min(5, snap.dayMetrics.tokenCylinders))
+      : "—";
+    tokCard.append(tokLabel, tokVal, tokCyl);
+
+    const sesCard = el(doc, "div", "spiral-day-deck__kpi-card");
+    const sesLabel = el(doc, "span", "spiral-day-deck__kpi-label");
+    sesLabel.textContent = messages.t("agentDeck", "kpi.sessions");
+    const sesVal = el(doc, "strong", "spiral-day-deck__kpi-value");
+    sesVal.textContent = String(snap.dayMetrics.sessionCount);
+    sesCard.append(sesLabel, sesVal);
+
+    kpiGrid.append(durCard, tokCard, sesCard);
+    hero.append(kpiGrid);
+
+    // 24-hour horizontal concurrency track bar
+    const trackWrap = el(doc, "div", "spiral-day-deck__concurrency-wrap");
+    const trackTitle = el(doc, "div", "spiral-day-deck__concurrency-label");
+    trackTitle.textContent = messages.t("agentDeck", "kpi.concurrencyTrack");
+    const trackBar = el(doc, "div", "spiral-day-deck__concurrency-bar");
+    for (const bucket of snap.dayMetrics.hourlyBuckets) {
+      const cell = el(doc, "div", "spiral-day-deck__hour-bar");
+      cell.dataset.hour = String(bucket.hour);
+      cell.dataset.concurrent = String(bucket.concurrentMinutes > 0);
+      const heightPct = Math.min(100, Math.round((bucket.activeMinutes / 60) * 100));
+      cell.style.height = `${Math.max(bucket.activeMinutes > 0 ? 15 : 4, heightPct)}%`;
+      cell.title = messages.t("agentDeck", "kpi.hourTooltip", {
+        hour: bucket.hour,
+        active: bucket.activeMinutes,
+        concurrent: bucket.concurrentMinutes,
+        peak: bucket.peakConcurrency,
+      });
+      trackBar.append(cell);
+    }
+    trackWrap.append(trackTitle, trackBar);
+    hero.append(trackWrap);
+    root.append(hero);
+
+    // 4. Active Sessions Header + 3 View Tabs (`按项目` | `按状态` | `列表`)
+    const filteredSessions = options.runtime.searchSessions(searchQuery, recentWindow);
+    const activeSessions = filteredSessions.filter(
+      (s) => s.status === "running" || s.status === "waiting-reply" || s.status === "unclaimed" || s.status === "error",
+    );
+    const activeParentIds = new Set(activeSessions.map((s) => s.sessionId));
+    const activeWithSubagents = activeSessions.length > 0
+      ? filteredSessions.filter(
+          (s) =>
+            activeParentIds.has(s.sessionId)
+            || (s.parentSessionId !== undefined && activeParentIds.has(s.parentSessionId)),
+        )
+      : activeSessions;
+    const activeSection = el(doc, "section", "spiral-day-deck__section");
+    const activeHeader = el(doc, "div", "spiral-day-deck__section-header");
+    const activeCountLabel = el(doc, "strong", "spiral-day-deck__active-summary");
+    activeCountLabel.textContent = messages.t("agentDeck", "active.header", {
+      running: snap.dayMetrics.runningCount,
+      waiting: snap.dayMetrics.waitingCount,
+    });
+    activeHeader.append(activeCountLabel);
+
+    const tabs = el(doc, "div", "spiral-day-deck__tabs");
+    tabs.setAttribute("role", "tablist");
+    const tabDefs: readonly [DeckGroupMode, "tab.byProject" | "tab.byStatus" | "tab.list"][] = [
+      ["project", "tab.byProject"],
+      ["status", "tab.byStatus"],
+      ["list", "tab.list"],
+    ];
+    for (const [mode, key] of tabDefs) {
+      const btn = el(doc, "button", "spiral-day-deck__tab");
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.dataset.tab = mode;
+      btn.dataset.active = String(activeTab === mode);
+      btn.textContent = messages.t("agentDeck", key);
+      bind(btn, "click", () => {
+        activeTab = mode;
+        render();
+      });
+      tabs.append(btn);
+    }
+    activeHeader.append(tabs);
+    activeSection.append(activeHeader);
+
+    const displayPool = activeWithSubagents.length > 0 || searchQuery.trim().length > 0
+      ? (activeWithSubagents.length > 0 ? activeWithSubagents : filteredSessions)
+      : snap.todaySessions;
+
+    if (displayPool.length === 0) {
+      const empty = el(doc, "p", "spiral-day-deck__empty");
+      empty.textContent = messages.t("agentDeck", "active.empty");
+      activeSection.append(empty);
+    } else if (activeTab === "project") {
+      const byProject = new Map<string, DeduplicatedSession[]>();
+      for (const s of displayPool) {
+        const key = s.projectName ?? messages.t("agentDeck", "project.unassigned");
+        const list = byProject.get(key) ?? [];
+        list.push(s);
+        byProject.set(key, list);
+      }
+      for (const [projectName, list] of byProject.entries()) {
+        const group = el(doc, "div", "spiral-day-deck__project-group");
+        group.dataset.project = projectName;
+        const header = el(doc, "div", "spiral-day-deck__project-header");
+        const titleEl = el(doc, "span", "spiral-day-deck__project-name");
+        titleEl.textContent = projectName;
+        const activeInGroup = list.filter((s) => s.status === "running" || s.status === "waiting-reply").length;
+        const badge = el(doc, "span", "spiral-day-deck__project-badge");
+        badge.textContent = messages.t("agentDeck", "project.activeCount", { count: activeInGroup });
+        header.append(titleEl, badge);
+
+        const wsPath = list.find((s) => s.workspacePath)?.workspacePath;
+        if (wsPath && options.onOpenWorkspaceFolder) {
+          const folderBtn = el(doc, "button", "spiral-day-deck__folder-btn");
+          folderBtn.type = "button";
+          folderBtn.textContent = "📂";
+          folderBtn.title = messages.t("agentDeck", "project.openFolder");
+          folderBtn.setAttribute("aria-label", messages.t("agentDeck", "project.openFolder"));
+          bind(folderBtn, "click", (event) => {
+            event.stopPropagation();
+            void options.onOpenWorkspaceFolder?.(wsPath);
+          });
+          header.append(folderBtn);
+        }
+
+        const ul = el(doc, "ul", "spiral-day-deck__session-list");
+        for (const item of buildSessionTree(list)) ul.append(renderSessionRow(item.session, item.depth));
+        group.append(header, ul);
+        activeSection.append(group);
+      }
+    } else if (activeTab === "status") {
+      for (const status of STATUS_ORDER) {
+        const list = displayPool.filter((s) => s.status === status);
+        if (list.length === 0) continue;
+        const group = el(doc, "div", "spiral-day-deck__status-group");
+        group.dataset.statusGroup = status;
+        const header = el(doc, "div", "spiral-day-deck__group-label");
+        header.textContent = `${messages.t("agentDeck", statusLabelKey(status) as "status.running")} (${list.length})`;
+        const ul = el(doc, "ul", "spiral-day-deck__session-list");
+        for (const item of buildSessionTree(list)) ul.append(renderSessionRow(item.session, item.depth));
+        group.append(header, ul);
+        activeSection.append(group);
+      }
+    } else {
+      const ul = el(doc, "ul", "spiral-day-deck__session-list");
+      for (const item of buildSessionTree(displayPool)) ul.append(renderSessionRow(item.session, item.depth));
+      activeSection.append(ul);
+    }
+    root.append(activeSection);
+
+    // 5. Recent Sessions Filter (`7天 / 30天 / 120天`) + Stack Toggle
+    const recentSection = el(doc, "section", "spiral-day-deck__section");
+    const recentHeader = el(doc, "div", "spiral-day-deck__section-header");
+    const recentTitle = el(doc, "strong", "spiral-day-deck__section-title");
+    recentTitle.textContent = messages.t("agentDeck", "recent.title");
+    const windowBtns = el(doc, "div", "spiral-day-deck__window-controls");
+    const winDefs: readonly [7 | 30 | 120, "recent.window7" | "recent.window30" | "recent.window120"][] = [
+      [7, "recent.window7"],
+      [30, "recent.window30"],
+      [120, "recent.window120"],
+    ];
+    for (const [days, key] of winDefs) {
+      const btn = el(doc, "button", "spiral-day-deck__mini-btn");
+      btn.type = "button";
+      btn.dataset.windowDays = String(days);
+      btn.dataset.active = String(recentWindow === days);
+      btn.textContent = messages.t("agentDeck", key);
+      bind(btn, "click", () => {
+        recentWindow = days;
+        render();
+      });
+      windowBtns.append(btn);
+    }
+    const stackBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+    stackBtn.type = "button";
+    stackBtn.dataset.stackToggle = recentStackMode;
+    stackBtn.textContent = messages.t(
+      "agentDeck",
+      recentStackMode === "agent" ? "recent.stackByAgent" : "recent.stackByProject",
+    );
+    bind(stackBtn, "click", () => {
+      recentStackMode = recentStackMode === "agent" ? "project" : "agent";
+      render();
+    });
+    windowBtns.append(stackBtn);
+    recentHeader.append(recentTitle, windowBtns);
+    recentSection.append(recentHeader);
+
+    if (filteredSessions.length === 0) {
+      const empty = el(doc, "p", "spiral-day-deck__empty");
+      empty.textContent = messages.t("agentDeck", "recent.empty");
+      recentSection.append(empty);
+    } else {
+      const bucketMap = new Map<string, number>();
+      for (const s of filteredSessions) {
+        const bucketKey = recentStackMode === "agent"
+          ? providerVisualMeta(s.provider).label
+          : s.projectName ?? messages.t("agentDeck", "project.unassigned");
+        bucketMap.set(bucketKey, (bucketMap.get(bucketKey) ?? 0) + s.activeMinutes);
+      }
+      const bars = el(doc, "div", "spiral-day-deck__recent-bars");
+      const totalMins = Math.max(1, [...bucketMap.values()].reduce((a, b) => a + b, 0));
+      for (const [label, mins] of [...bucketMap.entries()].sort((a, b) => b[1] - a[1])) {
+        const chip = el(doc, "div", "spiral-day-deck__recent-row");
+        const name = el(doc, "span", "spiral-day-deck__recent-name");
+        name.textContent = `${label} · ${formatDurationCompact(mins)} (${Math.round((mins / totalMins) * 100)}%)`;
+        chip.append(name);
+        bars.append(chip);
+      }
+      recentSection.append(bars);
+    }
+    root.append(recentSection);
+
+    // 6. 2-Column Agents Matrix (installed/configured + star toggle for max 2 primaries + `+ 自定义 ACP`)
+    const matrixSection = el(doc, "section", "spiral-day-deck__section");
+    const matrixHeader = el(doc, "div", "spiral-day-deck__section-header");
+    const matrixTitle = el(doc, "strong", "spiral-day-deck__section-title");
+    matrixTitle.textContent = messages.t("agentDeck", "matrix.title");
+    const addAcpBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+    addAcpBtn.type = "button";
+    addAcpBtn.dataset.deckAction = "add-acp";
+    addAcpBtn.textContent = messages.t("agentDeck", "matrix.addCustomAcp");
+    bind(addAcpBtn, "click", () => {
+      showAcpForm = !showAcpForm;
+      render();
+    });
+    matrixHeader.append(matrixTitle, addAcpBtn);
+    matrixSection.append(matrixHeader);
+
+    const matrixHint = el(doc, "p", "spiral-day-deck__hint");
+    matrixHint.textContent = `${messages.t("agentDeck", "matrix.primaryHint")} (${settings.primaryAgents.length}/${MAX_PRIMARY_AGENTS})`;
+    matrixSection.append(matrixHint);
+
+    if (showAcpForm) {
+      const form = el(doc, "div", "spiral-day-deck__acp-form");
+      const slugIn = el(doc, "input", "spiral-day-deck__acp-input");
+      slugIn.placeholder = messages.t("agentDeck", "matrix.acpSlugPlaceholder");
+      const nameIn = el(doc, "input", "spiral-day-deck__acp-input");
+      nameIn.placeholder = messages.t("agentDeck", "matrix.acpNamePlaceholder");
+      const cmdIn = el(doc, "input", "spiral-day-deck__acp-input");
+      cmdIn.placeholder = messages.t("agentDeck", "matrix.acpCommandPlaceholder");
+      const sshIn = el(doc, "input", "spiral-day-deck__acp-input");
+      sshIn.placeholder = messages.t("agentDeck", "matrix.acpSshPlaceholder");
+      const saveBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+      saveBtn.type = "button";
+      saveBtn.dataset.acpAction = "save";
+      saveBtn.textContent = messages.t("agentDeck", "matrix.acpSave");
+      bind(saveBtn, "click", () => {
+        const rawTarget = cmdIn.value.trim();
+        const isDir = rawTarget.startsWith("~") || rawTarget.startsWith("/") || rawTarget.includes("/");
+        const valid = validateCustomAcpConfig({
+          id: slugIn.value.trim(),
+          displayName: nameIn.value.trim() || slugIn.value.trim(),
+          ...(isDir ? { sessionDir: rawTarget } : { command: rawTarget }),
+          ...(sshIn.value.trim() ? { sshHost: sshIn.value.trim() } : {}),
+          enabled: true,
+        });
+        if (!valid) return;
+        showAcpForm = false;
+        void options.onAddCustomAcp?.(valid);
+        render();
+      });
+      const cancelBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+      cancelBtn.type = "button";
+      cancelBtn.textContent = messages.t("agentDeck", "matrix.acpCancel");
+      bind(cancelBtn, "click", () => {
+        showAcpForm = false;
+        render();
+      });
+      form.append(slugIn, nameIn, cmdIn, sshIn, saveBtn, cancelBtn);
+      matrixSection.append(form);
+    }
+
+    const metricsByProvider = new Map(snap.dayMetrics.providers.map((p) => [p.provider, p]));
+    const matrixGrid = el(doc, "div", "spiral-day-deck__matrix-grid");
+    const primarySet = new Set(settings.primaryAgents);
+    const visibleProviders = snap.installedProviders.filter(
+      (entry) => entry.installed || primarySet.has(entry.catalog.id) || entry.catalog.group === "acp",
+    );
+    const cardsToShow = visibleProviders.length > 0 ? visibleProviders : snap.installedProviders.slice(0, 6);
+
+    for (const entry of cardsToShow) {
+      const card = el(doc, "div", "spiral-day-deck__agent-card");
+      card.dataset.provider = entry.catalog.id;
+      card.dataset.installed = String(entry.installed);
+      const isPrimary = primarySet.has(entry.catalog.id);
+      card.dataset.primary = String(isPrimary);
+
+      const head = el(doc, "div", "spiral-day-deck__agent-card-head");
+      const name = el(doc, "span", "spiral-day-deck__agent-card-name");
+      name.textContent = entry.catalog.displayName;
+      const starBtn = el(doc, "button", "spiral-day-deck__star-btn");
+      starBtn.type = "button";
+      starBtn.dataset.starProvider = entry.catalog.id;
+      starBtn.textContent = isPrimary ? "★" : "☆";
+      starBtn.setAttribute("aria-pressed", String(isPrimary));
+      starBtn.setAttribute("aria-label", messages.t("agentDeck", "matrix.starPrimary"));
+      bind(starBtn, "click", () => void options.onTogglePrimaryAgent?.(entry.catalog.id));
+      head.append(name, starBtn);
+
+      const stats = metricsByProvider.get(entry.catalog.id);
+      const body = el(doc, "div", "spiral-day-deck__agent-card-stats");
+      if (!entry.installed && !stats) {
+        body.textContent = messages.t("agentDeck", "matrix.notInstalled");
+      } else {
+        const parts = [
+          formatDurationCompact(stats?.dedupActiveMinutes ?? 0),
+          stats?.totalTokens !== null && stats?.totalTokens !== undefined
+            ? formatMetricTokens(stats.totalTokens)
+            : "—",
+        ];
+        if (stats && stats.runningCount > 0) parts.push(`● ${stats.runningCount}`);
+        body.textContent = parts.join(" · ");
+      }
+      card.append(head, body);
+      matrixGrid.append(card);
+    }
+    matrixSection.append(matrixGrid);
+    root.append(matrixSection);
+
+    // 7. Zero-Config Passive Mode (`M19`) 3-Step Guide + 7-Day Spiral History Switcher
+    const passiveSection = el(doc, "section", "spiral-day-deck__passive-card");
+    const passiveHeader = el(doc, "div", "spiral-day-deck__section-header");
+    const passiveTitle = el(doc, "strong", "spiral-day-deck__section-title");
+    passiveTitle.textContent = messages.t("agentDeck", "passive.title");
+    const passiveToggle = el(doc, "button", "spiral-day-deck__mini-btn");
+    passiveToggle.type = "button";
+    passiveToggle.dataset.passiveToggle = String(settings.passiveAutoLogEnabled);
+    passiveToggle.textContent = messages.t(
+      "agentDeck",
+      settings.passiveAutoLogEnabled ? "passive.toggleOn" : "passive.toggleOff",
+    );
+    bind(passiveToggle, "click", () =>
+      void options.onTogglePassiveAutoLog?.(!settings.passiveAutoLogEnabled),
+    );
+    passiveHeader.append(passiveTitle, passiveToggle);
+    passiveSection.append(passiveHeader);
+
+    const steps = el(doc, "ol", "spiral-day-deck__passive-steps");
+    const stepDefs = [
+      ["passive.step1Num", "passive.step1Text"],
+      ["passive.step2Num", "passive.step2Text"],
+      ["passive.step3Num", "passive.step3Text"],
+    ] as const;
+    for (const [numKey, textKey] of stepDefs) {
+      const li = el(doc, "li", "spiral-day-deck__passive-step");
+      const num = el(doc, "span", "spiral-day-deck__step-num");
+      num.textContent = messages.t("agentDeck", numKey);
+      const txt = el(doc, "span", "spiral-day-deck__step-text");
+      txt.textContent = messages.t("agentDeck", textKey);
+      li.append(num, txt);
+      steps.append(li);
+    }
+    passiveSection.append(steps);
+
+    // 7-day spiral history switcher bar
+    const historyWrap = el(doc, "div", "spiral-day-deck__history-bar");
+    const historyLabel = el(doc, "span", "spiral-day-deck__history-label");
+    historyLabel.textContent = messages.t("agentDeck", "history.title");
+    const historyPills = el(doc, "div", "spiral-day-deck__history-pills");
+    const lastIdx = snap.sevenDayHistory.length - 1;
+    snap.sevenDayHistory.forEach((day, idx) => {
+      const pill = el(doc, "button", "spiral-day-deck__history-pill");
+      pill.type = "button";
+      pill.dataset.dateKey = day.dateKey;
+      const isSelected = selectedDateKey ? selectedDateKey === day.dateKey : idx === lastIdx;
+      pill.dataset.selected = String(isSelected);
+      const shortLabel = idx === lastIdx ? messages.t("agentDeck", "history.today") : day.dateKey.slice(5);
+      pill.textContent = `${shortLabel}${day.activeMinutes > 0 ? ` · ${formatDurationCompact(day.activeMinutes)}` : ""}`;
+      bind(pill, "click", () => {
+        selectedDateKey = day.dateKey;
+        void options.onSelectHistoryDate?.(day.dateKey);
+        render();
+      });
+      historyPills.append(pill);
+    });
+    historyWrap.append(historyLabel, historyPills);
+    passiveSection.append(historyWrap);
+    root.append(passiveSection);
+  };
+
+  const unsubscribeRuntime = options.runtime.subscribe(() => render());
+  const unsubscribeLocale = messages.subscribe(() => render());
+  render();
+
+  return Object.freeze({
+    setLocale(locale: string) {
+      if (!destroyed) messages.setLocale(locale);
+    },
+    rerender() {
+      render();
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      unsubscribeRuntime();
+      unsubscribeLocale();
+      clearRenderCleanups();
+      root.replaceChildren();
+      root.classList.remove("spiral-day-deck");
+    },
+  });
+}

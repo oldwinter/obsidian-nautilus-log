@@ -21,8 +21,16 @@ import {
   settingsOnboardingKind,
   type SettingsOnboardingKind,
 } from "./settings-onboarding";
+import type { TimingWriteStyle, V2Settings } from "../core/v2-types";
+import { createMessages } from "../i18n/resolver";
+import { agentDeckNamespace, type AgentDeckMessages } from "../ui/deck/deck-view";
 import type { ExecutionCatalog } from "../i18n/locales/en/execution";
 import type { ExecutionMessages } from "../ui/execution/shared-controls";
+
+export interface V2SettingsTabBridge {
+  readonly settings: () => V2Settings;
+  readonly update: (patch: Partial<V2Settings>) => Promise<V2Settings>;
+}
 
 export interface ExecutionSettingsDependencies {
   readonly app: App;
@@ -39,6 +47,7 @@ export interface ExecutionSettingsDependencies {
     listener: (snapshot: RuntimeSnapshot<RuntimePlanProjection>) => void,
   ) => () => void;
   readonly hostDailyNote?: () => HostDailyNoteSeed | undefined;
+  readonly v2?: V2SettingsTabBridge;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -153,6 +162,87 @@ export class SpiralDaySettingTab extends PluginSettingTab {
       );
       containerEl.append(hint);
     }
+    this.#appendV2AgentDeckSettings(containerEl, generation);
+  }
+
+  #appendV2AgentDeckSettings(containerEl: HTMLElement, generation: number): void {
+    const v2 = this.#dependencies.v2;
+    if (!v2) return;
+    const deckMessages = createMessages({
+      locale: this.#dependencies.messages.locale,
+      namespaces: { agentDeck: agentDeckNamespace },
+    }) as unknown as AgentDeckMessages;
+    const current = v2.settings();
+
+    const sectionHeading = containerEl.ownerDocument.createElement("h3");
+    sectionHeading.textContent = deckMessages.t("agentDeck", "settings.sectionTitle");
+    containerEl.append(sectionHeading);
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.agentDeckEnabled"))
+      .setDesc(deckMessages.t("agentDeck", "settings.agentDeckEnabledDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.agentDeckEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ agentDeckEnabled: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.passiveAutoLog"))
+      .setDesc(deckMessages.t("agentDeck", "settings.passiveAutoLogDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.passiveAutoLogEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ passiveAutoLogEnabled: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.verbosity"))
+      .setDesc(deckMessages.t("agentDeck", "settings.verbosityDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          concise: deckMessages.t("agentDeck", "settings.verbosityConcise"),
+          standard: deckMessages.t("agentDeck", "settings.verbosityStandard"),
+          detailed: deckMessages.t("agentDeck", "settings.verbosityDetailed"),
+        })
+        .setValue(current.recordVerbosity)
+        .onChange((value) => this.#run(generation, async () => {
+          const next: V2Settings["recordVerbosity"] =
+            value === "concise" || value === "detailed" ? value : "standard";
+          await v2.update({ recordVerbosity: next });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.timingWriteStyle"))
+      .setDesc(deckMessages.t("agentDeck", "settings.timingWriteStyleDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          "child-block": deckMessages.t("agentDeck", "settings.timingChildBlock"),
+          "inline-prefix": deckMessages.t("agentDeck", "settings.timingInlinePrefix"),
+        })
+        .setValue(current.timingWriteStyle)
+        .onChange((value) => this.#run(generation, async () => {
+          const next: TimingWriteStyle = value === "inline-prefix" ? "inline-prefix" : "child-block";
+          await v2.update({ timingWriteStyle: next });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.archiveNotePath"))
+      .setDesc(deckMessages.t("agentDeck", "settings.archiveNotePathDesc"))
+      .addText((text) => text
+        .setValue(current.archiveNotePath)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ archiveNotePath: value.trim() });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.longReplyFolder"))
+      .setDesc(deckMessages.t("agentDeck", "settings.longReplyFolderDesc"))
+      .addText((text) => text
+        .setValue(current.longReplyFolder)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ longReplyFolder: value.trim() });
+        })));
   }
 
   override hide(): void {
