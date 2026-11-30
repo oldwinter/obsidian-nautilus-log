@@ -312,6 +312,7 @@ export interface V2Settings {
   readonly memoryFolder: string;
   readonly securityAuditNotePath: string;
   readonly menuBarBridgeEnabled: boolean;
+  readonly projectAttributionOverrides?: Readonly<Record<string, string>>;
 }
 
 // Shared Waves 2-4 contracts exported from Wave 1 canonical module

@@ -33,8 +33,9 @@ export const DEFAULT_V2_SETTINGS: Readonly<V2Settings> = Object.freeze({
   recordVerbosity: "standard",
   dreamingEnabled: false,
   memoryFolder: "记忆",
-  securityAuditNotePath: "Agent 安全审计.md",
+  securityAuditNotePath: "Agent Deck/安全审计.md",
   menuBarBridgeEnabled: false,
+  projectAttributionOverrides: Object.freeze({}),
 });
 
 const SCHEDULE_PRESETS = new Set<SchedulePresetId>(["early-bird", "standard", "night-owl", "custom"]);
@@ -189,6 +190,24 @@ export function validateV2Settings(raw: unknown): V2SettingsValidationResult {
     }
   }
 
+  let projectAttributionOverrides: Readonly<Record<string, string>> =
+    DEFAULT_V2_SETTINGS.projectAttributionOverrides ?? Object.freeze({});
+  if (raw.projectAttributionOverrides !== undefined) {
+    if (isRecord(raw.projectAttributionOverrides)) {
+      const cleaned: Record<string, string> = {};
+      for (const [k, v] of Object.entries(raw.projectAttributionOverrides)) {
+        if (typeof v === "string" && k.trim().length > 0 && v.trim().length > 0 && !v.includes("\0")) {
+          cleaned[k.trim()] = v.trim();
+        } else {
+          markRepaired();
+        }
+      }
+      projectAttributionOverrides = Object.freeze(cleaned);
+    } else {
+      markRepaired();
+    }
+  }
+
   const settings: V2Settings = Object.freeze({
     schemaVersion: 1,
     journalModeEnabled: readBool(raw, "journalModeEnabled", DEFAULT_V2_SETTINGS.journalModeEnabled, markRepaired),
@@ -244,6 +263,7 @@ export function validateV2Settings(raw: unknown): V2SettingsValidationResult {
       markRepaired,
     ),
     menuBarBridgeEnabled: readBool(raw, "menuBarBridgeEnabled", DEFAULT_V2_SETTINGS.menuBarBridgeEnabled, markRepaired),
+    projectAttributionOverrides,
   });
 
   return Object.freeze({ settings, repaired });

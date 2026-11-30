@@ -85,6 +85,14 @@ export interface V2JournalCommandTitles {
   readonly openWorkbench?: string;
   readonly dispatchActiveTask?: string;
   readonly toggleFractalKanban?: string;
+  readonly dreamingReview?: string;
+  readonly memoryHealth?: string;
+  readonly openDashboard?: string;
+  readonly copyCollaborationBrief?: string;
+  readonly securityReplay7d?: string;
+  readonly securityReplay30d?: string;
+  readonly recomputeGuardrailCache?: string;
+  readonly toggleStatusPopover?: string;
 }
 
 export interface V2JournalCommandDependencies {
@@ -100,6 +108,14 @@ export interface V2JournalCommandDependencies {
   readonly openWorkbench?: () => void | Promise<void>;
   readonly dispatchActiveTask?: () => void | Promise<void>;
   readonly toggleFractalKanban?: () => void | Promise<void>;
+  readonly dreamingReview?: () => void | Promise<void>;
+  readonly memoryHealth?: () => void | Promise<void>;
+  readonly openDashboard?: () => void | Promise<void>;
+  readonly copyCollaborationBrief?: () => void | Promise<void>;
+  readonly securityReplay7d?: () => void | Promise<void>;
+  readonly securityReplay30d?: () => void | Promise<void>;
+  readonly recomputeGuardrailCache?: () => void | Promise<void>;
+  readonly toggleStatusPopover?: () => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -201,6 +217,32 @@ export class V2JournalCommandRegistry {
         icon: "columns",
         callback: () => this.#run(action),
       });
+    }
+    const optionalWave4: readonly Readonly<{
+      readonly id: string;
+      readonly title: string | undefined;
+      readonly icon: string;
+      readonly action: (() => void | Promise<void>) | undefined;
+    }>[] = [
+      { id: "v2-dreaming-review", title: titles.dreamingReview, icon: "brain", action: this.#dependencies.dreamingReview },
+      { id: "v2-memory-health", title: titles.memoryHealth, icon: "heart-pulse", action: this.#dependencies.memoryHealth },
+      { id: "v2-open-dashboard", title: titles.openDashboard, icon: "bar-chart-2", action: this.#dependencies.openDashboard },
+      { id: "v2-copy-collab-brief", title: titles.copyCollaborationBrief, icon: "clipboard-copy", action: this.#dependencies.copyCollaborationBrief },
+      { id: "v2-security-replay-7d", title: titles.securityReplay7d, icon: "shield-alert", action: this.#dependencies.securityReplay7d },
+      { id: "v2-security-replay-30d", title: titles.securityReplay30d, icon: "shield-check", action: this.#dependencies.securityReplay30d },
+      { id: "v2-recompute-guardrail-cache", title: titles.recomputeGuardrailCache, icon: "refresh-ccw", action: this.#dependencies.recomputeGuardrailCache },
+      { id: "v2-toggle-status-popover", title: titles.toggleStatusPopover, icon: "pin", action: this.#dependencies.toggleStatusPopover },
+    ];
+    for (const item of optionalWave4) {
+      if (item.action && item.title) {
+        const fn = item.action;
+        entries.push({
+          id: item.id,
+          name: item.title,
+          icon: item.icon,
+          callback: () => this.#run(fn),
+        });
+      }
     }
     for (const command of entries) {
       this.#dependencies.plugin.addCommand(command);

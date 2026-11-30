@@ -1,0 +1,73 @@
+import type { ObsidianProtocolData, Plugin } from "obsidian";
+
+export type SpiralDayProtocolIntent =
+  | Readonly<{ readonly action: "open-deck" }>
+  | Readonly<{ readonly action: "rescan" }>
+  | Readonly<{ readonly action: "open-dashboard" }>
+  | Readonly<{ readonly action: "open-workbench" }>
+  | Readonly<{ readonly action: "jump"; readonly file: string; readonly line: number }>;
+
+export interface SpiralDayProtocolHandlers {
+  readonly openDeck: () => void | Promise<void>;
+  readonly rescan: () => void | Promise<void>;
+  readonly openDashboard: () => void | Promise<void>;
+  readonly openWorkbench: () => void | Promise<void>;
+  readonly jumpToLine: (file: string, line: number) => void | Promise<void>;
+  readonly onError?: (error: unknown) => void;
+}
+
+/**
+ * Pure parser for `obsidian://spiral-day?...` protocol query parameters (`M17`).
+ * Rejects path traversal (`..`), null bytes, and unknown actions fail-closed.
+ */
+export function parseSpiralDayProtocolParams(
+  params: Readonly<Record<string, string | undefined>>,
+): SpiralDayProtocolIntent | undefined {
+  const action = (params.action ?? "").trim().toLowerCase();
+  if (action === "open-deck") return Object.freeze({ action: "open-deck" });
+  if (action === "rescan") return Object.freeze({ action: "rescan" });
+  if (action === "open-dashboard") return Object.freeze({ action: "open-dashboard" });
+  if (action === "open-workbench") return Object.freeze({ action: "open-workbench" });
+  if (action === "jump") {
+    const file = (params.file ?? "").trim();
+    if (!file || file.includes("\0") || file.includes("..")) return undefined;
+    const parsedLine = params.line !== undefined ? Number.parseInt(params.line, 10) : 0;
+    const line = Number.isInteger(parsedLine) && parsedLine >= 0 ? parsedLine : 0;
+    return Object.freeze({ action: "jump", file, line });
+  }
+  return undefined;
+}
+
+export async function dispatchSpiralDayProtocolIntent(
+  intent: SpiralDayProtocolIntent,
+  handlers: SpiralDayProtocolHandlers,
+): Promise<void> {
+  if (intent.action === "open-deck") {
+    await handlers.openDeck();
+  } else if (intent.action === "rescan") {
+    await handlers.rescan();
+  } else if (intent.action === "open-dashboard") {
+    await handlers.openDashboard();
+  } else if (intent.action === "open-workbench") {
+    await handlers.openWorkbench();
+  } else if (intent.action === "jump") {
+    await handlers.jumpToLine(intent.file, intent.line);
+  }
+}
+
+/**
+ * Registers the `obsidian://spiral-day` protocol handler on the Obsidian plugin lifecycle.
+ */
+export function registerSpiralDayProtocolHandler(
+  plugin: Plugin,
+  handlers: SpiralDayProtocolHandlers,
+): void {
+  if (typeof plugin.registerObsidianProtocolHandler !== "function") return;
+  plugin.registerObsidianProtocolHandler("spiral-day", (params: ObsidianProtocolData) => {
+    const intent = parseSpiralDayProtocolParams(params);
+    if (!intent) return;
+    void dispatchSpiralDayProtocolIntent(intent, handlers).catch((error) => {
+      handlers.onError?.(error);
+    });
+  });
+}

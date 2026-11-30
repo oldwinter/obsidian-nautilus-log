@@ -855,6 +855,42 @@ async function createLifecycleBundle() {
               globalThis.__foundationState.registrations += 1;
               this.track(() => { globalThis.__foundationState.registrations -= 1; });
             }
+            registerObsidianProtocolHandler() {
+              globalThis.__foundationState.registrations += 1;
+              this.track(() => { globalThis.__foundationState.registrations -= 1; });
+            }
+            addStatusBarItem() {
+              globalThis.__foundationState.dom += 1;
+              let removed = false;
+              const makeEl = () => ({
+                classList: classList(),
+                dataset: {},
+                style: {},
+                textContent: "",
+                type: "",
+                setAttribute() {},
+                addEventListener() {},
+                removeEventListener() {},
+                append() {},
+                replaceChildren() {},
+                remove() {},
+              });
+              const ownerDocument = {
+                createElement: makeEl,
+                body: { append() {} },
+              };
+              const element = {
+                ...makeEl(),
+                ownerDocument,
+                remove() {
+                  if (removed) return;
+                  removed = true;
+                  globalThis.__foundationState.dom -= 1;
+                },
+              };
+              this.track(() => element.remove());
+              return element;
+            }
             async loadData() { return undefined; }
             async saveData() { globalThis.__foundationState.pluginDataWrites += 1; }
             unload() {
@@ -908,6 +944,7 @@ async function runLifecycleTest() {
     },
     getAbstractFileByPath: () => null,
     getMarkdownFiles: () => [],
+    getName: () => "SandboxVault",
     on: () => eventRef,
     process: async () => {
       state.markdownWrites += 1;

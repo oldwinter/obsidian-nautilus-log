@@ -24,8 +24,87 @@ import {
 import type { TimingWriteStyle, V2Settings } from "../core/v2-types";
 import { createMessages } from "../i18n/resolver";
 import { agentDeckNamespace, type AgentDeckMessages } from "../ui/deck/deck-view";
+import { insightsNamespace, type InsightsMessages } from "../ui/dreaming/memory-review-modal";
 import type { ExecutionCatalog } from "../i18n/locales/en/execution";
 import type { ExecutionMessages } from "../ui/execution/shared-controls";
+
+export interface ExternalAgentConfigSnippet {
+  readonly client: string;
+  readonly configPathHint: string;
+  readonly snippet: string;
+}
+
+/**
+ * Generates ready-to-copy local read-only MCP / CLI snippets exposing `scripts/context-layer-query.mjs`
+ * to external coding agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode, DeepSeek Harness).
+ */
+export function buildExternalAgentConfigSnippets(
+  vaultPath: string,
+  scriptPath = "scripts/context-layer-query.mjs",
+  memoryFolder = "记忆",
+): readonly ExternalAgentConfigSnippet[] {
+  const args = [scriptPath, "--mcp", "--vault", vaultPath, "--memory-folder", memoryFolder];
+  const mcpServerEntry = {
+    command: "node",
+    args,
+  };
+  const jsonBlock = JSON.stringify({ mcpServers: { "spiral-day-context": mcpServerEntry } }, null, 2);
+  const tomlBlock = [
+    "[mcp_servers.spiral-day-context]",
+    'command = "node"',
+    `args = ${JSON.stringify(args)}`,
+  ].join("\n");
+  const cliCmd = `node ${JSON.stringify(scriptPath)} --vault ${JSON.stringify(vaultPath)} --memory-folder ${JSON.stringify(memoryFolder)} --query "<your query>" --json`;
+
+  return Object.freeze([
+    Object.freeze({
+      client: "Claude Code",
+      configPathHint: "~/.claude.json / .mcp.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "Codex",
+      configPathHint: "~/.codex/config.toml",
+      snippet: tomlBlock,
+    }),
+    Object.freeze({
+      client: "Cursor",
+      configPathHint: "~/.cursor/mcp.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "Antigravity",
+      configPathHint: "~/.gemini/antigravity/mcp_config.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "Gemini CLI",
+      configPathHint: "~/.gemini/settings.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "OpenCode",
+      configPathHint: "~/.config/opencode/opencode.json",
+      snippet: JSON.stringify(
+        {
+          mcp: {
+            "spiral-day-context": {
+              type: "local",
+              command: ["node", ...args],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    }),
+    Object.freeze({
+      client: "DeepSeek Harness",
+      configPathHint: "CLI read-only query command",
+      snippet: cliCmd,
+    }),
+  ]);
+}
 
 export interface V2SettingsTabBridge {
   readonly settings: () => V2Settings;
@@ -243,6 +322,75 @@ export class SpiralDaySettingTab extends PluginSettingTab {
         .onChange((value) => this.#run(generation, async () => {
           if (value.trim().length > 0) await v2.update({ longReplyFolder: value.trim() });
         })));
+
+    const insightMessages = createMessages({
+      locale: this.#dependencies.messages.locale,
+      namespaces: { insights: insightsNamespace },
+    }) as unknown as InsightsMessages;
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.dreamingEnabled"))
+      .setDesc(insightMessages.t("insights", "settings.dreamingEnabledDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.dreamingEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ dreamingEnabled: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.memoryFolder"))
+      .setDesc(insightMessages.t("insights", "settings.memoryFolderDesc"))
+      .addText((text) => text
+        .setValue(current.memoryFolder)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ memoryFolder: value.trim() });
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.securityAuditPath"))
+      .setDesc(insightMessages.t("insights", "settings.securityAuditPathDesc"))
+      .addText((text) => text
+        .setValue(current.securityAuditNotePath)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ securityAuditNotePath: value.trim() });
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.menuBarBridge"))
+      .setDesc(insightMessages.t("insights", "settings.menuBarBridgeDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.menuBarBridgeEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ menuBarBridgeEnabled: value });
+        })));
+
+    // External Agent Access (MCP / CLI) snippet generator
+    const extSec = containerEl.ownerDocument.createElement("section");
+    extSec.className = "spiral-day-ext-access";
+    const extHeading = containerEl.ownerDocument.createElement("h4");
+    extHeading.textContent = insightMessages.t("insights", "settings.extAccessTitle");
+    const extDesc = containerEl.ownerDocument.createElement("p");
+    extDesc.textContent = insightMessages.t("insights", "settings.extAccessDesc");
+    extSec.append(extHeading, extDesc);
+
+    const adapter = this.#dependencies.app.vault.adapter as unknown as { basePath?: string } | undefined;
+    const vaultRoot = adapter?.basePath ?? "<VAULT_PATH>";
+    const snippets = buildExternalAgentConfigSnippets(
+      vaultRoot,
+      `${vaultRoot}/.obsidian/plugins/spiral-day/scripts/context-layer-query.mjs`,
+      current.memoryFolder,
+    );
+    for (const item of snippets) {
+      const details = containerEl.ownerDocument.createElement("details");
+      const summary = containerEl.ownerDocument.createElement("summary");
+      summary.textContent = `${item.client} (${item.configPathHint})`;
+      const pre = containerEl.ownerDocument.createElement("pre");
+      pre.className = "spiral-day-ext-access__code";
+      pre.textContent = item.snippet;
+      details.append(summary, pre);
+      extSec.append(details);
+    }
+    containerEl.append(extSec);
   }
 
   override hide(): void {
