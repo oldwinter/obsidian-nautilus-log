@@ -82,6 +82,24 @@
     },
     {
       "source": "README.md",
+      "href": "scripts/context-layer-query.mjs",
+      "target": "scripts/context-layer-query.mjs",
+      "occurrence": 1
+    },
+    {
+      "source": "README.md",
+      "href": "companion/macos/README.md",
+      "target": "companion/macos/README.md",
+      "occurrence": 1
+    },
+    {
+      "source": "README.md",
+      "href": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "target": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "occurrence": 1
+    },
+    {
+      "source": "README.md",
       "href": "docs/implementation-dossier.md",
       "target": "docs/implementation-dossier.md",
       "occurrence": 1

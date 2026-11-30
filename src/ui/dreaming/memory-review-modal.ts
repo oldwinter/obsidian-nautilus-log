@@ -71,7 +71,7 @@ export function mountMemoryReviewModalContent(
 
     const meta = doc.createElement("div");
     meta.className = "spiral-day-memory-review__meta";
-    meta.textContent = `${item.type} · ${item.date || "今日"}${item.project ? ` · [[${item.project}]]` : ""}`;
+    meta.textContent = `${item.type} · ${item.date || messages.t("insights", "dreaming.todayFallback")}${item.project ? ` · [[${item.project}]]` : ""}`;
     container.append(meta);
 
     const card = doc.createElement("div");

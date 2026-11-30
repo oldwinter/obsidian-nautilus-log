@@ -1,4 +1,5 @@
 import { indentationWidth, parseV2ListLine } from "../core/grammar-v2";
+import { findClosedFenceLineRanges } from "../core/text-lines";
 
 export interface CandidateContextNote {
   readonly path: string;
@@ -110,34 +111,6 @@ function globToRegExp(glob: string): RegExp {
 function matchesAnyGlob(notePath: string, globs: readonly string[]): boolean {
   const normalized = notePath.replaceAll("\\", "/").replace(/^\/+/, "");
   return globs.some((g) => g.trim().length > 0 && globToRegExp(g).test(normalized));
-}
-
-/**
- * Computes closed fenced-code-block line ranges starting from `startLine`.
- * Unclosed fences are intentionally NOT treated as code fences so an unclosed
- * triple-backtick can never hide `#private` tags later in the note.
- */
-function findClosedFenceLineRanges(lines: readonly string[], startLine: number): readonly Readonly<[number, number]>[] {
-  const ranges: Array<readonly [number, number]> = [];
-  for (let i = startLine; i < lines.length; i += 1) {
-    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i]!);
-    if (!openMatch) continue;
-    const fenceChar = openMatch[1]![0]!;
-    const fenceLen = openMatch[1]!.length;
-    let closeLine = -1;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[j]!);
-      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
-        closeLine = j;
-        break;
-      }
-    }
-    if (closeLine >= 0) {
-      ranges.push([i, closeLine]);
-      i = closeLine;
-    }
-  }
-  return ranges;
 }
 
 function isLineInRanges(lineIndex: number, ranges: readonly Readonly<[number, number]>[]): boolean {

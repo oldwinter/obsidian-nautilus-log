@@ -14,6 +14,9 @@ export const enInsights = Object.freeze({
   "dreaming.saveNext": "Save & Next",
   "dreaming.skip": "Skip",
   "dreaming.empty": "No pending memories waiting for review.",
+  "dreaming.todayFallback": "Today",
+  "dreaming.noticeEmpty": "No new memories waiting for review.",
+  "dreaming.noticeCompleted": "Memory review completed and 记忆.base updated.",
   "dreaming.healthTitle": "Memory Health Check",
   "dreaming.healthSummary": (({
     total,
@@ -67,6 +70,68 @@ export const enInsights = Object.freeze({
   "dashboard.sortTokens": "Tokens",
   "dashboard.sortSessions": "Sessions",
   "dashboard.sortName": "Name",
+  "dashboard.modelRow": (({
+    model,
+    tokens,
+    cachePart,
+    rounds,
+    duration,
+  }: {
+    readonly model: string;
+    readonly tokens: string;
+    readonly cachePart: string;
+    readonly rounds: number;
+    readonly duration: string;
+  }) => `${model} · ${tokens}${cachePart} · ${rounds} rounds · ${duration}`) as MessageFunction<{
+    model: string;
+    tokens: string;
+    cachePart: string;
+    rounds: number;
+    duration: string;
+  }>,
+  "dashboard.cacheHitPart": (({ percent }: { readonly percent: number }) =>
+    ` · Cache ${percent}%`) as MessageFunction<{ percent: number }>,
+  "dashboard.noticeCopiedBrief": "Copied AI collaboration brief to clipboard.",
+  "dashboard.noticeCopied30dBrief": "Copied 30-day AI collaboration brief.",
+  "popover.statusBarCompact": (({
+    duration,
+    tokens,
+    running,
+    waiting,
+  }: {
+    readonly duration: string;
+    readonly tokens: string;
+    readonly running: number;
+    readonly waiting: number;
+  }) => `🤖 ${duration} · ${tokens} · ${running} run ${waiting} wait`) as MessageFunction<{
+    duration: string;
+    tokens: string;
+    running: number;
+    waiting: number;
+  }>,
+  "security.auditWritten": (({
+    path,
+    sessions,
+    calls,
+  }: {
+    readonly path: string;
+    readonly sessions: number;
+    readonly calls: number;
+  }) =>
+    `Security replay report written to ${path} (${sessions} sessions scanned, ${calls} tool calls replayed).`) as MessageFunction<{
+    path: string;
+    sessions: number;
+    calls: number;
+  }>,
+  "security.auditFailed": (({ path }: { readonly path: string }) =>
+    `Failed to write security audit report: ${path}`) as MessageFunction<{ path: string }>,
+  "security.guardrailsReloaded": (({ count }: { readonly count: number }) =>
+    `Reloaded ACP guardrails cache (${count} allowlist rule(s)).`) as MessageFunction<{ count: number }>,
+  "squad.checkInNotice": (({ title, minutes }: { readonly title: string; readonly minutes: number }) =>
+    `Squad check-in: "${title}" has been running for ${minutes}m with no update.`) as MessageFunction<{
+    title: string;
+    minutes: number;
+  }>,
   "popover.pinnedOn": "Pinned · Always visible",
   "popover.pinnedOff": "Pin on top",
   "popover.doing": "DOING",
@@ -79,7 +144,7 @@ export const enInsights = Object.freeze({
   "popover.hide": "Hide",
   "popover.empty": "No active sessions today.",
   "settings.extAccessTitle": "External Agent Access (MCP / CLI)",
-  "settings.extAccessDesc": "Read-only local vault memory & note search via scripts/context-layer-query.mjs (excludes private notes).",
+  "settings.extAccessDesc": "Read-only local vault memory & note search via standalone scripts/context-layer-query.mjs (excludes private notes). Obsidian plugin releases only ship main.js/manifest.json/styles.css — place scripts/context-layer-query.mjs from the Spiral Day repo locally and replace <SPIRAL_DAY_REPO> below.",
   "settings.dreamingEnabled": "Enable Dreaming 2.0",
   "settings.dreamingEnabledDesc": "Distill candidate memories from confirmed Daily Note tasks and Q&A resolutions.",
   "settings.memoryFolder": "Memory notes folder",

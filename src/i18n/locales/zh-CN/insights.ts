@@ -13,6 +13,9 @@ export const zhCNInsights = Object.freeze({
   "dreaming.saveNext": "保存并下一条",
   "dreaming.skip": "跳过",
   "dreaming.empty": "当前没有待审阅记忆。",
+  "dreaming.todayFallback": "今日",
+  "dreaming.noticeEmpty": "暂无新的待审阅记忆。",
+  "dreaming.noticeCompleted": "记忆审阅已完成，已更新 记忆.base。",
   "dreaming.healthTitle": "记忆健康检查",
   "dreaming.healthSummary": ({ total, valid, pending, issues }) =>
     `共 ${total} 条 · 有效 ${valid} · 待审阅 ${pending} · 发现 ${issues} 项提醒`,
@@ -45,6 +48,18 @@ export const zhCNInsights = Object.freeze({
   "dashboard.sortTokens": "Token",
   "dashboard.sortSessions": "会话",
   "dashboard.sortName": "名称",
+  "dashboard.modelRow": ({ model, tokens, cachePart, rounds, duration }) =>
+    `${model} · ${tokens}${cachePart} · ${rounds} 轮 · ${duration}`,
+  "dashboard.cacheHitPart": ({ percent }) => ` · 缓存 ${percent}%`,
+  "dashboard.noticeCopiedBrief": "已复制 AI 协作简报到剪贴板。",
+  "dashboard.noticeCopied30dBrief": "已复制最近 30 天 AI 协作简报。",
+  "popover.statusBarCompact": ({ duration, tokens, running, waiting }) =>
+    `🤖 ${duration} · ${tokens} · ${running}跑 ${waiting}等`,
+  "security.auditWritten": ({ path, sessions, calls }) =>
+    `安全回放报告已写入 ${path}（扫描 ${sessions} 会话，回放 ${calls} 工具调用）。`,
+  "security.auditFailed": ({ path }) => `写入安全审计报告失败：${path}`,
+  "security.guardrailsReloaded": ({ count }) => `已重算 ACP 护栏缓存：加载 ${count} 条白名单规则。`,
+  "squad.checkInNotice": ({ title, minutes }) => `小队巡检：「${title}」已持续运行 ${minutes} 分钟无进展。`,
   "popover.pinnedOn": "已置顶 · 始终显示",
   "popover.pinnedOff": "置顶悬浮",
   "popover.doing": "DOING",
@@ -57,7 +72,7 @@ export const zhCNInsights = Object.freeze({
   "popover.hide": "隐藏",
   "popover.empty": "今日暂无活跃会话。",
   "settings.extAccessTitle": "外部 Agent 只读上下文接入（MCP / CLI）",
-  "settings.extAccessDesc": "通过 scripts/context-layer-query.mjs 向外部 CLI 暴露只读记忆与笔记检索（自动排除 private 笔记）。",
+  "settings.extAccessDesc": "通过独立零依赖脚本 scripts/context-layer-query.mjs 向外部 CLI 暴露只读记忆与笔记检索（自动排除 private 笔记）。Obsidian 插件发布包仅含 main.js / manifest.json / styles.css，请从 Spiral Day 仓库获取 scripts/context-layer-query.mjs 并将下方 <SPIRAL_DAY_REPO> 替换为本地路径。",
   "settings.dreamingEnabled": "启用 Dreaming 2.0 记忆提炼",
   "settings.dreamingEnabledDesc": "从已确认的日记任务、AI 轮次结论与问答决策中提炼待审阅记忆。",
   "settings.memoryFolder": "记忆笔记目录",

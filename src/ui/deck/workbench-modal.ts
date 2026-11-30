@@ -146,18 +146,85 @@ export function mountWorkbenchModalContent(
     presetSection.append(presetLabel, presetRow);
     container.append(presetSection);
 
-    // Role -> Agent assignment cards
+    const providerChoices: AgentProviderId[] = [
+      ...new Set<AgentProviderId>([
+        ...options.readiness.filter((r) => r.installed).map((r) => r.provider),
+        ...options.readiness.map((r) => r.provider),
+        "claude",
+        "codex",
+        "antigravity",
+        "gemini-cli",
+        "deepseek-harness",
+      ]),
+    ];
+
+    // Role -> Agent assignment cards (with per-role provider dropdown)
     const roleGrid = doc.createElement("div");
     roleGrid.className = "spiral-day-workbench-modal__roles";
     for (const role of assigned.roles) {
       const card = doc.createElement("div");
       card.className = "spiral-day-workbench-modal__role-card";
       card.dataset.roleId = role.roleId;
-      card.dataset.provider = role.provider;
-      card.textContent = `${role.roleName} → @${role.provider}`;
+      const roleSub = subtasks.find((s) => s.roleId === role.roleId);
+      const currentProvider = roleSub?.provider ?? role.provider;
+      card.dataset.provider = currentProvider;
+
+      const roleLabel = doc.createElement("span");
+      roleLabel.className = "spiral-day-workbench-modal__role-name";
+      roleLabel.textContent = `${role.roleName} →`;
+
+      const roleSel = doc.createElement("select");
+      roleSel.className = "spiral-day-workbench-modal__role-select";
+      roleSel.dataset.roleSelect = role.roleId;
+      for (const pid of providerChoices) {
+        const opt = doc.createElement("option");
+        opt.value = pid;
+        opt.textContent = `@${pid}`;
+        roleSel.append(opt);
+      }
+      roleSel.value = currentProvider;
+      roleSel.addEventListener("change", () => {
+        const nextProvider = roleSel.value as AgentProviderId;
+        subtasks = subtasks.map((s) =>
+          s.roleId === role.roleId ? Object.freeze({ ...s, provider: nextProvider }) : s,
+        );
+        render();
+      });
+
+      card.append(roleLabel, roleSel);
       roleGrid.append(card);
     }
     container.append(roleGrid);
+
+    // Work / Permission Mode 4-segment bar (`Plan | Auto | Accept edits | Manual`)
+    const modeRow = doc.createElement("div");
+    modeRow.className = "spiral-day-workbench-modal__mode-row";
+    const modeLabel = doc.createElement("span");
+    modeLabel.className = "spiral-day-workbench-modal__section-label";
+    modeLabel.textContent = messages.t("kanban", "workbench.modeLabel");
+    const modeSeg = doc.createElement("div");
+    modeSeg.className = "spiral-day-workbench-modal__mode-seg";
+    const modes: readonly [PermissionMode, "dispatch.modePlan" | "dispatch.modeAuto" | "dispatch.modeAcceptEdits" | "dispatch.modeManual"][] = [
+      ["plan", "dispatch.modePlan"],
+      ["auto", "dispatch.modeAuto"],
+      ["accept-edits", "dispatch.modeAcceptEdits"],
+      ["manual", "dispatch.modeManual"],
+    ];
+    for (const [m, key] of modes) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "spiral-day-workbench-modal__mode-btn";
+      btn.dataset.permissionMode = m;
+      btn.dataset.active = String(permissionMode === m);
+      btn.textContent = messages.t("kanban", key);
+      btn.addEventListener("click", () => {
+        permissionMode = m;
+        render();
+      });
+      modeSeg.append(btn);
+    }
+    modeRow.append(modeLabel, modeSeg);
+    container.append(modeRow);
 
     // Steward & Auto-follow-up toggles
     const stewardRow = doc.createElement("div");
@@ -247,7 +314,7 @@ export function mountWorkbenchModalContent(
         ...subtasks,
         Object.freeze({
           id: `sub-${subtasks.length + 1}`,
-          title: `新增子任务 ${subtasks.length + 1}`,
+          title: messages.t("kanban", "workbench.newSubtaskDefault", { index: subtasks.length + 1 }),
           roleId: "custom",
           provider: assigned.stewardProvider,
           batch: 1 as const,
@@ -301,28 +368,57 @@ export function mountWorkbenchModalContent(
       batchBadge.className = "spiral-day-kanban__batch-badge";
       batchBadge.textContent = `B${sub.batch}`;
 
-      const agentChip = doc.createElement("span");
-      agentChip.className = "spiral-day-kanban__agent-chip";
-      agentChip.textContent = `@${sub.provider}`;
+      const agentSel = doc.createElement("select");
+      agentSel.className = "spiral-day-workbench-modal__agent-select";
+      agentSel.dataset.subtaskAgent = sub.id;
+      for (const pid of providerChoices) {
+        const opt = doc.createElement("option");
+        opt.value = pid;
+        opt.textContent = `@${pid}`;
+        agentSel.append(opt);
+      }
+      agentSel.value = sub.provider;
+      agentSel.addEventListener("change", () => {
+        const current = subtasks[idx] ?? sub;
+        subtasks[idx] = Object.freeze({ ...current, provider: agentSel.value as AgentProviderId });
+      });
+
+      const modelIn = doc.createElement("input");
+      modelIn.type = "text";
+      modelIn.className = "spiral-day-workbench-modal__model-input";
+      modelIn.dataset.subtaskModel = sub.id;
+      modelIn.placeholder = messages.t("kanban", "workbench.modelPlaceholder");
+      modelIn.value = sub.model ?? "";
+      modelIn.addEventListener("input", () => {
+        const current = subtasks[idx] ?? sub;
+        const mVal = modelIn.value.trim();
+        subtasks[idx] = Object.freeze({
+          ...current,
+          ...(mVal ? { model: mVal } : {}),
+        });
+      });
 
       const titleIn = doc.createElement("input");
       titleIn.type = "text";
       titleIn.className = "spiral-day-workbench-modal__subtask-input";
       titleIn.value = sub.title;
       titleIn.addEventListener("input", () => {
-        subtasks[idx] = Object.freeze({ ...sub, title: titleIn.value });
+        const current = subtasks[idx] ?? sub;
+        subtasks[idx] = Object.freeze({ ...current, title: titleIn.value });
       });
 
       const removeBtn = doc.createElement("button");
       removeBtn.type = "button";
       removeBtn.className = "spiral-day-workbench-modal__remove-btn";
       removeBtn.textContent = "×";
+      removeBtn.title = messages.t("kanban", "workbench.removeSubtask");
+      removeBtn.setAttribute?.("aria-label", messages.t("kanban", "workbench.removeSubtask"));
       removeBtn.addEventListener("click", () => {
         subtasks = subtasks.filter((item) => item.id !== sub.id);
         render();
       });
 
-      li.append(batchBadge, agentChip, titleIn, removeBtn);
+      li.append(batchBadge, agentSel, modelIn, titleIn, removeBtn);
       list.append(li);
     });
     container.append(list);

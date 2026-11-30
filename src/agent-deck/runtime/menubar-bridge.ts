@@ -44,9 +44,16 @@ export interface MenubarBridgeDependencies {
   readonly runtime: AgentDeckRuntime;
   readonly getVaultName: () => string;
   readonly isEnabled: () => boolean;
+  readonly getLocale?: () => string;
+  readonly resolveLineNumber?: (path: string, blockId?: string) => Promise<number> | number;
   readonly debounceMs?: number;
   readonly stateFilePath?: string;
   readonly now?: () => number;
+}
+
+export interface MenubarBridgeBuildOptions {
+  readonly locale?: string;
+  readonly resolvedLines?: ReadonlyMap<string, number>;
 }
 
 export function buildObsidianDeepLink(
@@ -69,7 +76,10 @@ export function buildMenubarBridgePayload(
   snapshot: AgentDeckRuntimeSnapshot,
   vaultName: string,
   nowEpochMs: number,
+  options: MenubarBridgeBuildOptions = {},
 ): MenubarBridgePayload {
+  const isZh = (options.locale ?? "zh-CN").toLowerCase().startsWith("zh");
+  const unassignedLabel = isZh ? "未归属工作区" : "Unassigned Workspace";
   const agentPills: MenubarAgentPill[] = snapshot.dayMetrics.providers.map((p) =>
     Object.freeze({
       provider: p.provider,
@@ -82,13 +92,15 @@ export function buildMenubarBridgePayload(
   const sessions: MenubarSessionEntry[] = snapshot.todaySessions.map((s: DeduplicatedSession) => {
     const lastRound = s.rounds[s.rounds.length - 1];
     const summary = lastRound?.conclusion || lastRound?.taskSummary || s.firstPrompt || s.title;
+    const lineKey = s.boundNotePath ? `${s.boundNotePath}#${s.boundBlockId ?? ""}` : "";
+    const resolvedLine = lineKey ? (options.resolvedLines?.get(lineKey) ?? 0) : 0;
     const deepLink = s.boundNotePath
-      ? buildObsidianDeepLink(vaultName, "jump", { file: s.boundNotePath, line: 0 })
+      ? buildObsidianDeepLink(vaultName, "jump", { file: s.boundNotePath, line: resolvedLine })
       : buildObsidianDeepLink(vaultName, "open-deck");
     return Object.freeze({
       sessionId: s.sessionId,
       provider: s.provider,
-      project: s.projectName ?? "未归属工作区",
+      project: s.projectName ?? unassignedLabel,
       status: s.status,
       title: s.title,
       summary: summary.slice(0, 140),
@@ -149,11 +161,35 @@ export class MenubarBridge {
     });
   }
 
+  stop(): void {
+    this.#clearTimer();
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
+  }
+
   async flushNow(snapshot = this.#deps.runtime.snapshot): Promise<boolean> {
     if (this.#disposed || !this.#deps.host.isDesktop || !this.#deps.isEnabled()) return false;
     this.#clearTimer();
     const now = this.#deps.now ? this.#deps.now() : Date.now();
-    const payload = buildMenubarBridgePayload(snapshot, this.#deps.getVaultName(), now);
+    const resolvedLines = new Map<string, number>();
+    if (this.#deps.resolveLineNumber) {
+      for (const s of snapshot.todaySessions) {
+        if (!s.boundNotePath) continue;
+        const key = `${s.boundNotePath}#${s.boundBlockId ?? ""}`;
+        if (resolvedLines.has(key)) continue;
+        try {
+          const line = await this.#deps.resolveLineNumber(s.boundNotePath, s.boundBlockId);
+          if (Number.isInteger(line) && line >= 0) resolvedLines.set(key, line);
+        } catch {
+          // keep 0 fallback on lookup failure
+        }
+      }
+    }
+    const locale = this.#deps.getLocale?.();
+    const payload = buildMenubarBridgePayload(snapshot, this.#deps.getVaultName(), now, {
+      ...(locale ? { locale } : {}),
+      resolvedLines,
+    });
     const json = `${JSON.stringify(payload, null, 2)}\n`;
     if (json === this.#lastSerialized) return false;
     const written = await this.#deps.host.writeTextAtomic(this.#statePath, json);

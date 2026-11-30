@@ -1,5 +1,6 @@
 import { indentationWidth, parseSessionLinkChild, parseV2ListLine } from "../../core/grammar-v2";
 import { rewriteLineStatus } from "../../core/task-state";
+import { detectLineEnding } from "../../core/text-lines";
 import type {
   AgentProviderId,
   CustomAcpProviderEntry,
@@ -14,7 +15,7 @@ import {
   type JournalTextPort,
 } from "../../workspace/block-write-queue";
 import type { LocalHostPort } from "../host/host-port";
-import { buildSshInvocation } from "../host/ssh-command";
+import { buildSshInvocation, posixShellQuote } from "../host/ssh-command";
 
 export interface GuardrailEvaluation {
   readonly allowed: boolean;
@@ -156,10 +157,6 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
   return Object.freeze({ command: cmd, args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
 }
 
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
-}
-
 async function markSourceTaskDelegated(
   queue: BlockWriteQueue,
   port: JournalTextPort,
@@ -221,17 +218,58 @@ export interface AcpDispatcherDependencies {
   readonly queue: BlockWriteQueue;
   readonly textPort: JournalTextPort;
   readonly guardrails?: GuardrailCheckPort;
+  readonly getTimeoutMs?: () => number;
   readonly now?: () => number;
+}
+
+const DEFAULT_DISPATCH_TIMEOUT_MS = 900_000;
+
+/**
+ * Builds a shell-injection-safe terminal launch invocation for `destination: "terminal"`.
+ * Returns `undefined` when the current platform has no safe native terminal wrapper.
+ */
+export function buildTerminalLaunchSpec(
+  platform: LocalHostPort["platform"],
+  invocation: DispatchInvocationSpec,
+): DispatchInvocationSpec | undefined {
+  if (platform === "darwin") {
+    const cdPrefix = invocation.cwd ? `cd ${posixShellQuote(invocation.cwd)} && ` : "";
+    const commandString = `${cdPrefix}${[invocation.command, ...invocation.args].map(posixShellQuote).join(" ")}`;
+    return Object.freeze({
+      command: "osascript",
+      args: Object.freeze([
+        "-e",
+        "on run argv",
+        "-e",
+        'tell application "Terminal" to do script (item 1 of argv)',
+        "-e",
+        "end run",
+        "--",
+        commandString,
+      ]),
+      ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+    });
+  }
+  if (platform === "linux") {
+    return Object.freeze({
+      command: "x-terminal-emulator",
+      args: Object.freeze(["-e", invocation.command, ...invocation.args]),
+      ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+    });
+  }
+  return undefined;
 }
 
 /**
  * Manages safe local/SSH Agent dispatch, pre-dispatch guardrails, atomic journal delegation
- * (`TODO -> DELEGATED` + `🔗` link), and background job tracking with cancel & retry.
+ * (`TODO -> DELEGATED` + `🔗` link), cancellable child processes (`AbortController`),
+ * configurable dispatch timeouts, and background job tracking with cancel & retry.
  */
 export class AcpDispatcher {
   readonly #deps: AcpDispatcherDependencies;
   readonly #jobs = new Map<string, DispatchJobRecord>();
   readonly #requests = new Map<string, DispatchRequest>();
+  readonly #controllers = new Map<string, AbortController>();
   readonly #cancelled = new Set<string>();
   readonly #listeners = new Set<(jobs: readonly DispatchJobRecord[]) => void>();
   #seq = 0;
@@ -252,6 +290,11 @@ export class AcpDispatcher {
   }
 
   dispose(): void {
+    for (const [jobId, controller] of [...this.#controllers.entries()]) {
+      this.#cancelled.add(jobId);
+      controller.abort();
+    }
+    this.#controllers.clear();
     this.#listeners.clear();
   }
 
@@ -336,17 +379,57 @@ export class AcpDispatcher {
     this.#requests.set(jobId, effectiveReq);
     this.#emit();
 
+    const controller = new AbortController();
+    this.#controllers.set(jobId, controller);
+
     if (effectiveReq.destination === "desktop-handoff" && invocation.cwd) {
       await this.#deps.host.openExternalPath(invocation.cwd);
     }
 
-    const spawnResult = await this.#deps.host.spawnLocal(invocation.command, invocation.args, {
-      ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
-      timeoutMs: 60_000,
-    });
+    const timeoutMs = Math.max(
+      5_000,
+      this.#deps.getTimeoutMs ? this.#deps.getTimeoutMs() : DEFAULT_DISPATCH_TIMEOUT_MS,
+    );
+
+    let spawnResult;
+    try {
+      if (effectiveReq.destination === "terminal") {
+        const termSpec = buildTerminalLaunchSpec(this.#deps.host.platform, invocation);
+        if (termSpec) {
+          const termRes = await this.#deps.host.spawnLocal(termSpec.command, termSpec.args, {
+            ...(termSpec.cwd ? { cwd: termSpec.cwd } : {}),
+            timeoutMs,
+            signal: controller.signal,
+          });
+          // If platform terminal wrapper is absent (`ENOENT`), fall back cleanly to direct execution
+          spawnResult =
+            !termRes.ok && termRes.errorCode === "ENOENT"
+              ? await this.#deps.host.spawnLocal(invocation.command, invocation.args, {
+                  ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+                  timeoutMs,
+                  signal: controller.signal,
+                })
+              : termRes;
+        } else {
+          spawnResult = await this.#deps.host.spawnLocal(invocation.command, invocation.args, {
+            ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+            timeoutMs,
+            signal: controller.signal,
+          });
+        }
+      } else {
+        spawnResult = await this.#deps.host.spawnLocal(invocation.command, invocation.args, {
+          ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+          timeoutMs,
+          signal: controller.signal,
+        });
+      }
+    } finally {
+      this.#controllers.delete(jobId);
+    }
 
     const endedAtEpochMs = this.#deps.now ? this.#deps.now() : Date.now();
-    const wasCancelled = this.#cancelled.has(jobId);
+    const wasCancelled = this.#cancelled.has(jobId) || spawnResult.aborted === true;
     const finalJob: DispatchJobRecord = Object.freeze({
       ...runningJob,
       state: wasCancelled ? "cancelled" : spawnResult.ok ? "completed" : "failed",
@@ -374,6 +457,11 @@ export class AcpDispatcher {
     const existing = this.#jobs.get(jobId);
     if (!existing || existing.state === "completed" || existing.state === "cancelled") return false;
     this.#cancelled.add(jobId);
+    const controller = this.#controllers.get(jobId);
+    if (controller) {
+      controller.abort();
+      this.#controllers.delete(jobId);
+    }
     this.#jobs.set(
       jobId,
       Object.freeze({

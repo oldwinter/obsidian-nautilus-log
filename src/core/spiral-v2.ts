@@ -446,8 +446,8 @@ export function summarizeAgentCollaboration(
   });
 }
 
-export function formatCompactTokens(tokens: number | null): string {
-  if (tokens === null || !Number.isFinite(tokens)) return "用量未提供";
+export function formatCompactTokens(tokens: number | null, unavailableLabel = "用量未提供"): string {
+  if (tokens === null || !Number.isFinite(tokens)) return unavailableLabel;
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
   if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
   return String(Math.round(tokens));

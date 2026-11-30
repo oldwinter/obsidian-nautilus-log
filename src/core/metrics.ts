@@ -82,7 +82,10 @@ export function sumUnionMinutes(intervals: readonly TimeRangeInterval[]): number
   return Math.round(totalMs / 60_000);
 }
 
-function sessionIntervals(session: CollectedSession): readonly TimeRangeInterval[] {
+export function extractSessionIntervals(session: CollectedSession): readonly TimeRangeInterval[] {
+  if (session.intervals && session.intervals.length > 0) {
+    return mergeTimeIntervals(session.intervals);
+  }
   const roundIntervals: TimeRangeInterval[] = [];
   for (const round of session.rounds) {
     if (
@@ -93,19 +96,56 @@ function sessionIntervals(session: CollectedSession): readonly TimeRangeInterval
       roundIntervals.push({ startMs: round.startedAtEpochMs, endMs: round.endedAtEpochMs });
     }
   }
-  if (roundIntervals.length > 0) return roundIntervals;
+  if (roundIntervals.length > 0) return mergeTimeIntervals(roundIntervals);
+  if (session.activeMinutes > 0) {
+    const activeMs = session.activeMinutes * 60_000;
+    if (session.lastActiveAtEpochMs > session.startedAtEpochMs) {
+      const rawSpanMs = session.lastActiveAtEpochMs - session.startedAtEpochMs;
+      // Avoid counting multi-hour idle gaps as active duration when activeMinutes is strictly smaller
+      const endMs = rawSpanMs > activeMs ? session.startedAtEpochMs + activeMs : session.lastActiveAtEpochMs;
+      return [{ startMs: session.startedAtEpochMs, endMs }];
+    }
+    return [{ startMs: session.startedAtEpochMs, endMs: session.startedAtEpochMs + activeMs }];
+  }
   if (session.lastActiveAtEpochMs > session.startedAtEpochMs) {
     return [{ startMs: session.startedAtEpochMs, endMs: session.lastActiveAtEpochMs }];
   }
-  if (session.activeMinutes > 0) {
-    return [
-      {
-        startMs: session.startedAtEpochMs,
-        endMs: session.startedAtEpochMs + session.activeMinutes * 60_000,
-      },
-    ];
-  }
   return [];
+}
+
+function clipIntervalsToWindow(
+  intervals: readonly TimeRangeInterval[],
+  window?: TimeRangeInterval,
+): readonly TimeRangeInterval[] {
+  if (!window) return intervals;
+  const clipped: TimeRangeInterval[] = [];
+  for (const iv of intervals) {
+    const startMs = Math.max(window.startMs, iv.startMs);
+    const endMs = Math.min(window.endMs, iv.endMs);
+    if (endMs > startMs) clipped.push({ startMs, endMs });
+  }
+  return clipped;
+}
+
+function sumIntervalMs(intervals: readonly TimeRangeInterval[]): number {
+  const merged = mergeTimeIntervals(intervals);
+  return merged.reduce((sum, iv) => sum + (iv.endMs - iv.startMs), 0);
+}
+
+function sessionWindowTokenFraction(
+  session: CollectedSession,
+  rawIntervals: readonly TimeRangeInterval[],
+  clippedIntervals: readonly TimeRangeInterval[],
+  window?: TimeRangeInterval,
+): number {
+  if (!window) return 1;
+  const totalMs = sumIntervalMs(rawIntervals);
+  if (totalMs <= 0) {
+    return session.lastActiveAtEpochMs >= window.startMs && session.lastActiveAtEpochMs < window.endMs ? 1 : 0;
+  }
+  const clippedMs = sumIntervalMs(clippedIntervals);
+  if (clippedMs >= totalMs) return 1;
+  return Math.max(0, Math.min(1, clippedMs / totalMs));
 }
 
 function resolvedSessionTotalTokens(session: CollectedSession): number | null {
@@ -139,8 +179,11 @@ export function computeTokenCylinders(totalTokens: number | null): number {
 /**
  * Compact human-readable token formatter (`42k`, `1.4M`, `8.8B`, or `用量未提供`).
  */
-export function formatMetricTokens(totalTokens: number | null): string {
-  if (totalTokens === null || !Number.isFinite(totalTokens)) return "用量未提供";
+export function formatMetricTokens(
+  totalTokens: number | null,
+  unavailableLabel = "用量未提供",
+): string {
+  if (totalTokens === null || !Number.isFinite(totalTokens)) return unavailableLabel;
   if (totalTokens >= 1_000_000_000) return `${(totalTokens / 1_000_000_000).toFixed(1)}B`;
   if (totalTokens >= 1_000_000) return `${(totalTokens / 1_000_000).toFixed(1)}M`;
   if (totalTokens >= 1_000) return `${Math.round(totalTokens / 1_000)}k`;
@@ -162,14 +205,29 @@ export function computeSevenDayDeltaPercent(
   return Math.round(((todayMinutes - average) / average) * 100);
 }
 
+export interface CombineMetricsOptions {
+  readonly window?: TimeRangeInterval;
+}
+
 /**
  * Combines deduplicated duration, token totals, cache hit rate, cylinder count,
  * and per-provider breakdown across multiple sessions attached to a task or day.
+ * When `options.window` is provided, intervals are clipped strictly to `[startMs, endMs]`
+ * and cross-boundary session tokens are attributed proportionally to clipped active time.
  */
 export function combineTaskSessionMetrics(
   sessions: readonly CollectedSession[],
+  options: CombineMetricsOptions = {},
 ): CombinedTaskMetrics {
-  const allIntervals = sessions.flatMap(sessionIntervals);
+  const window = options.window;
+  const sessionEntries = sessions.map((session) => {
+    const raw = extractSessionIntervals(session);
+    const clipped = clipIntervalsToWindow(raw, window);
+    const fraction = sessionWindowTokenFraction(session, raw, clipped, window);
+    return { session, clipped, fraction };
+  });
+
+  const allIntervals = sessionEntries.flatMap((e) => e.clipped);
   const dedupActiveMinutes = sumUnionMinutes(allIntervals);
 
   let hasInput = false;
@@ -183,32 +241,33 @@ export function combineTaskSessionMetrics(
   let cacheWriteTokens = 0;
   let totalTokens = 0;
 
-  const byProvider = new Map<AgentProviderId, CollectedSession[]>();
-  for (const session of sessions) {
+  const byProvider = new Map<AgentProviderId, typeof sessionEntries>();
+  for (const entry of sessionEntries) {
+    const { session, fraction } = entry;
     const group = byProvider.get(session.provider) ?? [];
-    group.push(session);
+    group.push(entry);
     byProvider.set(session.provider, group);
 
     if (session.usage.inputTokens !== undefined && Number.isFinite(session.usage.inputTokens)) {
       hasInput = true;
-      inputTokens += session.usage.inputTokens;
+      inputTokens += Math.round(session.usage.inputTokens * fraction);
     }
     if (session.usage.outputTokens !== undefined && Number.isFinite(session.usage.outputTokens)) {
       hasOutput = true;
-      outputTokens += session.usage.outputTokens;
+      outputTokens += Math.round(session.usage.outputTokens * fraction);
     }
     if (session.usage.cacheReadTokens !== undefined && Number.isFinite(session.usage.cacheReadTokens)) {
       hasCacheRead = true;
-      cacheReadTokens += session.usage.cacheReadTokens;
+      cacheReadTokens += Math.round(session.usage.cacheReadTokens * fraction);
     }
     if (session.usage.cacheWriteTokens !== undefined && Number.isFinite(session.usage.cacheWriteTokens)) {
       hasCacheWrite = true;
-      cacheWriteTokens += session.usage.cacheWriteTokens;
+      cacheWriteTokens += Math.round(session.usage.cacheWriteTokens * fraction);
     }
     const resolvedTotal = resolvedSessionTotalTokens(session);
     if (resolvedTotal !== null) {
       hasTotal = true;
-      totalTokens += resolvedTotal;
+      totalTokens += Math.round(resolvedTotal * fraction);
     }
   }
 
@@ -220,18 +279,18 @@ export function combineTaskSessionMetrics(
 
   const providers: ProviderMetricSummary[] = [];
   for (const [provider, list] of byProvider.entries()) {
-    const providerIntervals = list.flatMap(sessionIntervals);
+    const providerIntervals = list.flatMap((e) => e.clipped);
     let pHasTokens = false;
     let pTokens = 0;
     let runningCount = 0;
     let waitingCount = 0;
-    for (const s of list) {
+    for (const { session: s, fraction } of list) {
       if (s.status === "running") runningCount += 1;
       if (s.status === "waiting-reply") waitingCount += 1;
       const t = resolvedSessionTotalTokens(s);
       if (t !== null) {
         pHasTokens = true;
-        pTokens += t;
+        pTokens += Math.round(t * fraction);
       }
     }
     providers.push(
@@ -311,7 +370,7 @@ export function computeHourlyConcurrencyBuckets(
 ): readonly HourlyConcurrencyBucket[] {
   const perSessionIntervals = sessions.map((session) => ({
     provider: session.provider,
-    intervals: mergeTimeIntervals(sessionIntervals(session)),
+    intervals: mergeTimeIntervals(extractSessionIntervals(session)),
   }));
 
   const buckets: HourlyConcurrencyBucket[] = [];
@@ -348,6 +407,7 @@ export function computeHourlyConcurrencyBuckets(
 
 export interface AgentDeckDayMetricsOptions {
   readonly dayStartEpochMs: number;
+  readonly dayEndEpochMs?: number;
   readonly previousSevenDayDailyMinutes?: readonly number[];
 }
 
@@ -355,11 +415,12 @@ export function computeAgentDeckDayMetrics(
   sessions: readonly CollectedSession[],
   options: AgentDeckDayMetricsOptions,
 ): AgentDeckDayMetrics {
-  const dayEndEpochMs = options.dayStartEpochMs + 24 * 3_600_000;
+  const dayEndEpochMs = options.dayEndEpochMs ?? (options.dayStartEpochMs + 24 * 3_600_000);
+  const window: TimeRangeInterval = { startMs: options.dayStartEpochMs, endMs: dayEndEpochMs };
   const todaySessions = sessions.filter(
     (s) => s.lastActiveAtEpochMs >= options.dayStartEpochMs && s.startedAtEpochMs < dayEndEpochMs,
   );
-  const combined = combineTaskSessionMetrics(todaySessions);
+  const combined = combineTaskSessionMetrics(todaySessions, { window });
   const hourlyBuckets = computeHourlyConcurrencyBuckets(todaySessions, options.dayStartEpochMs);
   const maxConcurrency = hourlyBuckets.reduce((max, b) => Math.max(max, b.peakConcurrency), 0);
   const runningCount = todaySessions.filter((s) => s.status === "running").length;

@@ -138,41 +138,67 @@ export async function scanJsonlIncremental(
   }
 
   const truncated = previous !== undefined && stat.sizeBytes < previous.byteOffset;
-  const startOffset = truncated || !previous ? 0 : previous.byteOffset;
-  const priorCarry = truncated || !previous ? "" : previous.carryLine;
+  let offset = truncated || !previous ? 0 : previous.byteOffset;
+  let carry = truncated || !previous ? "" : previous.carryLine;
+  let wasTruncated = truncated;
+  let totalBytesRead = 0;
+  let latestMtimeMs = stat.mtimeMs;
+  let latestTotalSize = stat.sizeBytes;
+  const allNewRecords: Readonly<Record<string, unknown>>[] = [];
 
-  const slice = await host.readSlice(filePath, startOffset);
-  if (!slice) {
-    return Object.freeze({
-      changed: false,
-      truncated: false,
-      records: Object.freeze([]),
-      bytesRead: 0,
-      cursor: previous,
-    });
+  // Loop chunked reads until EOF (up to 64 chunks = 128MB cap) so >2MB JSONL files never stall mid-file (P2-14)
+  const maxChunks = 64;
+  for (let chunk = 0; chunk < maxChunks; chunk += 1) {
+    const slice = await host.readSlice(filePath, offset);
+    if (!slice) {
+      if (chunk === 0) {
+        return Object.freeze({
+          changed: false,
+          truncated: false,
+          records: Object.freeze([]),
+          bytesRead: 0,
+          cursor: previous,
+        });
+      }
+      break;
+    }
+    if (slice.truncated) {
+      wasTruncated = true;
+      carry = "";
+      allNewRecords.length = 0;
+    }
+    const parsed = parseJsonLines(slice.text, carry);
+    allNewRecords.push(...parsed.records);
+    carry = parsed.nextCarry;
+    totalBytesRead += slice.bytesRead;
+    offset = slice.nextOffsetBytes;
+    latestMtimeMs = slice.mtimeMs;
+    latestTotalSize = slice.totalSizeBytes;
+
+    if (slice.bytesRead === 0 || offset >= slice.totalSizeBytes) break;
   }
 
-  const { records, nextCarry } = parseJsonLines(slice.text, slice.truncated ? "" : priorCarry);
+  const frozenRecords = Object.freeze(allNewRecords);
   const nextCursor: FileByteCursor = Object.freeze({
     path: filePath,
-    byteOffset: slice.nextOffsetBytes,
-    mtimeMs: slice.mtimeMs,
-    sizeBytes: slice.totalSizeBytes,
-    carryLine: nextCarry,
+    byteOffset: offset,
+    mtimeMs: latestMtimeMs,
+    sizeBytes: latestTotalSize,
+    carryLine: carry,
   });
   cursorStore?.set(nextCursor);
 
   if (cursorStore instanceof IncrementalJsonlCursorStore) {
-    const existing = truncated || slice.truncated ? [] : [...cursorStore.cachedRecordsFor(filePath)];
-    existing.push(...records);
+    const existing = wasTruncated ? [] : [...cursorStore.cachedRecordsFor(filePath)];
+    existing.push(...frozenRecords);
     cursorStore.setCachedRecords(filePath, existing);
   }
 
   return Object.freeze({
-    changed: records.length > 0 || truncated || slice.truncated,
-    truncated: truncated || slice.truncated,
-    records,
-    bytesRead: slice.bytesRead,
+    changed: frozenRecords.length > 0 || wasTruncated,
+    truncated: wasTruncated,
+    records: frozenRecords,
+    bytesRead: totalBytesRead,
     cursor: nextCursor,
   });
 }

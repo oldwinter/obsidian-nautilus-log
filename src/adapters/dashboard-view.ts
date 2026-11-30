@@ -15,12 +15,14 @@ export const DASHBOARD_VIEW_TYPE = "spiral-day-collaboration-dashboard";
 export interface DashboardItemViewDependencies extends Omit<DashboardSurfaceOptions, "locale"> {
   readonly locale?: () => string;
   readonly subscribeLocale?: (listener: (locale: string) => void) => () => void;
+  readonly subscribeSettings?: (listener: () => void) => () => void;
 }
 
 export class CollaborationDashboardItemView extends ItemView {
   readonly #deps: DashboardItemViewDependencies;
   #surface: DashboardSurface | undefined;
   #localeUnsubscribe: (() => void) | undefined;
+  #settingsUnsubscribe: (() => void) | undefined;
 
   constructor(leaf: WorkspaceLeaf, deps: DashboardItemViewDependencies) {
     super(leaf);
@@ -52,6 +54,9 @@ export class CollaborationDashboardItemView extends ItemView {
     this.#localeUnsubscribe = this.#deps.subscribeLocale?.((locale) => {
       this.#surface?.setLocale(locale);
     });
+    this.#settingsUnsubscribe = this.#deps.subscribeSettings?.(() => {
+      this.#surface?.rerender();
+    });
   }
 
   protected override async onClose(): Promise<void> {
@@ -62,6 +67,8 @@ export class CollaborationDashboardItemView extends ItemView {
   #teardown(): void {
     this.#localeUnsubscribe?.();
     this.#localeUnsubscribe = undefined;
+    this.#settingsUnsubscribe?.();
+    this.#settingsUnsubscribe = undefined;
     this.#surface?.destroy();
     this.#surface = undefined;
   }

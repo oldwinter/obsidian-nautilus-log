@@ -34,3 +34,36 @@ export function registerExecutionEditorMenu(dependencies: ExecutionEditorMenuDep
     },
   ));
 }
+
+export interface V2DelegateEditorMenuDependencies {
+  readonly plugin: Plugin;
+  readonly enabled: () => boolean;
+  readonly canDelegateLine: (editor: Editor, info: MarkdownView | MarkdownFileInfo) => boolean;
+  readonly titleDelegateDefault: () => string;
+  readonly titleDelegateChooseModel: () => string;
+  readonly onDelegateDefault: (editor: Editor, info: MarkdownView | MarkdownFileInfo) => void | Promise<void>;
+  readonly onDelegateChooseModel: (editor: Editor, info: MarkdownView | MarkdownFileInfo) => void | Promise<void>;
+  readonly onError?: (error: unknown) => void;
+}
+
+export function registerV2DelegateEditorMenu(dependencies: V2DelegateEditorMenuDependencies): void {
+  dependencies.plugin.registerEvent(dependencies.plugin.app.workspace.on(
+    "editor-menu",
+    (menu: Menu, editor: Editor, info: MarkdownView | MarkdownFileInfo) => {
+      if (!dependencies.enabled()) return;
+      if (!dependencies.canDelegateLine(editor, info)) return;
+      menu.addItem((item) => item
+        .setTitle(dependencies.titleDelegateDefault())
+        .setIcon("send")
+        .onClick(() => {
+          void Promise.resolve(dependencies.onDelegateDefault(editor, info)).catch(dependencies.onError);
+        }));
+      menu.addItem((item) => item
+        .setTitle(dependencies.titleDelegateChooseModel())
+        .setIcon("sliders")
+        .onClick(() => {
+          void Promise.resolve(dependencies.onDelegateChooseModel(editor, info)).catch(dependencies.onError);
+        }));
+    },
+  ));
+}

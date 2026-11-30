@@ -308,6 +308,17 @@ export class MemoryHostPort implements LocalHostPort {
     args: readonly string[],
     options?: HostSpawnOptions,
   ): Promise<HostSpawnResult> {
+    if (options?.signal?.aborted) {
+      return Object.freeze({
+        ok: false,
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        aborted: true,
+        errorCode: "aborted",
+      });
+    }
     if (!this.#spawnHandler) {
       return Object.freeze({
         ok: false,

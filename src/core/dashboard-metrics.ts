@@ -3,10 +3,11 @@ import {
   combineTaskSessionMetrics,
   computeHourlyConcurrencyBuckets,
   formatMetricTokens,
-  sumUnionMinutes,
   type HourlyConcurrencyBucket,
+  type TimeRangeInterval,
 } from "./metrics";
 import { formatDurationCompact } from "./pomo-rail";
+import { resolveEffectiveLogicalDate } from "./spiral-v2";
 import type { AgentProviderId } from "./v2-types";
 
 export type DashboardRangePreset = "7d" | "30d" | "90d" | "365d" | "custom";
@@ -24,6 +25,10 @@ export interface DashboardQueryOptions {
   readonly projectAttributionOverrides?: Readonly<Record<string, string>>;
   readonly projectSortField?: ProjectSortField;
   readonly projectSortDirection?: SortDirection;
+  /** Optional late-night cutoff hour (0..12, default 0 = midnight). */
+  readonly dayCutoffHour?: number;
+  /** Optional locale for unassigned labels (`"en"` vs `"zh-CN"`). */
+  readonly locale?: string;
 }
 
 export interface DailyTokenHeatmapCell {
@@ -108,36 +113,69 @@ export interface CollaborationDashboardReport {
   readonly projects: readonly DashboardProjectDistributionRow[];
 }
 
-function formatDateKeyLocal(epochMs: number): string {
-  const d = new Date(epochMs);
-  return `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+interface CalendarDayTuple {
+  readonly year: number;
+  readonly month: number; // 1..12
+  readonly day: number;   // 1..31
 }
 
-function startOfDayLocal(epochMs: number): number {
-  const d = new Date(epochMs);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+function isEnglishLocale(locale?: string): boolean {
+  return typeof locale === "string" && locale.toLowerCase().startsWith("en");
 }
 
-function parseDateKeyLocal(dateKey?: string): number | undefined {
+function formatCalendarDateKey(day: CalendarDayTuple): string {
+  return `${String(day.year).padStart(4, "0")}-${String(day.month).padStart(2, "0")}-${String(day.day).padStart(2, "0")}`;
+}
+
+function parseCalendarDateKey(dateKey?: string): CalendarDayTuple | undefined {
   if (!dateKey) return undefined;
   const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(dateKey.trim());
   if (!match) return undefined;
-  return new Date(
-    Number.parseInt(match[1]!, 10),
-    Number.parseInt(match[2]!, 10) - 1,
-    Number.parseInt(match[3]!, 10),
-  ).getTime();
+  return Object.freeze({
+    year: Number.parseInt(match[1]!, 10),
+    month: Number.parseInt(match[2]!, 10),
+    day: Number.parseInt(match[3]!, 10),
+  });
+}
+
+function shiftCalendarDay(base: CalendarDayTuple, deltaDays: number): CalendarDayTuple {
+  // Pure local calendar arithmetic — never drifts across 23h/25h DST transitions!
+  const d = new Date(base.year, base.month - 1, base.day + deltaDays);
+  return Object.freeze({
+    year: d.getFullYear(),
+    month: d.getMonth() + 1,
+    day: d.getDate(),
+  });
+}
+
+function dayBoundaryEpochMs(day: CalendarDayTuple, cutoffHour: number): number {
+  return new Date(day.year, day.month - 1, day.day, cutoffHour, 0, 0, 0).getTime();
+}
+
+function effectiveLogicalDayAt(epochMs: number, cutoffHour: number): CalendarDayTuple {
+  const d = new Date(epochMs);
+  const local = Object.freeze({
+    year: d.getFullYear(),
+    month: d.getMonth() + 1,
+    day: d.getDate(),
+  });
+  return cutoffHour > 0 ? resolveEffectiveLogicalDate(local, d.getHours(), cutoffHour) : local;
+}
+
+function compareCalendarDays(left: CalendarDayTuple, right: CalendarDayTuple): number {
+  return left.year - right.year || left.month - right.month || left.day - right.day;
 }
 
 function resolveProjectName(
   session: CollectedSession,
-  overrides?: Readonly<Record<string, string>>,
+  overrides: Readonly<Record<string, string>> | undefined,
+  unassignedLabel: string,
 ): string {
   if (overrides?.[session.sessionId]) return overrides[session.sessionId]!;
   if (session.workspacePath && overrides?.[session.workspacePath]) {
     return overrides[session.workspacePath]!;
   }
-  return session.projectName?.trim() || "未归属工作区";
+  return session.projectName?.trim() || unassignedLabel;
 }
 
 function computeIntensityLevel(
@@ -154,24 +192,34 @@ function computeIntensityLevel(
 
 /**
  * Pure offline aggregation engine for the AI Collaboration Review Dashboard (`M15`).
- * Enforces Honest Data Policy: missing token usage is represented as `null` (`tokenDataAvailable: false`)
- * and rendered as `用量未提供` — never fabricated.
+ * - DST-safe local calendar day stepping (respecting `dayCutoffHour`).
+ * - Strictly clips cross-midnight session intervals and attributes tokens proportionally per day.
+ * - Uses uniform heatmap units (token-normalized when any day has tokens; duration fallback only when zero days have tokens).
+ * - Enforces Honest Data Policy: missing token usage is represented as `null` (`tokenDataAvailable: false`).
  */
 export function buildCollaborationDashboard(
   allSessions: readonly CollectedSession[],
   options: DashboardQueryOptions,
 ): CollaborationDashboardReport {
   const nowEpochMs = options.nowEpochMs ?? Date.now();
-  const todayStart = startOfDayLocal(nowEpochMs);
+  const cutoffHour = Math.max(0, Math.min(12, Math.floor(options.dayCutoffHour ?? 0)));
+  const todayLogical = effectiveLogicalDayAt(nowEpochMs, cutoffHour);
+  const unassignedLabel = isEnglishLocale(options.locale) ? "Unassigned workspace" : "未归属工作区";
+  const unknownModelLabel = isEnglishLocale(options.locale) ? "Unknown model" : "未知模型";
 
-  let rangeStartMs: number;
-  let rangeEndMs: number;
+  let startCal: CalendarDayTuple;
+  let endCal: CalendarDayTuple;
 
   if (options.preset === "custom") {
-    const parsedStart = parseDateKeyLocal(options.customStartDate) ?? (todayStart - 6 * 86_400_000);
-    const parsedEnd = parseDateKeyLocal(options.customEndDate) ?? todayStart;
-    rangeStartMs = Math.min(parsedStart, parsedEnd);
-    rangeEndMs = Math.max(parsedStart, parsedEnd) + 86_400_000;
+    const parsedStart = parseCalendarDateKey(options.customStartDate) ?? shiftCalendarDay(todayLogical, -6);
+    const parsedEnd = parseCalendarDateKey(options.customEndDate) ?? todayLogical;
+    if (compareCalendarDays(parsedStart, parsedEnd) <= 0) {
+      startCal = parsedStart;
+      endCal = parsedEnd;
+    } else {
+      startCal = parsedEnd;
+      endCal = parsedStart;
+    }
   } else {
     const days =
       options.preset === "7d"
@@ -181,27 +229,46 @@ export function buildCollaborationDashboard(
           : options.preset === "90d"
             ? 90
             : 365;
-    rangeStartMs = todayStart - (days - 1) * 86_400_000;
-    rangeEndMs = todayStart + 86_400_000;
+    startCal = shiftCalendarDay(todayLogical, -(days - 1));
+    endCal = todayLogical;
   }
 
-  const startDateKey = formatDateKeyLocal(rangeStartMs);
-  const endDateKey = formatDateKeyLocal(rangeEndMs - 1);
+  // Build exact DST-safe calendar day sequence [startCal .. endCal] inclusive
+  const daySlots: Array<{
+    readonly dateKey: string;
+    readonly dayStartEpochMs: number;
+    readonly dayEndEpochMs: number;
+  }> = [];
+  for (let offset = 0; offset < 400; offset += 1) {
+    const cur = shiftCalendarDay(startCal, offset);
+    const next = shiftCalendarDay(startCal, offset + 1);
+    daySlots.push({
+      dateKey: formatCalendarDateKey(cur),
+      dayStartEpochMs: dayBoundaryEpochMs(cur, cutoffHour),
+      dayEndEpochMs: dayBoundaryEpochMs(next, cutoffHour),
+    });
+    if (compareCalendarDays(cur, endCal) >= 0) break;
+  }
+
+  const rangeStartMs = daySlots[0]!.dayStartEpochMs;
+  const rangeEndMs = daySlots[daySlots.length - 1]!.dayEndEpochMs;
+  const rangeWindow: TimeRangeInterval = { startMs: rangeStartMs, endMs: rangeEndMs };
+  const startDateKey = daySlots[0]!.dateKey;
+  const endDateKey = daySlots[daySlots.length - 1]!.dateKey;
 
   const filtered = allSessions.filter((s) => {
     if (s.lastActiveAtEpochMs < rangeStartMs || s.startedAtEpochMs >= rangeEndMs) return false;
     if (options.filterProvider && s.provider !== options.filterProvider) return false;
-    if (options.filterModel && (s.model ?? "未知模型") !== options.filterModel) return false;
+    if (options.filterModel && (s.model?.trim() || unknownModelLabel) !== options.filterModel) return false;
     return true;
   });
 
-  // 1. Headline KPIs
-  const combined = combineTaskSessionMetrics(filtered);
+  // 1. Headline KPIs (strictly clipped to rangeWindow)
+  const combined = combineTaskSessionMetrics(filtered, { window: rangeWindow });
   const totalTokens = combined.totalTokens;
   const tokenDataAvailable = totalTokens !== null;
 
-  // 2. Daily Token Heatmap across every day in range
-  const dayCount = Math.max(1, Math.round((rangeEndMs - rangeStartMs) / 86_400_000));
+  // 2. Daily Token Heatmap across every DST-safe day slot (intervals clipped strictly per day!)
   const rawDayCells: Array<{
     dateKey: string;
     dayStartEpochMs: number;
@@ -210,29 +277,33 @@ export function buildCollaborationDashboard(
     sessionCount: number;
   }> = [];
 
-  for (let i = 0; i < dayCount; i += 1) {
-    const dayStart = rangeStartMs + i * 86_400_000;
-    const dayEnd = dayStart + 86_400_000;
+  for (const slot of daySlots) {
     const daySessions = filtered.filter(
-      (s) => s.lastActiveAtEpochMs >= dayStart && s.startedAtEpochMs < dayEnd,
+      (s) => s.lastActiveAtEpochMs >= slot.dayStartEpochMs && s.startedAtEpochMs < slot.dayEndEpochMs,
     );
-    const dayMetrics = combineTaskSessionMetrics(daySessions);
+    const dayMetrics = combineTaskSessionMetrics(daySessions, {
+      window: { startMs: slot.dayStartEpochMs, endMs: slot.dayEndEpochMs },
+    });
     rawDayCells.push({
-      dateKey: formatDateKeyLocal(dayStart),
-      dayStartEpochMs: dayStart,
+      dateKey: slot.dateKey,
+      dayStartEpochMs: slot.dayStartEpochMs,
       totalTokens: dayMetrics.totalTokens,
       activeMinutes: dayMetrics.dedupActiveMinutes,
       sessionCount: daySessions.length,
     });
   }
 
-  const maxMetricForHeat = rawDayCells.reduce((max, c) => {
-    const score = c.totalTokens !== null && c.totalTokens > 0 ? c.totalTokens : c.activeMinutes;
-    return Math.max(max, score);
-  }, 0);
+  // Uniform unit normalization (P1-11): NEVER mix tokens & activeMinutes on the same denominator!
+  const maxDailyTokens = rawDayCells.reduce(
+    (max, c) => (c.totalTokens !== null && c.totalTokens > 0 ? Math.max(max, c.totalTokens) : max),
+    0,
+  );
+  const maxDailyMinutes = rawDayCells.reduce((max, c) => Math.max(max, c.activeMinutes), 0);
+  const useTokenScale = maxDailyTokens > 0;
 
   const heatmap: DailyTokenHeatmapCell[] = rawDayCells.map((c) => {
-    const score = c.totalTokens !== null && c.totalTokens > 0 ? c.totalTokens : c.activeMinutes;
+    const score = useTokenScale ? (c.totalTokens ?? 0) : c.activeMinutes;
+    const denominator = useTokenScale ? maxDailyTokens : maxDailyMinutes;
     return Object.freeze({
       dateKey: c.dateKey,
       dayStartEpochMs: c.dayStartEpochMs,
@@ -240,13 +311,13 @@ export function buildCollaborationDashboard(
       tokenDataAvailable: c.totalTokens !== null,
       activeMinutes: c.activeMinutes,
       sessionCount: c.sessionCount,
-      intensityLevel: computeIntensityLevel(score, maxMetricForHeat),
+      intensityLevel: computeIntensityLevel(score, denominator),
     });
   });
 
   const activeDays = heatmap.filter((c) => c.sessionCount > 0).length;
 
-  // 3. 24-hour rhythm & concurrency profile aggregated across all days in range
+  // 3. 24-hour rhythm & concurrency profile aggregated across all DST-safe day slots
   const aggHours = Array.from({ length: 24 }, (_, hour) => ({
     hour,
     activeMinutes: 0,
@@ -254,14 +325,12 @@ export function buildCollaborationDashboard(
     peakConcurrency: 0,
     providers: new Set<AgentProviderId>(),
   }));
-  for (let i = 0; i < dayCount; i += 1) {
-    const dayStart = rangeStartMs + i * 86_400_000;
-    const dayEnd = dayStart + 86_400_000;
+  for (const slot of daySlots) {
     const daySessions = filtered.filter(
-      (s) => s.lastActiveAtEpochMs >= dayStart && s.startedAtEpochMs < dayEnd,
+      (s) => s.lastActiveAtEpochMs >= slot.dayStartEpochMs && s.startedAtEpochMs < slot.dayEndEpochMs,
     );
     if (daySessions.length === 0) continue;
-    const dayBuckets = computeHourlyConcurrencyBuckets(daySessions, dayStart);
+    const dayBuckets = computeHourlyConcurrencyBuckets(daySessions, slot.dayStartEpochMs);
     for (const b of dayBuckets) {
       const target = aggHours[b.hour]!;
       target.activeMinutes += b.activeMinutes;
@@ -321,14 +390,14 @@ export function buildCollaborationDashboard(
   // 5. Model Distribution (with cache hit rate %)
   const byModel = new Map<string, CollectedSession[]>();
   for (const s of filtered) {
-    const modelKey = s.model?.trim() || "未知模型";
+    const modelKey = s.model?.trim() || unknownModelLabel;
     const list = byModel.get(modelKey) ?? [];
     list.push(s);
     byModel.set(modelKey, list);
   }
   const models: DashboardModelDistributionRow[] = [...byModel.entries()]
     .map(([model, list]) => {
-      const m = combineTaskSessionMetrics(list);
+      const m = combineTaskSessionMetrics(list, { window: rangeWindow });
       const roundCount = list.reduce((sum, s) => sum + s.rounds.length, 0);
       return Object.freeze({
         model,
@@ -342,10 +411,10 @@ export function buildCollaborationDashboard(
     })
     .sort((a, b) => (b.totalTokens ?? -1) - (a.totalTokens ?? -1) || b.dedupActiveMinutes - a.dedupActiveMinutes);
 
-  // 6. Project Effort Distribution with manual attribution overrides & date-grouped drill-down
+  // 6. Project Effort Distribution with manual attribution overrides & clipped active intervals (no idle-gap inflation!)
   const byProject = new Map<string, CollectedSession[]>();
   for (const s of filtered) {
-    const proj = resolveProjectName(s, options.projectAttributionOverrides);
+    const proj = resolveProjectName(s, options.projectAttributionOverrides, unassignedLabel);
     const list = byProject.get(proj) ?? [];
     list.push(s);
     byProject.set(proj, list);
@@ -353,12 +422,12 @@ export function buildCollaborationDashboard(
 
   const projectsRaw: DashboardProjectDistributionRow[] = [...byProject.entries()].map(
     ([projectName, list]) => {
-      const m = combineTaskSessionMetrics(list);
+      const m = combineTaskSessionMetrics(list, { window: rangeWindow });
       const workspacePath = list.find((s) => s.workspacePath)?.workspacePath;
 
       const byDate = new Map<string, CollectedSession[]>();
       for (const s of list) {
-        const key = formatDateKeyLocal(s.startedAtEpochMs);
+        const key = formatCalendarDateKey(effectiveLogicalDayAt(s.startedAtEpochMs, cutoffHour));
         const group = byDate.get(key) ?? [];
         group.push(s);
         byDate.set(key, group);
@@ -367,18 +436,22 @@ export function buildCollaborationDashboard(
       const dayGroups: ProjectDrilldownDayGroup[] = [...byDate.entries()]
         .sort((a, b) => b[0].localeCompare(a[0]))
         .map(([dateKey, dayList]) => {
-          const dm = combineTaskSessionMetrics(dayList);
+          const parsedDay = parseCalendarDateKey(dateKey);
+          const dayWin: TimeRangeInterval = parsedDay
+            ? {
+                startMs: Math.max(rangeStartMs, dayBoundaryEpochMs(parsedDay, cutoffHour)),
+                endMs: Math.min(rangeEndMs, dayBoundaryEpochMs(shiftCalendarDay(parsedDay, 1), cutoffHour)),
+              }
+            : rangeWindow;
+          const dm = combineTaskSessionMetrics(dayList, { window: dayWin });
           const refs: ProjectDrilldownSessionRef[] = dayList.map((s) => {
-            const sm = combineTaskSessionMetrics([s]);
+            const sm = combineTaskSessionMetrics([s], { window: dayWin });
             return Object.freeze({
               sessionId: s.sessionId,
               provider: s.provider,
               title: s.title,
               dateKey,
-              activeMinutes: Math.max(
-                s.activeMinutes,
-                sumUnionMinutes([{ startMs: s.startedAtEpochMs, endMs: s.lastActiveAtEpochMs }]),
-              ),
+              activeMinutes: sm.dedupActiveMinutes,
               tokens: sm.totalTokens,
               ...(s.boundNotePath ? { boundNotePath: s.boundNotePath } : {}),
               ...(s.boundBlockId ? { boundBlockId: s.boundBlockId } : {}),
@@ -435,8 +508,39 @@ export function buildCollaborationDashboard(
 /**
  * Generates a structured Markdown Collaboration Brief for `[复制简报]` (`M15`).
  */
-export function formatCollaborationBrief(report: CollaborationDashboardReport): string {
-  const tokenText = report.tokenDataAvailable ? formatMetricTokens(report.totalTokens) : "用量未提供";
+export function formatCollaborationBrief(
+  report: CollaborationDashboardReport,
+  locale = "zh-CN",
+): string {
+  const en = isEnglishLocale(locale);
+  const unavailable = en ? "Usage unavailable" : "用量未提供";
+  const tokenText = report.tokenDataAvailable ? formatMetricTokens(report.totalTokens, unavailable) : unavailable;
+
+  if (en) {
+    return [
+      `# AI Collaboration Brief (${report.startDateKey} ~ ${report.endDateKey})`,
+      "",
+      `- **Active Collaboration (deduped)**: ${formatDurationCompact(report.dedupedActiveMinutes)}`,
+      `- **Total Tokens**: ${tokenText}`,
+      `- **Sessions**: ${report.sessionCount} (${report.activeDays} active days)`,
+      `- **Peak Concurrency**: ${report.rhythm.peakConcurrency}x · Parallel ${formatDurationCompact(report.rhythm.totalParallelMinutes)} · Peak ${report.rhythm.peakHourLabel}`,
+      "",
+      "## Agent Distribution",
+      ...report.agents.map((a) => {
+        const tok = a.tokenDataAvailable ? formatMetricTokens(a.totalTokens, unavailable) : unavailable;
+        const pct = a.sharePercent !== null ? ` (${a.sharePercent}%)` : "";
+        return `- **${a.provider}**: ${formatDurationCompact(a.dedupActiveMinutes)} · ${tok}${pct} · ${a.sessionCount} sessions`;
+      }),
+      "",
+      "## Project Effort",
+      ...report.projects.map((p) => {
+        const tok = p.tokenDataAvailable ? formatMetricTokens(p.totalTokens, unavailable) : unavailable;
+        return `- **[[${p.projectName}]]**: ${formatDurationCompact(p.dedupActiveMinutes)} · ${tok} · ${p.sessionCount} sessions`;
+      }),
+      "",
+    ].join("\n");
+  }
+
   const lines: string[] = [
     `# AI 协作简报（${report.startDateKey} ~ ${report.endDateKey}）`,
     "",
@@ -447,14 +551,14 @@ export function formatCollaborationBrief(report: CollaborationDashboardReport): 
     "",
     "## Agent 分布",
     ...report.agents.map((a) => {
-      const tok = a.tokenDataAvailable ? formatMetricTokens(a.totalTokens) : "用量未提供";
+      const tok = a.tokenDataAvailable ? formatMetricTokens(a.totalTokens, unavailable) : unavailable;
       const pct = a.sharePercent !== null ? ` (${a.sharePercent}%)` : "";
       return `- **${a.provider}**：${formatDurationCompact(a.dedupActiveMinutes)} · ${tok}${pct} · ${a.sessionCount} 会话`;
     }),
     "",
     "## 项目投入",
     ...report.projects.map((p) => {
-      const tok = p.tokenDataAvailable ? formatMetricTokens(p.totalTokens) : "用量未提供";
+      const tok = p.tokenDataAvailable ? formatMetricTokens(p.totalTokens, unavailable) : unavailable;
       return `- **[[${p.projectName}]]**：${formatDurationCompact(p.dedupActiveMinutes)} · ${tok} · ${p.sessionCount} 会话`;
     }),
     "",

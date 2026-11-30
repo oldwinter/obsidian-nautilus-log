@@ -8,6 +8,7 @@ import {
 import { combineTaskSessionMetrics, formatMetricTokens } from "../../core/metrics";
 import { formatDurationCompact, formatTimingChildLine } from "../../core/pomo-rail";
 import { formatClockHHMM, rewriteLineStatus } from "../../core/task-state";
+import { detectLineEnding } from "../../core/text-lines";
 import type {
   AgentProviderId,
   JournalTaskNode,
@@ -54,10 +55,6 @@ function defaultMinutesOfDay(epochMs: number): number {
 function normalizeDayMinute(minute: number): number {
   const rounded = Math.round(minute);
   return ((rounded % 1440) + 1440) % 1440;
-}
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
 }
 
 function sanitizeSlug(raw: string): string {

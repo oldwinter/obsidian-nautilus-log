@@ -210,6 +210,42 @@ export function extractTokenUsageFromRecord(record: Readonly<Record<string, unkn
   });
 }
 
+export function maxTokenUsages(usages: readonly TokenUsage[]): TokenUsage {
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  let cacheReadTokens: number | undefined;
+  let cacheWriteTokens: number | undefined;
+  let totalTokens: number | undefined;
+
+  for (const u of usages) {
+    if (u.inputTokens !== undefined) {
+      inputTokens = inputTokens === undefined ? u.inputTokens : Math.max(inputTokens, u.inputTokens);
+    }
+    if (u.outputTokens !== undefined) {
+      outputTokens = outputTokens === undefined ? u.outputTokens : Math.max(outputTokens, u.outputTokens);
+    }
+    if (u.cacheReadTokens !== undefined) {
+      cacheReadTokens =
+        cacheReadTokens === undefined ? u.cacheReadTokens : Math.max(cacheReadTokens, u.cacheReadTokens);
+    }
+    if (u.cacheWriteTokens !== undefined) {
+      cacheWriteTokens =
+        cacheWriteTokens === undefined ? u.cacheWriteTokens : Math.max(cacheWriteTokens, u.cacheWriteTokens);
+    }
+    if (u.totalTokens !== undefined) {
+      totalTokens = totalTokens === undefined ? u.totalTokens : Math.max(totalTokens, u.totalTokens);
+    }
+  }
+
+  return Object.freeze({
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  });
+}
+
 export function sumTokenUsages(usages: readonly TokenUsage[]): TokenUsage {
   let hasIn = false;
   let hasOut = false;
@@ -288,6 +324,7 @@ export function buildSessionFromTranscriptRecords(
   let lastActiveAtEpochMs = 0;
 
   const usages: TokenUsage[] = [];
+  const cumulativeUsages: TokenUsage[] = [];
   const allToolCalls: CollectedToolCall[] = [];
   const rounds: CollectedRound[] = [];
 
@@ -346,8 +383,16 @@ export function buildSessionFromTranscriptRecords(
       if (ts > lastActiveAtEpochMs) lastActiveAtEpochMs = ts;
     }
 
-    const usage = extractTokenUsageFromRecord(record);
-    if (usage.totalTokens !== undefined) usages.push(usage);
+    const cumulativeObj = asRecord(record.cumulativeUsage);
+    const usage: TokenUsage = cumulativeObj
+      ? Object.freeze({})
+      : extractTokenUsageFromRecord(record);
+    if (cumulativeObj) {
+      const cumUsage = extractTokenUsageFromRecord({ usage: cumulativeObj });
+      if (cumUsage.totalTokens !== undefined) cumulativeUsages.push(cumUsage);
+    } else if (usage.totalTokens !== undefined) {
+      usages.push(usage);
+    }
 
     // Extract tool calls
     const toolName = asString(record.tool) ?? asString(record.toolName) ?? asString(record.tool_name);
@@ -449,6 +494,13 @@ export function buildSessionFromTranscriptRecords(
   const projectName = projectNameFromPath(workspacePath);
   const status = normalizeSessionStatus(rawStatus, lastActiveAtEpochMs, nowEpochMs, hasPendingQuestion);
 
+  const finalUsage =
+    usages.length > 0
+      ? sumTokenUsages(usages)
+      : cumulativeUsages.length > 0
+        ? maxTokenUsages(cumulativeUsages)
+        : Object.freeze({});
+
   return Object.freeze({
     sessionId,
     provider,
@@ -465,7 +517,7 @@ export function buildSessionFromTranscriptRecords(
     startedAtEpochMs,
     lastActiveAtEpochMs,
     activeMinutes,
-    usage: sumTokenUsages(usages),
+    usage: finalUsage,
     rounds: Object.freeze(rounds),
     toolCalls: Object.freeze(allToolCalls),
     sourcePath: filePath,

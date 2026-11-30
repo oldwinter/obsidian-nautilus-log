@@ -3,6 +3,7 @@ import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } fr
 import type { MarkdownPostProcessor } from "obsidian";
 import { parseStructuredRoundChild } from "../core/grammar-v2";
 import { formatMetricTokens } from "../core/metrics";
+import { detectLineEnding } from "../core/text-lines";
 import type { JournalDocument, JournalRoundRecord, JournalTaskNode, RecordViewMode } from "../core/v2-types";
 import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
 import {
@@ -115,11 +116,19 @@ function escapeCsvCell(raw: string): string {
   return /[",\n\r]/.test(escaped) ? `"${escaped}"` : escaped;
 }
 
-export function exportRoundsAsMarkdown(task: JournalTaskNode): string {
+function exportMessages(locale?: string): KanbanMessages {
+  return createMessages({
+    locale: locale ?? "zh-CN",
+    namespaces: { kanban: kanbanNamespace },
+  }) as unknown as KanbanMessages;
+}
+
+export function exportRoundsAsMarkdown(task: JournalTaskNode, locale?: string): string {
+  const m = exportMessages(locale);
   const lines = [
     `# ${task.title}`,
     "",
-    "| 轮次 | 任务 | 结论 | Tokens | 置顶 |",
+    `| ${m.t("kanban", "records.colRound")} | ${m.t("kanban", "records.colTask")} | ${m.t("kanban", "records.colConclusion")} | ${m.t("kanban", "records.colTokens")} | ${m.t("kanban", "records.colPinned")} |`,
     "| --- | --- | --- | --- | --- |",
     ...task.rounds.map((r) =>
       `| #${r.roundNumber} | ${r.taskSummary.replaceAll("|", "\\|")} | ${r.conclusion.replaceAll("|", "\\|")} | ${r.tokens !== undefined ? formatMetricTokens(r.tokens) : "—"} | ${r.pinned ? "📌" : ""} |`,
@@ -167,17 +176,21 @@ export function exportRoundsAsCsv(task: JournalTaskNode): string {
   return `${[header, ...rows].join("\n")}\n`;
 }
 
-export function exportRoundsAsHtml(task: JournalTaskNode): string {
+export function exportRoundsAsHtml(task: JournalTaskNode, locale?: string): string {
+  const m = exportMessages(locale);
+  const lang = (locale ?? "zh-CN").toLowerCase().startsWith("zh") ? "zh-CN" : "en";
   const rows = task.rounds
     .map(
       (r) =>
         `<tr><td>#${r.roundNumber}</td><td>${escapeHtml(r.taskSummary)}</td><td>${escapeHtml(r.conclusion)}</td><td>${r.tokens !== undefined ? escapeHtml(formatMetricTokens(r.tokens)) : "—"}</td><td>${r.pinned ? "📌" : ""}</td></tr>`,
     )
     .join("");
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(task.title)}</title></head><body><h1>${escapeHtml(task.title)}</h1><table><thead><tr><th>轮次</th><th>任务</th><th>结论</th><th>Tokens</th><th>置顶</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${escapeHtml(task.title)}</title></head><body><h1>${escapeHtml(task.title)}</h1><table><thead><tr><th>${escapeHtml(m.t("kanban", "records.colRound"))}</th><th>${escapeHtml(m.t("kanban", "records.colTask"))}</th><th>${escapeHtml(m.t("kanban", "records.colConclusion"))}</th><th>${escapeHtml(m.t("kanban", "records.colTokens"))}</th><th>${escapeHtml(m.t("kanban", "records.colPinned"))}</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
 }
 
-export function exportRoundsAsPrintablePdfHtml(task: JournalTaskNode): string {
+export function exportRoundsAsPrintablePdfHtml(task: JournalTaskNode, locale?: string): string {
+  const m = exportMessages(locale);
+  const lang = (locale ?? "zh-CN").toLowerCase().startsWith("zh") ? "zh-CN" : "en";
   const rows = task.rounds
     .map(
       (r) =>
@@ -185,22 +198,22 @@ export function exportRoundsAsPrintablePdfHtml(task: JournalTaskNode): string {
     )
     .join("");
   return [
-    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(task.title)}</title>`,
+    `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${escapeHtml(task.title)}</title>`,
     `<style>body{font-family:system-ui,sans-serif;padding:24px;color:#111}table{width:100%;border-collapse:collapse}th,td{border:1px solid #d4d4d8;padding:8px;text-align:left}@media print{body{padding:0}}</style>`,
-    `</head><body><h1>${escapeHtml(task.title)}</h1><table><thead><tr><th>轮次</th><th>任务</th><th>结论</th><th>Tokens</th><th>置顶</th></tr></thead><tbody>${rows}</tbody></table></body></html>`,
+    `</head><body><h1>${escapeHtml(task.title)}</h1><table><thead><tr><th>${escapeHtml(m.t("kanban", "records.colRound"))}</th><th>${escapeHtml(m.t("kanban", "records.colTask"))}</th><th>${escapeHtml(m.t("kanban", "records.colConclusion"))}</th><th>${escapeHtml(m.t("kanban", "records.colTokens"))}</th><th>${escapeHtml(m.t("kanban", "records.colPinned"))}</th></tr></thead><tbody>${rows}</tbody></table></body></html>`,
   ].join("");
 }
 
-export function exportRoundsByFormat(task: JournalTaskNode, format: RecordExportFormat): string {
-  if (format === "markdown") return exportRoundsAsMarkdown(task);
+export function exportRoundsByFormat(
+  task: JournalTaskNode,
+  format: RecordExportFormat,
+  locale?: string,
+): string {
+  if (format === "markdown") return exportRoundsAsMarkdown(task, locale);
   if (format === "json") return exportRoundsAsJson(task);
   if (format === "csv") return exportRoundsAsCsv(task);
-  if (format === "html") return exportRoundsAsHtml(task);
-  return exportRoundsAsPrintablePdfHtml(task);
-}
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
+  if (format === "html") return exportRoundsAsHtml(task, locale);
+  return exportRoundsAsPrintablePdfHtml(task, locale);
 }
 
 /**
@@ -348,7 +361,7 @@ export function renderRecordViewWidget(
       btn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const content = exportRoundsByFormat(options.task, fmt.format);
+        const content = exportRoundsByFormat(options.task, fmt.format, options.locale);
         void options.onExport?.(fmt.format, content, options.task);
       });
       exportBar.append(btn);
@@ -401,7 +414,14 @@ export function renderRecordViewWidget(
     table.className = "spiral-day-records__table";
     const thead = doc.createElement("thead");
     const htr = doc.createElement("tr");
-    for (const h of ["#", "任务", "结论", "Tokens", "操作"]) {
+    const headers = [
+      messages.t("kanban", "records.colIndex"),
+      messages.t("kanban", "records.colTask"),
+      messages.t("kanban", "records.colConclusion"),
+      messages.t("kanban", "records.colTokens"),
+      messages.t("kanban", "records.colActions"),
+    ];
+    for (const h of headers) {
       const th = doc.createElement("th");
       th.textContent = h;
       htr.append(th);
@@ -617,7 +637,8 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
 }
 
 /**
- * Reading View MarkdownPostProcessor rendering read-only 4-View record widgets when rounds exist.
+ * Reading View MarkdownPostProcessor rendering read-only 4-View record widgets strictly
+ * for tasks whose source line lies within the rendered section `[lineStart, lineEnd]`.
  */
 export function createRecordViewsPostProcessor(
   stateStore: RecordViewStateStore,
@@ -627,16 +648,23 @@ export function createRecordViewsPostProcessor(
     const section = ctx.getSectionInfo(element);
     if (!section) return;
     const doc = parseJournalDocument(ctx.sourcePath, section.text);
-    const tasksWithRounds: JournalTaskNode[] = [];
-    walkTasksWithRounds(doc.tasks, tasksWithRounds);
-    if (tasksWithRounds.length === 0) return;
-    const widget = renderRecordViewWidget(element.ownerDocument, {
-      path: ctx.sourcePath,
-      task: tasksWithRounds[0]!,
-      stateStore,
-      locale: getLocale(),
-      readOnly: true,
-    });
-    element.append(widget);
+    const allTasksWithRounds: JournalTaskNode[] = [];
+    walkTasksWithRounds(doc.tasks, allTasksWithRounds);
+    const hasBounds = Number.isInteger(section.lineStart) && Number.isInteger(section.lineEnd);
+    const matchedTasks = allTasksWithRounds.filter(
+      (task) => !hasBounds || (task.lineNumber >= section.lineStart && task.lineNumber <= section.lineEnd),
+    );
+    if (matchedTasks.length === 0) return;
+    const locale = getLocale();
+    for (const task of matchedTasks) {
+      const widget = renderRecordViewWidget(element.ownerDocument, {
+        path: ctx.sourcePath,
+        task,
+        stateStore,
+        locale,
+        readOnly: true,
+      });
+      element.append(widget);
+    }
   };
 }

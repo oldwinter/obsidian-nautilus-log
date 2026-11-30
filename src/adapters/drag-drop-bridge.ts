@@ -1,4 +1,5 @@
 import { indentationWidth, parseSessionLinkChild, parseV2ListLine } from "../core/grammar-v2";
+import { detectLineEnding } from "../core/text-lines";
 import type { AgentProviderId } from "../core/v2-types";
 import type {
   BlockMutationTransformResult,
@@ -103,10 +104,6 @@ export async function handleTaskDroppedOnAgent(
   }
   await handlers.dispatchImmediate(payload, provider);
   return "immediate";
-}
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
 }
 
 function shortBlockSuffix(sessionId: string): string {

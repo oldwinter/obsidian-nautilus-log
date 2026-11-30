@@ -7,6 +7,62 @@
   gap: 10px;
 }
 
+.spiral-day-memory-review__title {
+  margin: 0;
+  font-size: 1.12em;
+  font-weight: 700;
+  color: var(--text-normal);
+}
+
+.spiral-day-memory-review__empty,
+.spiral-day-memory-health__clean {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.spiral-day-memory-review__source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.spiral-day-memory-review__decision {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.spiral-day-memory-review__select {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+}
+
+.spiral-day-memory-health__summary {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.spiral-day-memory-health__item-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .spiral-day-memory-review__meta {
   font-size: 12px;
   color: var(--text-muted);
@@ -28,6 +84,8 @@
   color: var(--text-accent);
   cursor: pointer;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .spiral-day-memory-review__helper {
@@ -76,11 +134,49 @@
 }
 
 /* AI Collaboration Review Dashboard */
+.spiral-day-dashboard-view {
+  overflow-y: auto;
+  padding: 0;
+}
+
 .spiral-day-dashboard {
   display: flex;
   flex-direction: column;
   gap: 14px;
   padding: 14px;
+}
+
+.spiral-day-dashboard__title {
+  margin: 0;
+  font-size: 1.2em;
+  font-weight: 700;
+  color: var(--text-normal);
+}
+
+.spiral-day-dashboard__section-title {
+  margin: 0 0 8px;
+  font-size: 0.95em;
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.spiral-day-dashboard__section-head .spiral-day-dashboard__section-title {
+  margin-bottom: 0;
+}
+
+.spiral-day-dashboard__meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.spiral-day-dashboard__date-input,
+.spiral-day-dashboard__override-select {
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
 }
 
 .spiral-day-dashboard__header {
@@ -200,21 +296,42 @@
 }
 
 .spiral-day-dashboard__rhythm-col {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
+  position: relative;
   height: 100%;
-  gap: 1px;
+  border-radius: 2px;
+  background: var(--background-primary-alt, rgba(127, 127, 127, 0.06));
 }
 
 .spiral-day-dashboard__rhythm-active {
-  background: #16a34a;
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: var(--spiral-day-v2-done, #15803d);
   border-radius: 2px 2px 0 0;
 }
 
 .spiral-day-dashboard__rhythm-concurrent {
-  background: #7c3aed;
-  border-radius: 0 0 2px 2px;
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: var(--spiral-day-v2-delegated, #6d28d9);
+  border-radius: 2px 2px 0 0;
+  opacity: 0.9;
+}
+
+.spiral-day-dashboard__rhythm-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.spiral-day-dashboard__rhythm-tick {
+  line-height: 1;
 }
 
 .spiral-day-dashboard__split-grid {
@@ -244,6 +361,12 @@
   color: var(--text-on-accent);
 }
 
+.spiral-day-dashboard__projects {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .spiral-day-dashboard__project-row {
   padding: 6px 0;
   border-bottom: 1px solid var(--background-modifier-border);
@@ -256,6 +379,24 @@
   gap: 8px;
 }
 
+.spiral-day-dashboard__project-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-normal);
+  text-align: left;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.spiral-day-dashboard__project-toggle:hover {
+  background: var(--background-modifier-hover);
+}
+
 .spiral-day-dashboard__drilldown {
   margin-top: 6px;
   padding-inline-start: 14px;
@@ -264,12 +405,33 @@
   gap: 6px;
 }
 
+.spiral-day-dashboard__drill-day {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
 .spiral-day-dashboard__drill-session {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
+}
+
+.spiral-day-dashboard__link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-accent);
+  padding: 1px 2px;
+  text-align: left;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.spiral-day-dashboard__link-btn:hover {
+  text-decoration: underline;
 }
 
 /* Status Bar Indicator & Floating Pin-on-Top Popover */
@@ -328,10 +490,52 @@
   cursor: pointer;
 }
 
+.spiral-day-status-popover__kpi {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-normal);
+}
+
+.spiral-day-status-popover__counter,
+.spiral-day-status-popover__agent-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-normal);
+  white-space: nowrap;
+}
+
+.spiral-day-status-popover__empty {
+  margin: 0;
+  padding: 8px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.spiral-day-status-popover__pin-btn,
+.spiral-day-status-popover__tab,
+.spiral-day-status-popover__footer-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: 11px;
+  cursor: pointer;
+}
+
 .spiral-day-status-popover__pin-btn[data-pinned="true"],
 .spiral-day-status-popover__tab[data-active="true"] {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
 }
 
 .spiral-day-ext-access {

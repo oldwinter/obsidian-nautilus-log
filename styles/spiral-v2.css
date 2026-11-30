@@ -1,41 +1,57 @@
 /* Spiral Day v2 semantic status colors, Pomodoro outer-rim rail, inner AI tracks, and day lists */
 
-.spiral-day-planner {
-  --spiral-day-v2-todo: var(--spiral-day-theme-task, #4a7bd0);
-  --spiral-day-v2-doing: #2563eb;
-  --spiral-day-v2-delegated: #0ea5e9;
-  --spiral-day-v2-needok: #dc2626;
-  --spiral-day-v2-toreview: #d97706;
-  --spiral-day-v2-paused: #ca8a04;
-  --spiral-day-v2-waiting: #7c3aed;
-  --spiral-day-v2-done: #16a34a;
-  --spiral-day-v2-suspended: #6b7280;
-  --spiral-day-v2-cancelled: #9ca3af;
-  --spiral-day-v2-pomo: #ea580c;
-  --spiral-day-v2-pomo-completed: rgba(234, 88, 12, 0.35);
-  --spiral-day-v2-pomo-overlap: #dc2626;
-  --spiral-day-agent-claude: #d97757;
-  --spiral-day-agent-codex: #10a37f;
-  --spiral-day-agent-antigravity: #4285f4;
-  --spiral-day-agent-cursor: #7c3aed;
-  --spiral-day-agent-gemini: #1a73e8;
-  --spiral-day-agent-opencode: #0ea5e9;
-  --spiral-day-agent-hermes: #f59e0b;
-  --spiral-day-agent-default: #8b5cf6;
+:root {
+  --spiral-day-v2-todo: var(--spiral-day-theme-task, #3b5998);
+  --spiral-day-v2-doing: #1d4ed8;
+  --spiral-day-v2-delegated: #6d28d9;
+  --spiral-day-v2-needok: #b91c1c;
+  --spiral-day-v2-toreview: #b45309;
+  --spiral-day-v2-paused: #a16207;
+  --spiral-day-v2-waiting: #6d28d9;
+  --spiral-day-v2-done: #15803d;
+  --spiral-day-v2-suspended: #4b5563;
+  --spiral-day-v2-cancelled: #4b5563;
+  --spiral-day-v2-pomo: #c2410c;
+  --spiral-day-v2-pomo-completed: rgba(194, 65, 12, 0.35);
+  --spiral-day-v2-pomo-overlap: #b91c1c;
+  --spiral-day-agent-claude: #c25634;
+  --spiral-day-agent-codex: #0f766e;
+  --spiral-day-agent-antigravity: #1d4ed8;
+  --spiral-day-agent-cursor: #6d28d9;
+  --spiral-day-agent-gemini: #1d4ed8;
+  --spiral-day-agent-opencode: #0369a1;
+  --spiral-day-agent-hermes: #b45309;
+  --spiral-day-agent-default: #6d28d9;
 }
 
-.theme-dark .spiral-day-planner {
+body.theme-dark,
+.theme-dark {
+  --spiral-day-v2-todo: #93c5fd;
   --spiral-day-v2-doing: #60a5fa;
-  --spiral-day-v2-delegated: #38bdf8;
-  --spiral-day-v2-needok: #f87171;
+  --spiral-day-v2-delegated: #c4b5fd;
+  --spiral-day-v2-needok: #fca5a5;
   --spiral-day-v2-toreview: #fbbf24;
-  --spiral-day-v2-paused: #facc15;
-  --spiral-day-v2-waiting: #a78bfa;
+  --spiral-day-v2-paused: #fde047;
+  --spiral-day-v2-waiting: #c4b5fd;
   --spiral-day-v2-done: #4ade80;
-  --spiral-day-v2-suspended: #9ca3af;
-  --spiral-day-v2-cancelled: #6b7280;
+  --spiral-day-v2-suspended: #cbd5e1;
+  --spiral-day-v2-cancelled: #94a3b8;
   --spiral-day-v2-pomo: #fb923c;
-  --spiral-day-v2-pomo-completed: rgba(251, 146, 60, 0.4);
+  --spiral-day-v2-pomo-completed: rgba(251, 146, 60, 0.42);
+  --spiral-day-v2-pomo-overlap: #f87171;
+  --spiral-day-agent-claude: #f59e7a;
+  --spiral-day-agent-codex: #34d399;
+  --spiral-day-agent-antigravity: #60a5fa;
+  --spiral-day-agent-cursor: #c4b5fd;
+  --spiral-day-agent-gemini: #60a5fa;
+  --spiral-day-agent-opencode: #38bdf8;
+  --spiral-day-agent-hermes: #fbbf24;
+  --spiral-day-agent-default: #c4b5fd;
+}
+
+.spiral-day-v2__pomo-layer,
+.spiral-day-v2__inner-tracks-layer {
+  pointer-events: auto;
 }
 
 /* Outer-rim Pomodoro reservation rail */
@@ -305,11 +321,49 @@
   opacity: 0.85;
 }
 
+.spiral-day-v2__collab-summary {
+  font-weight: 500;
+  color: var(--text-normal);
+}
+
+.spiral-day-v2__collab-agent-name {
+  font-size: 0.92em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.spiral-day-v2__pomo-icon {
+  font-size: 1em;
+  line-height: 1;
+}
+
+.spiral-day-v2__pomo-countdown {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--spiral-day-v2-pomo);
+}
+
+.spiral-day-v2__pomo-btn--start {
+  border-color: var(--spiral-day-v2-pomo);
+  color: var(--spiral-day-v2-pomo);
+  font-weight: 600;
+}
+
+.spiral-day-v2__track-hover-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .spiral-day-v2__task-meta,
 .spiral-day-v2__fixed-time {
   font-size: 0.82em;
-  opacity: 0.75;
+  opacity: 0.82;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .spiral-day-v2__day-footer {

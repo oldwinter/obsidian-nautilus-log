@@ -3,6 +3,11 @@ import {
   computeAgentDeckDayMetrics,
   type AgentDeckDayMetrics,
 } from "../../core/metrics";
+import {
+  mapToExtendedDayMinute,
+  resolveDayCutoffConfig,
+  resolveEffectiveLogicalDate,
+} from "../../core/spiral-v2";
 import type {
   AgentProviderId,
   InnerTrackSpan,
@@ -47,9 +52,30 @@ export interface AgentDeckRuntimeDependencies {
   readonly minutesOfDay?: (epochMs: number) => number;
 }
 
-function defaultDayStart(epochMs: number): number {
+function defaultDayStart(epochMs: number, cutoffHour = 0): number {
   const d = new Date(epochMs);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const safeCutoff = Math.max(0, Math.min(12, Math.floor(cutoffHour)));
+  const logical = safeCutoff > 0
+    ? resolveEffectiveLogicalDate(
+        { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() },
+        d.getHours(),
+        safeCutoff,
+      )
+    : { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
+  return new Date(logical.year, logical.month - 1, logical.day, safeCutoff, 0, 0, 0).getTime();
+}
+
+function shiftLocalDayStart(dayStartEpochMs: number, deltaDays: number): number {
+  const d = new Date(dayStartEpochMs);
+  return new Date(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate() + deltaDays,
+    d.getHours(),
+    d.getMinutes(),
+    0,
+    0,
+  ).getTime();
 }
 
 function defaultFormatDateKey(dayStartEpochMs: number): string {
@@ -60,6 +86,21 @@ function defaultFormatDateKey(dayStartEpochMs: number): string {
 function defaultMinutesOfDay(epochMs: number): number {
   const d = new Date(epochMs);
   return d.getHours() * 60 + d.getMinutes();
+}
+
+function parseDateKeyWindow(
+  dateKey: string,
+  cutoffHour: number,
+): Readonly<{ readonly startMs: number; readonly endMs: number }> | undefined {
+  const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(dateKey.trim());
+  if (!match) return undefined;
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const safeCutoff = Math.max(0, Math.min(12, Math.floor(cutoffHour)));
+  const startMs = new Date(year, month - 1, day, safeCutoff, 0, 0, 0).getTime();
+  const endMs = new Date(year, month - 1, day + 1, safeCutoff, 0, 0, 0).getTime();
+  return Object.freeze({ startMs, endMs });
 }
 
 function sessionMatchesQuery(session: DeduplicatedSession, lowerQuery: string): boolean {
@@ -83,8 +124,8 @@ function sessionMatchesQuery(session: DeduplicatedSession, lowerQuery: string): 
  * Lazy, zero-leak background Agent Deck orchestrator.
  * - Performs ZERO disk/SQLite/process I/O in its constructor (preserving 10x onload zero-IO invariant).
  * - Scans installed 19+ local collectors + custom ACP incrementally using byte cursors.
- * - Runs container deduplication (`dedup.ts`) and interval-union metrics (`metrics.ts`).
- * - Emits live `InnerTrackSpan[]` for Spiral Day and full KPI/session snapshots for Agent Deck Sidebar.
+ * - Respects `dayCutoffHour` / `schedulePreset`, uses DST-safe local day arithmetic,
+ *   and averages 7 FULL prior days for the 7-day delta baseline.
  */
 export class AgentDeckRuntime {
   readonly #deps: AgentDeckRuntimeDependencies;
@@ -100,6 +141,7 @@ export class AgentDeckRuntime {
     this.#deps = deps;
     const now = this.#now();
     const todayStart = this.#dayStart(now);
+    const todayEnd = this.#nextDayStart(todayStart);
     this.#snapshot = Object.freeze({
       scanning: false,
       lastScanEpochMs: null,
@@ -107,9 +149,12 @@ export class AgentDeckRuntime {
       installedProviders: Object.freeze([]),
       allSessions: Object.freeze([]),
       todaySessions: Object.freeze([]),
-      dayMetrics: computeAgentDeckDayMetrics([], { dayStartEpochMs: todayStart }),
+      dayMetrics: computeAgentDeckDayMetrics([], {
+        dayStartEpochMs: todayStart,
+        dayEndEpochMs: todayEnd,
+      }),
       innerTrackSpans: Object.freeze([]),
-      sevenDayHistory: this.#buildSevenDayHistory([], todayStart),
+      sevenDayHistory: this.#buildHistoryDays([], todayStart, 7),
       warnings: Object.freeze([]),
     });
   }
@@ -127,7 +172,7 @@ export class AgentDeckRuntime {
 
   /**
    * Schedules a lazy deferred scan (and optional periodic refresh) outside `onload()`.
-   * Every timer is guaranteed to be cleared by `dispose()`.
+   * Every timer is guaranteed to be cleared by `stopPolling()` / `dispose()`.
    */
   scheduleLazyStart(initialDelayMs = 1_500, pollIntervalMs = 30_000): void {
     if (this.#disposed || !this.#deps.host.isDesktop) return;
@@ -148,6 +193,10 @@ export class AgentDeckRuntime {
     }, initialDelayMs);
   }
 
+  stopPolling(): void {
+    this.#clearTimers();
+  }
+
   async scanNow(): Promise<AgentDeckRuntimeSnapshot> {
     if (this.#disposed) return this.#snapshot;
     if (this.#scanInFlight) return this.#scanInFlight;
@@ -162,7 +211,7 @@ export class AgentDeckRuntime {
     windowDays: 7 | 30 | 120 = 7,
   ): readonly DeduplicatedSession[] {
     const lower = query.trim().toLowerCase();
-    const cutoff = this.#dayStart(this.#now()) - (windowDays - 1) * 86_400_000;
+    const cutoff = this.#shiftDay(this.#dayStart(this.#now()), -(windowDays - 1));
     return Object.freeze(
       this.#snapshot.allSessions.filter(
         (session) =>
@@ -173,19 +222,24 @@ export class AgentDeckRuntime {
 
   sessionsForDateKey(dateKey: string): readonly DeduplicatedSession[] {
     const entry = this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
-    if (!entry) return Object.freeze([]);
-    const end = entry.dayStartEpochMs + 86_400_000;
+    const window = entry
+      ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
+      : parseDateKeyWindow(dateKey, this.#cutoffHour());
+    if (!window) return Object.freeze([]);
     return Object.freeze(
       this.#snapshot.allSessions.filter(
-        (s) => s.lastActiveAtEpochMs >= entry.dayStartEpochMs && s.startedAtEpochMs < end,
+        (s) => s.lastActiveAtEpochMs >= window.startMs && s.startedAtEpochMs < window.endMs,
       ),
     );
   }
 
   innerTrackSpansForDateKey(dateKey: string): readonly InnerTrackSpan[] {
     const entry = this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
-    if (!entry) return Object.freeze([]);
-    return this.#toInnerTrackSpans(this.sessionsForDateKey(dateKey), entry.dayStartEpochMs);
+    const window = entry
+      ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
+      : parseDateKeyWindow(dateKey, this.#cutoffHour());
+    if (!window) return Object.freeze([]);
+    return this.#toInnerTrackSpans(this.sessionsForDateKey(dateKey), window.startMs, window.endMs);
   }
 
   dispose(): void {
@@ -211,8 +265,28 @@ export class AgentDeckRuntime {
     return this.#deps.now ? this.#deps.now() : Date.now();
   }
 
+  #cutoffHour(): number {
+    const settings = this.#deps.getSettings();
+    const cfg = resolveDayCutoffConfig(settings.schedulePreset, {
+      startHour: settings.customStartHour,
+      endHour: settings.customEndHour,
+      cutoffHour: settings.dayCutoffHour,
+    });
+    return cfg.cutoffHour;
+  }
+
   #dayStart(epochMs: number): number {
-    return this.#deps.dayStartEpochMs ? this.#deps.dayStartEpochMs(epochMs) : defaultDayStart(epochMs);
+    if (this.#deps.dayStartEpochMs) return this.#deps.dayStartEpochMs(epochMs);
+    return defaultDayStart(epochMs, this.#cutoffHour());
+  }
+
+  #shiftDay(dayStartEpochMs: number, deltaDays: number): number {
+    if (this.#deps.dayStartEpochMs) return dayStartEpochMs + deltaDays * 86_400_000;
+    return shiftLocalDayStart(dayStartEpochMs, deltaDays);
+  }
+
+  #nextDayStart(dayStartEpochMs: number): number {
+    return this.#shiftDay(dayStartEpochMs, 1);
   }
 
   #dateKey(dayStartEpochMs: number): string {
@@ -232,14 +306,19 @@ export class AgentDeckRuntime {
     for (const listener of [...this.#listeners]) listener(this.#snapshot);
   }
 
-  #buildSevenDayHistory(
+  #buildHistoryDays(
     sessions: readonly DeduplicatedSession[],
     todayStartEpochMs: number,
+    count: number,
   ): readonly DailyHistorySummary[] {
     const days: DailyHistorySummary[] = [];
-    for (let offset = 6; offset >= 0; offset -= 1) {
-      const dayStart = todayStartEpochMs - offset * 86_400_000;
-      const metrics = computeAgentDeckDayMetrics(sessions, { dayStartEpochMs: dayStart });
+    for (let offset = count - 1; offset >= 0; offset -= 1) {
+      const dayStart = this.#shiftDay(todayStartEpochMs, -offset);
+      const dayEnd = this.#nextDayStart(dayStart);
+      const metrics = computeAgentDeckDayMetrics(sessions, {
+        dayStartEpochMs: dayStart,
+        dayEndEpochMs: dayEnd,
+      });
       days.push(
         Object.freeze({
           dateKey: this.#dateKey(dayStart),
@@ -256,16 +335,35 @@ export class AgentDeckRuntime {
   #toInnerTrackSpans(
     sessions: readonly DeduplicatedSession[],
     dayStartEpochMs: number,
+    dayEndEpochMs = this.#nextDayStart(dayStartEpochMs),
   ): readonly InnerTrackSpan[] {
-    const dayEnd = dayStartEpochMs + 86_400_000;
+    const settings = this.#deps.getSettings();
+    const cutoffConfig = resolveDayCutoffConfig(settings.schedulePreset, {
+      startHour: settings.customStartHour,
+      endHour: settings.customEndHour,
+      cutoffHour: settings.dayCutoffHour,
+    });
+    const maxDayMinute = Math.max(1440, cutoffConfig.endHour * 60);
+
     const spans: InnerTrackSpan[] = [];
     for (const session of sessions) {
       const clippedStart = Math.max(dayStartEpochMs, session.startedAtEpochMs);
-      const clippedEnd = Math.min(dayEnd, Math.max(clippedStart + 60_000, session.lastActiveAtEpochMs));
-      const startMinutes = this.#minutesOfDay(clippedStart);
-      let endMinutes = this.#minutesOfDay(clippedEnd);
-      if (clippedEnd >= dayEnd) endMinutes = 1440;
-      if (endMinutes <= startMinutes) endMinutes = Math.min(1440, startMinutes + Math.max(1, session.activeMinutes));
+      const clippedEnd = Math.min(dayEndEpochMs, Math.max(clippedStart + 60_000, session.lastActiveAtEpochMs));
+      const rawStartMin = this.#minutesOfDay(clippedStart);
+      const rawEndMin = this.#minutesOfDay(clippedEnd);
+      const startMinutes =
+        cutoffConfig.endHour > 24
+          ? mapToExtendedDayMinute(rawStartMin, cutoffConfig)
+          : rawStartMin;
+      let endMinutes =
+        clippedEnd >= dayEndEpochMs
+          ? maxDayMinute
+          : cutoffConfig.endHour > 24
+            ? mapToExtendedDayMinute(rawEndMin, cutoffConfig)
+            : rawEndMin;
+      if (endMinutes <= startMinutes) {
+        endMinutes = Math.min(maxDayMinute, startMinutes + Math.max(1, session.activeMinutes));
+      }
       if (endMinutes <= startMinutes) continue;
 
       spans.push(
@@ -297,6 +395,7 @@ export class AgentDeckRuntime {
     const settings = this.#deps.getSettings();
     const nowEpochMs = this.#now();
     const todayStartEpochMs = this.#dayStart(nowEpochMs);
+    const todayEndEpochMs = this.#nextDayStart(todayStartEpochMs);
     this.#snapshot = Object.freeze({ ...this.#snapshot, scanning: true });
     this.#emit();
 
@@ -309,11 +408,13 @@ export class AgentDeckRuntime {
     const installedIds = new Set<AgentProviderId>(
       installedProviders.filter((p) => p.installed).map((p) => p.catalog.id),
     );
+    // Scan at least 8 calendar days so the 7-day delta averages 7 FULL prior days!
+    const effectiveHistoryWindow = Math.max(8, settings.historyWindowDays);
     const windows = resolveCollectorScanWindows(
       collectors.filter((c) => installedIds.has(c.catalog.id)),
       settings.primaryAgents,
       todayStartEpochMs,
-      settings.historyWindowDays,
+      effectiveHistoryWindow,
     );
 
     const results = await Promise.all(
@@ -345,19 +446,21 @@ export class AgentDeckRuntime {
       .filter((w): w is string => typeof w === "string" && w.length > 0);
 
     const dedup = deduplicateCollectedSessions(rawSessions);
-    const sevenDayHistory = this.#buildSevenDayHistory(dedup.sessions, todayStartEpochMs);
-    const previousSixToSeven = sevenDayHistory.slice(0, 6).map((d) => d.activeMinutes);
+    // Compute 8 calendar days: prior 7 FULL days (`slice(0, 7)`) for 7-day baseline, latest 7 days (`slice(1)`) for UI pills
+    const eightDayHistory = this.#buildHistoryDays(dedup.sessions, todayStartEpochMs, 8);
+    const previousSevenFullDays = eightDayHistory.slice(0, 7).map((d) => d.activeMinutes);
+    const sevenDayHistory = Object.freeze(eightDayHistory.slice(1));
     const dayMetrics = computeAgentDeckDayMetrics(dedup.sessions, {
       dayStartEpochMs: todayStartEpochMs,
-      previousSevenDayDailyMinutes: previousSixToSeven,
+      dayEndEpochMs: todayEndEpochMs,
+      previousSevenDayDailyMinutes: previousSevenFullDays,
     });
-    const todayEnd = todayStartEpochMs + 86_400_000;
     const todaySessions = Object.freeze(
       dedup.sessions.filter(
-        (s) => s.lastActiveAtEpochMs >= todayStartEpochMs && s.startedAtEpochMs < todayEnd,
+        (s) => s.lastActiveAtEpochMs >= todayStartEpochMs && s.startedAtEpochMs < todayEndEpochMs,
       ),
     );
-    const innerTrackSpans = this.#toInnerTrackSpans(todaySessions, todayStartEpochMs);
+    const innerTrackSpans = this.#toInnerTrackSpans(todaySessions, todayStartEpochMs, todayEndEpochMs);
 
     this.#snapshot = Object.freeze({
       scanning: false,

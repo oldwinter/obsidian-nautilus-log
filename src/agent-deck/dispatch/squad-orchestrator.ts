@@ -3,8 +3,9 @@ import {
   type ProviderReadiness,
   type SquadSubtaskDraft,
 } from "../../core/squad-planner";
+import { detectLineEnding } from "../../core/text-lines";
 import type { AgentProviderId, PermissionMode } from "../../core/v2-types";
-import type { BlockWriteQueue, JournalTextPort } from "../../workspace/block-write-queue";
+import { locateAnchoredLine, type BlockWriteQueue, type JournalTextPort } from "../../workspace/block-write-queue";
 import { updateTaskStatus } from "../../workspace/journal-writer";
 import type { AcpDispatcher, DispatchJobRecord } from "./acp-dispatcher";
 
@@ -108,6 +109,52 @@ async function writeSquadSubtasksToNote(
   return blockIds;
 }
 
+/**
+ * Persists Steward follow-up subtasks under the parent squad block `^<runId>-root`
+ * BEFORE dispatching them so every follow-up subtask has a valid Markdown source anchor.
+ */
+async function appendFollowUpSubtasksToNote(
+  queue: BlockWriteQueue,
+  port: JournalTextPort,
+  targetNotePath: string,
+  parentBlockId: string,
+  subtasks: readonly SquadSubtaskDraft[],
+  runId: string,
+  followUpRound: number,
+  blockIds: Map<string, string>,
+): Promise<void> {
+  const linesToInsert: string[] = [];
+  subtasks.forEach((sub, idx) => {
+    const childId = `${runId}-f${followUpRound}-t${idx + 1}`;
+    blockIds.set(sub.id, childId);
+    const mention = sub.model ? `@${sub.provider}/${sub.model}` : `@${sub.provider}`;
+    linesToInsert.push(`  - TODO [F${followUpRound}] ${mention} ${sub.title} ^${childId}`);
+  });
+  if (linesToInsert.length === 0) return;
+
+  await queue.enqueue(targetNotePath, async () => {
+    const existing = await port.read(targetNotePath);
+    if (existing === undefined) return;
+    const eol = detectLineEnding(existing);
+    const hadTrailingNewline = existing.endsWith("\n") || existing.endsWith("\r\n");
+    const lines = existing.split(/\r?\n/);
+    if (hadTrailingNewline && lines[lines.length - 1] === "") lines.pop();
+
+    const located = locateAnchoredLine(existing, { blockId: parentBlockId });
+    if (located.ok) {
+      let insertAt = located.lineNumber + 1;
+      while (insertAt < lines.length && lines[insertAt]!.trim() !== "" && /^[ \t]+/.test(lines[insertAt]!)) {
+        insertAt += 1;
+      }
+      lines.splice(insertAt, 0, ...linesToInsert);
+    } else {
+      lines.push(...linesToInsert);
+    }
+    const nextContent = lines.join(eol) + (hadTrailingNewline ? eol : "");
+    await port.write(targetNotePath, existing, nextContent);
+  });
+}
+
 export interface SquadOrchestratorDependencies {
   readonly dispatcher: AcpDispatcher;
   readonly queue: BlockWriteQueue;
@@ -149,14 +196,16 @@ export class SquadOrchestrator {
     const nowMs = this.#deps.now ? this.#deps.now() : Date.now();
     this.#seq += 1;
     const runId = `sq-${nowMs.toString(36)}-${this.#seq}`;
-    const blockIds = await writeSquadSubtasksToNote(
-      this.#deps.queue,
-      this.#deps.textPort,
-      config.targetNotePath,
-      config.projectName,
-      config.goal,
-      config.subtasks,
-      runId,
+    const blockIds = new Map(
+      await writeSquadSubtasksToNote(
+        this.#deps.queue,
+        this.#deps.textPort,
+        config.targetNotePath,
+        config.projectName,
+        config.goal,
+        config.subtasks,
+        runId,
+      ),
     );
 
     const activeNames = new Set<string>();
@@ -198,6 +247,7 @@ export class SquadOrchestrator {
               let failoverFrom: AgentProviderId | undefined;
               let res = await this.#deps.dispatcher.dispatch({
                 provider: chosenProvider,
+                ...(task.model ? { model: task.model } : {}),
                 permissionMode: config.permissionMode,
                 destination: "background",
                 prompt,
@@ -321,6 +371,16 @@ export class SquadOrchestrator {
             const parsedFollowUp = parseCopilotSquadPlanJson(stdout, stewardProvider);
             if (parsedFollowUp.ok && parsedFollowUp.subtasks.length > 0) {
               followUpRoundsExecuted += 1;
+              await appendFollowUpSubtasksToNote(
+                this.#deps.queue,
+                this.#deps.textPort,
+                config.targetNotePath,
+                `${runId}-root`,
+                parsedFollowUp.subtasks,
+                runId,
+                followUpRoundsExecuted,
+                blockIds,
+              );
               const followRes = await executeWaveBatch(parsedFollowUp.subtasks, handoffSummary);
               outcomes.push(...followRes);
               handoffSummary = [

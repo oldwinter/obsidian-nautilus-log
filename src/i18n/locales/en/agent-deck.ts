@@ -74,6 +74,11 @@ export const enAgentDeck = Object.freeze({
   "matrix.acpSlugPlaceholder": "slug (e.g. kiro)",
   "matrix.acpNamePlaceholder": "Display name",
   "matrix.acpCommandPlaceholder": "CLI command or session dir",
+  "matrix.acpModeCommand": "CLI Command",
+  "matrix.acpModeSessionDir": "Session Directory",
+  "matrix.acpCommandInputPlaceholder": "CLI command or binary path (e.g. kiro or /usr/local/bin/kiro)",
+  "matrix.acpSessionDirPlaceholder": "Session directory (e.g. ~/.kiro/sessions)",
+  "matrix.acpInvalidError": "Enter a valid slug, display name, and command or session directory.",
   "matrix.acpSshPlaceholder": "Optional SSH host (user@host)",
   "matrix.acpSave": "Add",
   "matrix.acpCancel": "Cancel",
@@ -106,6 +111,8 @@ export const enAgentDeck = Object.freeze({
   "settings.archiveNotePathDesc": "Vault path where archived completed AI task subtrees are appended.",
   "settings.longReplyFolder": "Long reply offload folder",
   "settings.longReplyFolderDesc": "Replies longer than the inline threshold are saved here and linked back cleanly.",
+  "settings.dispatchTimeout": "ACP dispatch timeout (minutes)",
+  "settings.dispatchTimeoutDesc": "Maximum runtime before a background CLI dispatch is aborted (default 15 min).",
 });
 
 export type AgentDeckCatalog = Readonly<{

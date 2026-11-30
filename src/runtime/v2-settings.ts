@@ -35,6 +35,7 @@ export const DEFAULT_V2_SETTINGS: Readonly<V2Settings> = Object.freeze({
   memoryFolder: "记忆",
   securityAuditNotePath: "Agent Deck/安全审计.md",
   menuBarBridgeEnabled: false,
+  dispatchTimeoutMs: 900_000,
   projectAttributionOverrides: Object.freeze({}),
 });
 
@@ -263,6 +264,14 @@ export function validateV2Settings(raw: unknown): V2SettingsValidationResult {
       markRepaired,
     ),
     menuBarBridgeEnabled: readBool(raw, "menuBarBridgeEnabled", DEFAULT_V2_SETTINGS.menuBarBridgeEnabled, markRepaired),
+    dispatchTimeoutMs: readIntRange(
+      raw,
+      "dispatchTimeoutMs",
+      5_000,
+      7_200_000,
+      DEFAULT_V2_SETTINGS.dispatchTimeoutMs ?? 900_000,
+      markRepaired,
+    ),
     projectAttributionOverrides,
   });
 

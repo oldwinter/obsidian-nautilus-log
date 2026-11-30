@@ -16,6 +16,44 @@ import type {
   LocalHostPort,
 } from "./host-port";
 
+function formatSqliteLiteral(param: unknown): string | undefined {
+  if (param === null || param === undefined) return "NULL";
+  if (typeof param === "number") return Number.isFinite(param) ? String(param) : undefined;
+  if (typeof param === "boolean") return param ? "1" : "0";
+  if (typeof param === "string") {
+    if (param.includes("\0")) return undefined;
+    return `'${param.replaceAll("'", "''")}'`;
+  }
+  return undefined;
+}
+
+/**
+ * Safely substitutes `?` placeholders with SQLite-quoted literals for the read-only `sqlite3` CLI fallback.
+ * Returns `undefined` fail-closed on parameter count mismatch or unsupported parameter types.
+ */
+export function interpolateSqliteParamsReadOnly(
+  sql: string,
+  params: readonly unknown[],
+): string | undefined {
+  if (params.length === 0) return sql;
+  let index = 0;
+  let failed = false;
+  const result = sql.replace(/\?/g, () => {
+    if (index >= params.length) {
+      failed = true;
+      return "?";
+    }
+    const literal = formatSqliteLiteral(params[index++]);
+    if (literal === undefined) {
+      failed = true;
+      return "?";
+    }
+    return literal;
+  });
+  if (failed || index !== params.length) return undefined;
+  return result;
+}
+
 const DEFAULT_READ_SLICE_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_SPAWN_TIMEOUT_MS = 15_000;
 const DEFAULT_SPAWN_MAX_OUTPUT_BYTES = 512 * 1024;
@@ -240,27 +278,75 @@ export function createDesktopHostPort(): LocalHostPort {
       const exists = await port.pathExists(dbPath);
       if (!exists) return Object.freeze({ ok: false, reason: "file-missing" });
 
-      let sqliteMod: SqliteModuleLike;
+      let sqliteMod: SqliteModuleLike | undefined;
       try {
         sqliteMod = (await import("node:sqlite")) as unknown as SqliteModuleLike;
-      } catch (error) {
+      } catch {
+        sqliteMod = undefined;
+      }
+
+      const DatabaseCtor = sqliteMod?.DatabaseSync;
+      if (typeof DatabaseCtor === "function") {
+        let db: SqliteDatabaseLike | undefined;
+        try {
+          db = new DatabaseCtor(dbPath, { readOnly: true });
+          const statement = db.prepare(sql);
+          const rows = statement.all(...params).map((row) => Object.freeze({ ...row }));
+          return Object.freeze({ ok: true, rows: Object.freeze(rows) });
+        } catch (error) {
+          return Object.freeze({
+            ok: false,
+            reason: "query-failed",
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        } finally {
+          try {
+            db?.close();
+          } catch {
+            // Ignore close errors
+          }
+        }
+      }
+
+      // Fallback when running inside Electron builds without Node 22.5+ `node:sqlite`:
+      // invoke system `sqlite3 -readonly -json` with `shell: false` (P2-13).
+      const finalSql = interpolateSqliteParamsReadOnly(sql, params);
+      if (!finalSql) {
         return Object.freeze({
           ok: false,
-          reason: "sqlite-unavailable",
-          detail: error instanceof Error ? error.message : String(error),
+          reason: "query-failed",
+          detail: "Unsupported SQLite fallback query parameters",
         });
       }
-
-      const DatabaseCtor = sqliteMod.DatabaseSync;
-      if (typeof DatabaseCtor !== "function") {
-        return Object.freeze({ ok: false, reason: "sqlite-unavailable" });
+      const cli = await port.spawnLocal(
+        "sqlite3",
+        ["-readonly", "-json", dbPath, finalSql],
+        { timeoutMs: 5_000 },
+      );
+      if (!cli.ok) {
+        if (cli.errorCode === "ENOENT") {
+          return Object.freeze({
+            ok: false,
+            reason: "sqlite-unavailable",
+            detail: "Neither node:sqlite nor sqlite3 CLI is available",
+          });
+        }
+        return Object.freeze({
+          ok: false,
+          reason: "query-failed",
+          detail: cli.stderr || cli.errorCode || `sqlite3 exited ${String(cli.exitCode)}`,
+        });
       }
-
-      let db: SqliteDatabaseLike | undefined;
       try {
-        db = new DatabaseCtor(dbPath, { readOnly: true });
-        const statement = db.prepare(sql);
-        const rows = statement.all(...params).map((row) => Object.freeze({ ...row }));
+        const rawText = cli.stdout.trim();
+        if (!rawText) return Object.freeze({ ok: true, rows: Object.freeze([]) });
+        const parsed = JSON.parse(rawText) as unknown;
+        if (!Array.isArray(parsed)) {
+          return Object.freeze({ ok: false, reason: "query-failed", detail: "Unexpected sqlite3 JSON output" });
+        }
+        const rows = parsed
+          .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null && !Array.isArray(item))
+          .map((row) => Object.freeze({ ...row }));
         return Object.freeze({ ok: true, rows: Object.freeze(rows) });
       } catch (error) {
         return Object.freeze({
@@ -268,12 +354,6 @@ export function createDesktopHostPort(): LocalHostPort {
           reason: "query-failed",
           detail: error instanceof Error ? error.message : String(error),
         });
-      } finally {
-        try {
-          db?.close();
-        } catch {
-          // Ignore close errors
-        }
       }
     },
 
@@ -284,14 +364,29 @@ export function createDesktopHostPort(): LocalHostPort {
     ): Promise<HostSpawnResult> {
       const timeoutMs = options.timeoutMs ?? DEFAULT_SPAWN_TIMEOUT_MS;
       const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_SPAWN_MAX_OUTPUT_BYTES;
+      const signal = options.signal;
+
+      if (signal?.aborted) {
+        return Object.freeze({
+          ok: false,
+          exitCode: null,
+          stdout: "",
+          stderr: "",
+          timedOut: false,
+          aborted: true,
+          errorCode: "aborted",
+        });
+      }
 
       return new Promise<HostSpawnResult>((resolve) => {
         let settled = false;
         let timedOut = false;
+        let aborted = false;
         let stdoutBytes = 0;
         let stderrBytes = 0;
         const stdoutChunks: Buffer[] = [];
         const stderrChunks: Buffer[] = [];
+        let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
 
         let child: ReturnType<typeof spawn>;
         try {
@@ -317,29 +412,61 @@ export function createDesktopHostPort(): LocalHostPort {
           return;
         }
 
-        const finish = (exitCode: number | null, errorCode?: string): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(
-            Object.freeze({
-              ok: !timedOut && errorCode === undefined && exitCode === 0,
-              exitCode,
-              stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-              stderr: Buffer.concat(stderrChunks).toString("utf8"),
-              timedOut,
-              ...(errorCode !== undefined ? { errorCode } : {}),
-            }),
-          );
-        };
-
-        const timer = setTimeout(() => {
-          timedOut = true;
+        const terminateChild = (): void => {
           try {
             child.kill("SIGTERM");
           } catch {
             // Ignore kill error
           }
+          if (sigkillTimer === undefined) {
+            sigkillTimer = setTimeout(() => {
+              try {
+                if (child.exitCode === null && !child.killed) {
+                  child.kill("SIGKILL");
+                }
+              } catch {
+                // Ignore SIGKILL error
+              }
+            }, 1_500);
+            if (typeof (sigkillTimer as { unref?: () => void }).unref === "function") {
+              (sigkillTimer as { unref: () => void }).unref();
+            }
+          }
+        };
+
+        const onAbort = (): void => {
+          aborted = true;
+          terminateChild();
+          finish(null, "aborted");
+        };
+
+        const finish = (exitCode: number | null, errorCode?: string): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (sigkillTimer !== undefined) {
+            clearTimeout(sigkillTimer);
+            sigkillTimer = undefined;
+          }
+          signal?.removeEventListener("abort", onAbort);
+          resolve(
+            Object.freeze({
+              ok: !timedOut && !aborted && errorCode === undefined && exitCode === 0,
+              exitCode,
+              stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+              stderr: Buffer.concat(stderrChunks).toString("utf8"),
+              timedOut,
+              ...(aborted ? { aborted: true } : {}),
+              ...(errorCode !== undefined ? { errorCode } : {}),
+            }),
+          );
+        };
+
+        signal?.addEventListener("abort", onAbort, { once: true });
+
+        const timer = setTimeout(() => {
+          timedOut = true;
+          terminateChild();
           finish(null, "timeout");
         }, timeoutMs);
 

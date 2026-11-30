@@ -10,6 +10,7 @@ import type { GuardrailCheckPort, GuardrailEvaluation } from "./acp-dispatcher";
 export interface GuardrailEnforcerOptions {
   readonly textPort: JournalTextPort;
   readonly getAuditNotePath: () => string;
+  readonly getLocale?: () => string;
 }
 
 /**
@@ -93,14 +94,24 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
       return Object.freeze({ allowed: true });
     }
 
+    const isZh = (this.#options.getLocale?.() ?? "zh-CN").toLowerCase().startsWith("zh");
+    const enCategoryMap: Readonly<Record<string, string>> = {
+      "高危删除 / 覆盖命令": "Destructive delete / overwrite command",
+      "敏感配置路径读取": "Sensitive config path access",
+      "环境变量密钥疑似外露（已脱敏）": "Possible credential / env secret exposure",
+      "高危网络与远程执行": "High-risk network / remote execution",
+      "越界目录写入": "Out-of-workspace directory write",
+    };
     const blockedCategories = [
       ...(!cmdPermitted ? cmdHighRisks : []),
       ...(!promptPermitted ? promptHighRisks : []),
-    ].map((r) => r.category);
+    ].map((r) => (isZh ? r.category : (enCategoryMap[r.category] ?? r.ruleId)));
     const categories = [...new Set(blockedCategories)].join(" / ");
     return Object.freeze({
       allowed: false,
-      reason: `ACP 安全护栏拦截：检测到未在白名单放行的高危操作（${categories}）。请检查指令或在安全审计笔记 frontmatter allowlist 中显式放行。`,
+      reason: isZh
+        ? `ACP 安全护栏拦截：检测到未在白名单放行的高危操作（${categories}）。请检查指令或在安全审计笔记 frontmatter allowlist 中显式放行。`
+        : `ACP guardrail blocked: high-risk operation (${categories}) is not permitted by allowlist. Inspect the prompt or add an explicit rule to the security audit note frontmatter allowlist.`,
     });
   }
 }

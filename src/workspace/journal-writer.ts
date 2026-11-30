@@ -15,6 +15,7 @@ import {
   transitionLineToDoneWithRange,
   type NormalizeFuzzyPriorityOptions,
 } from "../core/task-state";
+import { detectLineEnding } from "../core/text-lines";
 import type { TaskPriority, TimingWriteStyle, V2TaskStatus } from "../core/v2-types";
 import {
   computeContentHash,
@@ -25,10 +26,6 @@ import {
   type BlockWriteQueue,
   type JournalTextPort,
 } from "./block-write-queue";
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
-}
 
 function replacePrefixTimeRange(line: string, startMinutes: number, endMinutes: number): string {
   const range = `${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)}`;

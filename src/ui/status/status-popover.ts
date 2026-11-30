@@ -46,10 +46,20 @@ export function formatStatusBarSummaryText(
   totalTokens: number | null,
   runningCount: number,
   waitingCount: number,
+  locale?: string,
 ): string {
   const dur = formatDurationCompact(activeMinutes);
   const tok = totalTokens !== null ? formatMetricTokens(totalTokens) : "—";
-  return `🤖 ${dur} · ${tok} · ${runningCount}跑 ${waitingCount}等`;
+  const m = createMessages({
+    locale: locale ?? "zh-CN",
+    namespaces: { insights: insightsNamespace },
+  }) as unknown as InsightsMessages;
+  return m.t("insights", "popover.statusBarCompact", {
+    duration: dur,
+    tokens: tok,
+    running: runningCount,
+    waiting: waitingCount,
+  });
 }
 
 /**
@@ -106,12 +116,14 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
   const renderIndicator = (): void => {
     if (destroyed) return;
     const m = options.runtime.snapshot.dayMetrics;
-    indicatorBtn.textContent = formatStatusBarSummaryText(
-      m.dedupActiveMinutes,
-      m.totalTokens,
-      m.runningCount,
-      m.waitingCount,
-    );
+    const dur = formatDurationCompact(m.dedupActiveMinutes);
+    const tok = m.totalTokens !== null ? formatMetricTokens(m.totalTokens) : "—";
+    indicatorBtn.textContent = messages.t("insights", "popover.statusBarCompact", {
+      duration: dur,
+      tokens: tok,
+      running: m.runningCount,
+      waiting: m.waitingCount,
+    });
   };
 
   const renderPopover = (): void => {

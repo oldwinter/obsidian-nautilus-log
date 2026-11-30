@@ -323,6 +323,18 @@ export class SpiralDaySettingTab extends PluginSettingTab {
           if (value.trim().length > 0) await v2.update({ longReplyFolder: value.trim() });
         })));
 
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.dispatchTimeout"))
+      .setDesc(deckMessages.t("agentDeck", "settings.dispatchTimeoutDesc"))
+      .addText((text) => text
+        .setValue(String(Math.round((current.dispatchTimeoutMs ?? 900_000) / 60_000)))
+        .onChange((value) => this.#run(generation, async () => {
+          const mins = Number.parseInt(value.trim(), 10);
+          if (Number.isFinite(mins) && mins >= 1 && mins <= 120) {
+            await v2.update({ dispatchTimeoutMs: mins * 60_000 });
+          }
+        })));
+
     const insightMessages = createMessages({
       locale: this.#dependencies.messages.locale,
       namespaces: { insights: insightsNamespace },
@@ -377,7 +389,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
     const vaultRoot = adapter?.basePath ?? "<VAULT_PATH>";
     const snippets = buildExternalAgentConfigSnippets(
       vaultRoot,
-      `${vaultRoot}/.obsidian/plugins/spiral-day/scripts/context-layer-query.mjs`,
+      "<SPIRAL_DAY_REPO>/scripts/context-layer-query.mjs",
       current.memoryFolder,
     );
     for (const item of snippets) {

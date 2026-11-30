@@ -1,5 +1,6 @@
 import { extractQuickOptions, indentationWidth, parseAnswerChild, parseQuestionChild, parseV2ListLine } from "../../core/grammar-v2";
 import { rewriteLineStatus } from "../../core/task-state";
+import { detectLineEnding } from "../../core/text-lines";
 import type {
   AgentProviderId,
   CustomAcpProviderEntry,
@@ -209,10 +210,6 @@ export function collectPendingReplies(
   }
 
   return Object.freeze(items);
-}
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
 }
 
 /**

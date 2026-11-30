@@ -312,6 +312,7 @@ export interface V2Settings {
   readonly memoryFolder: string;
   readonly securityAuditNotePath: string;
   readonly menuBarBridgeEnabled: boolean;
+  readonly dispatchTimeoutMs?: number;
   readonly projectAttributionOverrides?: Readonly<Record<string, string>>;
 }
 
@@ -357,29 +358,4 @@ export interface SecurityFinding {
   readonly timestampEpochMs: number;
   readonly redactedSnippet: string;
   readonly allowlisted: boolean;
-}
-
-export interface MenuBarStateSnapshot {
-  readonly generatedAtEpochMs: number;
-  readonly vaultName: string;
-  readonly activeMinutesToday: number;
-  readonly sevenDayDeltaPercent: number | null;
-  readonly totalTokensToday: number | null;
-  readonly sessionCountToday: number;
-  readonly doingCount: number;
-  readonly waitingCount: number;
-  readonly agents: readonly Readonly<{
-    provider: AgentProviderId;
-    activeMinutes: number;
-    doingCount: number;
-    waitingCount: number;
-  }>[];
-  readonly activeSessions: readonly Readonly<{
-    sessionId: string;
-    provider: AgentProviderId;
-    title: string;
-    projectName?: string;
-    status: SessionStatus;
-    obsidianUri: string;
-  }>[];
 }

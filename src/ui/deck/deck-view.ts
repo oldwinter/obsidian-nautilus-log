@@ -73,6 +73,7 @@ export interface AgentDeckSurfaceOptions {
 
 export interface AgentDeckSurface {
   setLocale(locale: string): void;
+  focusSession?(sessionId: string): void;
   rerender(): void;
   destroy(): void;
 }
@@ -147,19 +148,40 @@ export function mountAgentDeckSurface(
   }) as unknown as AgentDeckMessages;
 
   let searchQuery = "";
+  let isComposingSearch = false;
   let activeTab: DeckGroupMode = "project";
   let recentWindow: 7 | 30 | 120 = options.getSettings().historyWindowDays;
   let recentStackMode: RecentStackMode = "agent";
   let selectedDateKey: string | undefined;
+  let highlightedSessionId: string | undefined;
   let showAcpForm = false;
+  let acpDraft = {
+    slug: "",
+    name: "",
+    mode: "command" as "command" | "sessionDir",
+    target: "",
+    ssh: "",
+    error: "",
+  };
+  const replyDrafts = new Map<string, string>();
   let destroyed = false;
 
+  const permanentCleanups: Array<() => void> = [];
   const renderCleanups: Array<() => void> = [];
   const clearRenderCleanups = (): void => {
     for (const fn of renderCleanups.splice(0)) fn();
   };
 
   root.classList.add("spiral-day-deck");
+
+  const bindPermanent = (
+    target: HTMLElement,
+    type: string,
+    handler: (event: Event) => void,
+  ): void => {
+    target.addEventListener(type, handler);
+    permanentCleanups.push(() => target.removeEventListener(type, handler));
+  };
 
   const bind = (
     target: HTMLElement,
@@ -170,12 +192,72 @@ export function mountAgentDeckSurface(
     renderCleanups.push(() => target.removeEventListener(type, handler));
   };
 
+  // Persistent Top Bar (`searchInput` never torn down across keystrokes or background scans!)
+  const topBar = el(doc, "div", "spiral-day-deck__topbar");
+  const searchInput = el(doc, "input", "spiral-day-deck__search");
+  searchInput.type = "search";
+  searchInput.value = searchQuery;
+  topBar.append(searchInput);
+
+  const iconActions = el(doc, "div", "spiral-day-deck__top-actions");
+  const topButtons: Array<{ btn: HTMLButtonElement; titleKey: keyof AgentDeckCatalog }> = [];
+  const addTopBtn = (actionId: string, glyph: string, titleKey: keyof AgentDeckCatalog, cb: () => void): void => {
+    const btn = el(doc, "button", "spiral-day-deck__icon-btn");
+    btn.type = "button";
+    btn.dataset.deckAction = actionId;
+    btn.textContent = glyph;
+    bindPermanent(btn, "click", cb);
+    topButtons.push({ btn, titleKey });
+    iconActions.append(btn);
+  };
+  addTopBtn("refresh", "↻", "action.refresh", () => void options.runtime.scanNow());
+  if (options.onOpenWorkbench) {
+    addTopBtn("workbench", "⌘", "action.workbench", () => void options.onOpenWorkbench?.());
+  }
+  if (options.onOpenDashboard) {
+    addTopBtn("dashboard", "▤", "action.dashboard", () => void options.onOpenDashboard?.());
+  }
+  if (options.onOpenSettings) {
+    addTopBtn("settings", "⚙", "action.settings", () => void options.onOpenSettings?.());
+  }
+  topBar.append(iconActions);
+
+  const bodyRoot = el(doc, "div", "spiral-day-deck__body");
+  root.replaceChildren(topBar, bodyRoot);
+
+  const syncTopBarLocale = (): void => {
+    const placeholder = messages.t("agentDeck", "search.placeholder");
+    searchInput.placeholder = placeholder;
+    searchInput.setAttribute("aria-label", placeholder);
+    for (const item of topButtons) {
+      const label = messages.t("agentDeck", item.titleKey as "action.refresh");
+      item.btn.title = label;
+      item.btn.setAttribute("aria-label", label);
+    }
+  };
+
+  bindPermanent(searchInput, "compositionstart", () => {
+    isComposingSearch = true;
+  });
+  bindPermanent(searchInput, "compositionend", () => {
+    isComposingSearch = false;
+    searchQuery = searchInput.value;
+    render();
+  });
+  bindPermanent(searchInput, "input", () => {
+    searchQuery = searchInput.value;
+    if (!isComposingSearch) render();
+  });
+
   const renderSessionRow = (session: DeduplicatedSession, depth: number): HTMLLIElement => {
     const row = el(doc, "li", "spiral-day-deck__session-row");
     row.dataset.sessionId = session.sessionId;
     row.dataset.provider = session.provider;
     row.dataset.status = session.status;
     row.dataset.depth = String(depth);
+    if (highlightedSessionId === session.sessionId) {
+      row.dataset.highlighted = "true";
+    }
     if (depth > 0) row.style.paddingLeft = `${depth * 14 + 6}px`;
 
     const meta = providerVisualMeta(session.provider);
@@ -232,49 +314,42 @@ export function mountAgentDeckSurface(
 
   const render = (): void => {
     if (destroyed) return;
+    syncTopBarLocale();
+
+    // Capture focus & selection state for dynamic inputs inside `bodyRoot` so 30s background
+    // rescans never drop user edits or caret position in Reply Inbox or Custom ACP form.
+    type SavedFocus =
+      | Readonly<{ kind: "reply"; id: string; start: number | null; end: number | null }>
+      | Readonly<{ kind: "acp"; id: string; start: number | null; end: number | null }>;
+    let savedFocus: SavedFocus | undefined;
+    const activeEl = doc.activeElement as
+      | (HTMLElement & { selectionStart?: number | null; selectionEnd?: number | null })
+      | null;
+    if (activeEl && bodyRoot.contains(activeEl)) {
+      const replyId = activeEl.dataset?.replyInputId;
+      const acpField = activeEl.dataset?.acpField;
+      if (replyId) {
+        savedFocus = {
+          kind: "reply",
+          id: replyId,
+          start: typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+          end: typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null,
+        };
+      } else if (acpField) {
+        savedFocus = {
+          kind: "acp",
+          id: acpField,
+          start: typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+          end: typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null,
+        };
+      }
+    }
+
     clearRenderCleanups();
-    root.replaceChildren();
+    bodyRoot.replaceChildren();
 
     const snap: AgentDeckRuntimeSnapshot = options.runtime.snapshot;
     const settings = options.getSettings();
-
-    // 1. Top Search + Action Icon Row
-    const topBar = el(doc, "div", "spiral-day-deck__topbar");
-    const searchInput = el(doc, "input", "spiral-day-deck__search");
-    searchInput.type = "search";
-    searchInput.value = searchQuery;
-    searchInput.placeholder = messages.t("agentDeck", "search.placeholder");
-    searchInput.setAttribute("aria-label", messages.t("agentDeck", "search.placeholder"));
-    bind(searchInput, "input", () => {
-      searchQuery = searchInput.value;
-      render();
-    });
-    topBar.append(searchInput);
-
-    const iconActions = el(doc, "div", "spiral-day-deck__top-actions");
-    const addTopBtn = (actionId: string, glyph: string, titleKey: keyof AgentDeckCatalog, cb: () => void): void => {
-      const btn = el(doc, "button", "spiral-day-deck__icon-btn");
-      btn.type = "button";
-      btn.dataset.deckAction = actionId;
-      btn.textContent = glyph;
-      const label = messages.t("agentDeck", titleKey as "action.refresh");
-      btn.title = label;
-      btn.setAttribute("aria-label", label);
-      bind(btn, "click", cb);
-      iconActions.append(btn);
-    };
-    addTopBtn("refresh", "↻", "action.refresh", () => void options.runtime.scanNow());
-    if (options.onOpenWorkbench) {
-      addTopBtn("workbench", "⌘", "action.workbench", () => void options.onOpenWorkbench?.());
-    }
-    if (options.onOpenDashboard) {
-      addTopBtn("dashboard", "▤", "action.dashboard", () => void options.onOpenDashboard?.());
-    }
-    if (options.onOpenSettings) {
-      addTopBtn("settings", "⚙", "action.settings", () => void options.onOpenSettings?.());
-    }
-    topBar.append(iconActions);
-    root.append(topBar);
 
     // 2. Three Quick-Action Pills (wired to Wave 1 organizer & archive!)
     const pillsRow = el(doc, "div", "spiral-day-deck__pills");
@@ -289,7 +364,7 @@ export function mountAgentDeckSurface(
     addPill("organize", "pill.organizeLayout", options.onOrganizeLayout);
     addPill("archive", "pill.archiveCompleted", options.onArchiveCompleted);
     addPill("jump-doing", "pill.jumpDoing", options.onJumpToDoing);
-    root.append(pillsRow);
+    bodyRoot.append(pillsRow);
 
     // 3. Hero KPI Card + 24h Horizontal Concurrency Track Bar
     const hero = el(doc, "section", "spiral-day-deck__hero");
@@ -356,7 +431,7 @@ export function mountAgentDeckSurface(
     }
     trackWrap.append(trackTitle, trackBar);
     hero.append(trackWrap);
-    root.append(hero);
+    bodyRoot.append(hero);
 
     // 3b. Sidebar Reply Inbox (`NEEDOK?` waiting items with quick-choice pills & `[原文]` jump)
     const pendingReplies = options.getPendingReplies
@@ -365,10 +440,11 @@ export function mountAgentDeckSurface(
     const replyInboxEl = renderReplyInboxSection(doc, {
       items: pendingReplies,
       locale: messages.locale,
+      drafts: replyDrafts,
       ...(options.onJumpToSource ? { onJumpToSource: options.onJumpToSource } : {}),
       ...(options.onSubmitReply ? { onSubmitReply: options.onSubmitReply } : {}),
     });
-    if (replyInboxEl) root.append(replyInboxEl);
+    if (replyInboxEl) bodyRoot.append(replyInboxEl);
 
     // 4. Active Sessions Header + 3 View Tabs (`按项目` | `按状态` | `列表`)
     const filteredSessions = options.runtime.searchSessions(searchQuery, recentWindow);
@@ -479,7 +555,7 @@ export function mountAgentDeckSurface(
       for (const item of buildSessionTree(displayPool)) ul.append(renderSessionRow(item.session, item.depth));
       activeSection.append(ul);
     }
-    root.append(activeSection);
+    bodyRoot.append(activeSection);
 
     // 5. Recent Sessions Filter (`7天 / 30天 / 120天`) + Stack Toggle
     const recentSection = el(doc, "section", "spiral-day-deck__section");
@@ -542,7 +618,7 @@ export function mountAgentDeckSurface(
       }
       recentSection.append(bars);
     }
-    root.append(recentSection);
+    bodyRoot.append(recentSection);
 
     // 6. 2-Column Agents Matrix (installed/configured + star toggle for max 2 primaries + `+ 自定义 ACP`)
     const matrixSection = el(doc, "section", "spiral-day-deck__section");
@@ -567,20 +643,75 @@ export function mountAgentDeckSurface(
     if (showAcpForm) {
       const form = el(doc, "div", "spiral-day-deck__acp-form");
       const slugIn = el(doc, "input", "spiral-day-deck__acp-input");
+      slugIn.dataset.acpField = "slug";
+      slugIn.value = acpDraft.slug;
       slugIn.placeholder = messages.t("agentDeck", "matrix.acpSlugPlaceholder");
+      bind(slugIn, "input", () => {
+        acpDraft.slug = slugIn.value;
+        acpDraft.error = "";
+      });
+
       const nameIn = el(doc, "input", "spiral-day-deck__acp-input");
+      nameIn.dataset.acpField = "name";
+      nameIn.value = acpDraft.name;
       nameIn.placeholder = messages.t("agentDeck", "matrix.acpNamePlaceholder");
+      bind(nameIn, "input", () => {
+        acpDraft.name = nameIn.value;
+        acpDraft.error = "";
+      });
+
+      const modeSelect = el(doc, "select", "spiral-day-deck__acp-select");
+      modeSelect.dataset.acpField = "mode";
+      const optCmd = el(doc, "option");
+      optCmd.value = "command";
+      optCmd.textContent = messages.t("agentDeck", "matrix.acpModeCommand");
+      const optDir = el(doc, "option");
+      optDir.value = "sessionDir";
+      optDir.textContent = messages.t("agentDeck", "matrix.acpModeSessionDir");
+      modeSelect.append(optCmd, optDir);
+      modeSelect.value = acpDraft.mode;
+
       const cmdIn = el(doc, "input", "spiral-day-deck__acp-input");
-      cmdIn.placeholder = messages.t("agentDeck", "matrix.acpCommandPlaceholder");
+      cmdIn.dataset.acpField = "target";
+      cmdIn.value = acpDraft.target;
+      cmdIn.placeholder =
+        acpDraft.mode === "sessionDir"
+          ? messages.t("agentDeck", "matrix.acpSessionDirPlaceholder")
+          : messages.t("agentDeck", "matrix.acpCommandInputPlaceholder");
+      bind(modeSelect, "change", () => {
+        acpDraft.mode = modeSelect.value === "sessionDir" ? "sessionDir" : "command";
+        acpDraft.error = "";
+        cmdIn.placeholder =
+          acpDraft.mode === "sessionDir"
+            ? messages.t("agentDeck", "matrix.acpSessionDirPlaceholder")
+            : messages.t("agentDeck", "matrix.acpCommandInputPlaceholder");
+      });
+      bind(cmdIn, "input", () => {
+        acpDraft.target = cmdIn.value;
+        acpDraft.error = "";
+      });
+
       const sshIn = el(doc, "input", "spiral-day-deck__acp-input");
+      sshIn.dataset.acpField = "ssh";
+      sshIn.value = acpDraft.ssh;
       sshIn.placeholder = messages.t("agentDeck", "matrix.acpSshPlaceholder");
+      bind(sshIn, "input", () => {
+        acpDraft.ssh = sshIn.value;
+        acpDraft.error = "";
+      });
+
+      const errorEl = el(doc, "div", "spiral-day-deck__acp-error");
+      errorEl.setAttribute("role", "alert");
+      errorEl.textContent = acpDraft.error;
+      errorEl.style.display = acpDraft.error ? "block" : "none";
+
       const saveBtn = el(doc, "button", "spiral-day-deck__mini-btn");
       saveBtn.type = "button";
       saveBtn.dataset.acpAction = "save";
       saveBtn.textContent = messages.t("agentDeck", "matrix.acpSave");
       bind(saveBtn, "click", () => {
         const rawTarget = cmdIn.value.trim();
-        const isDir = rawTarget.startsWith("~") || rawTarget.startsWith("/") || rawTarget.includes("/");
+        const isDir = acpDraft.mode === "sessionDir";
         const valid = validateCustomAcpConfig({
           id: slugIn.value.trim(),
           displayName: nameIn.value.trim() || slugIn.value.trim(),
@@ -588,7 +719,13 @@ export function mountAgentDeckSurface(
           ...(sshIn.value.trim() ? { sshHost: sshIn.value.trim() } : {}),
           enabled: true,
         });
-        if (!valid) return;
+        if (!valid) {
+          acpDraft.error = messages.t("agentDeck", "matrix.acpInvalidError");
+          errorEl.textContent = acpDraft.error;
+          errorEl.style.display = "block";
+          return;
+        }
+        acpDraft = { slug: "", name: "", mode: "command", target: "", ssh: "", error: "" };
         showAcpForm = false;
         void options.onAddCustomAcp?.(valid);
         render();
@@ -597,10 +734,11 @@ export function mountAgentDeckSurface(
       cancelBtn.type = "button";
       cancelBtn.textContent = messages.t("agentDeck", "matrix.acpCancel");
       bind(cancelBtn, "click", () => {
+        acpDraft.error = "";
         showAcpForm = false;
         render();
       });
-      form.append(slugIn, nameIn, cmdIn, sshIn, saveBtn, cancelBtn);
+      form.append(slugIn, nameIn, modeSelect, cmdIn, sshIn, errorEl, saveBtn, cancelBtn);
       matrixSection.append(form);
     }
 
@@ -668,7 +806,7 @@ export function mountAgentDeckSurface(
       matrixGrid.append(card);
     }
     matrixSection.append(matrixGrid);
-    root.append(matrixSection);
+    bodyRoot.append(matrixSection);
 
     // 7. Zero-Config Passive Mode (`M19`) 3-Step Guide + 7-Day Spiral History Switcher
     const passiveSection = el(doc, "section", "spiral-day-deck__passive-card");
@@ -728,7 +866,32 @@ export function mountAgentDeckSurface(
     });
     historyWrap.append(historyLabel, historyPills);
     passiveSection.append(historyWrap);
-    root.append(passiveSection);
+    bodyRoot.append(passiveSection);
+
+    // Restore focus & caret selection inside dynamic Reply Inbox / Custom ACP fields
+    if (savedFocus) {
+      const selector =
+        savedFocus.kind === "reply"
+          ? `[data-reply-input-id="${savedFocus.id.replaceAll('"', '\\"')}"]`
+          : `[data-acp-field="${savedFocus.id.replaceAll('"', '\\"')}"]`;
+      const target = bodyRoot.querySelector(selector) as
+        | (HTMLElement & { setSelectionRange?(start: number, end: number): void; focus?(): void })
+        | null;
+      if (target) {
+        target.focus?.();
+        if (
+          savedFocus.start !== null
+          && savedFocus.end !== null
+          && typeof target.setSelectionRange === "function"
+        ) {
+          try {
+            target.setSelectionRange(savedFocus.start, savedFocus.end);
+          } catch {
+            // ignore inputs that don't support setSelectionRange
+          }
+        }
+      }
+    }
   };
 
   const unsubscribeRuntime = options.runtime.subscribe(() => render());
@@ -739,6 +902,15 @@ export function mountAgentDeckSurface(
     setLocale(locale: string) {
       if (!destroyed) messages.setLocale(locale);
     },
+    focusSession(sessionId: string) {
+      if (destroyed) return;
+      highlightedSessionId = sessionId;
+      render();
+      const targetRow = bodyRoot.querySelector(
+        `.spiral-day-deck__session-row[data-session-id="${sessionId.replaceAll('"', '\\"')}"]`,
+      ) as (HTMLElement & { scrollIntoView?(opts?: { block?: string }): void }) | null;
+      targetRow?.scrollIntoView?.({ block: "nearest" });
+    },
     rerender() {
       render();
     },
@@ -748,6 +920,7 @@ export function mountAgentDeckSurface(
       unsubscribeRuntime();
       unsubscribeLocale();
       clearRenderCleanups();
+      for (const fn of permanentCleanups.splice(0)) fn();
       root.replaceChildren();
       root.classList.remove("spiral-day-deck");
     },

@@ -450,7 +450,11 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
   const rawRest = listMatch[4]!;
 
   // Exclude structured child metadata lines & mirror embeds from task-node classification
-  if (/^(?:⏱|🔗|❓|✍️|⬆️|!\[\[|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]\s|LOGBOOK::|CLOCK:)/i.test(rawRest)) {
+  if (
+    /^(?:⏱|🔗|❓|✍️|⬆️|🤖|…[ \t]+已折叠|!\[\[|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,2}[ \t]|LOGBOOK::|CLOCK:)/i.test(
+      rawRest,
+    )
+  ) {
     return undefined;
   }
 

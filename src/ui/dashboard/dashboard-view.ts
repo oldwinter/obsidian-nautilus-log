@@ -9,6 +9,7 @@ import {
 } from "../../core/dashboard-metrics";
 import { formatMetricTokens } from "../../core/metrics";
 import { formatDurationCompact } from "../../core/pomo-rail";
+import { resolveDayCutoffConfig } from "../../core/spiral-v2";
 import type { AgentProviderId, V2Settings } from "../../core/v2-types";
 import { createMessages } from "../../i18n/resolver";
 import { insightsNamespace, type InsightsMessages } from "../dreaming/memory-review-modal";
@@ -92,6 +93,11 @@ export function mountDashboardSurface(
     root.replaceChildren();
 
     const settings = options.getSettings();
+    const cutoffConfig = resolveDayCutoffConfig(settings.schedulePreset, {
+      startHour: 8,
+      endHour: 23,
+      cutoffHour: settings.dayCutoffHour,
+    });
     const sessions = options.runtime.snapshot.allSessions;
     const report = buildCollaborationDashboard(sessions, {
       preset,
@@ -103,6 +109,8 @@ export function mountDashboardSurface(
       ...(settings.projectAttributionOverrides
         ? { projectAttributionOverrides: settings.projectAttributionOverrides }
         : {}),
+      dayCutoffHour: cutoffConfig.cutoffHour,
+      locale: messages.locale,
       projectSortField: sortField,
       projectSortDirection: sortDirection,
     });
@@ -175,7 +183,7 @@ export function mountDashboardSurface(
     briefBtn.dataset.dashboardAction = "copy-brief";
     briefBtn.textContent = messages.t("insights", "dashboard.copyBrief");
     bind(briefBtn, "click", () => {
-      const brief = formatCollaborationBrief(report);
+      const brief = formatCollaborationBrief(report, messages.locale);
       void options.onCopyBrief?.(brief, report);
     });
     actionRow.append(briefBtn);
@@ -259,14 +267,22 @@ export function mountDashboardSurface(
     for (const bucket of report.rhythm.hourlyBuckets) {
       const col = el(doc, "div", "spiral-day-dashboard__rhythm-col");
       col.dataset.hour = String(bucket.hour);
+      const activePct = Math.min(100, Math.round((bucket.activeMinutes / maxHourMins) * 100));
+      const concPct = Math.min(activePct, Math.round((bucket.concurrentMinutes / maxHourMins) * 100));
       const activeBar = el(doc, "div", "spiral-day-dashboard__rhythm-active");
-      activeBar.style.height = `${Math.round((bucket.activeMinutes / maxHourMins) * 100)}%`;
+      activeBar.style.height = `${activePct}%`;
       const concBar = el(doc, "div", "spiral-day-dashboard__rhythm-concurrent");
-      concBar.style.height = `${Math.round((bucket.concurrentMinutes / maxHourMins) * 100)}%`;
+      concBar.style.height = `${concPct}%`;
       col.append(activeBar, concBar);
       chart.append(col);
     }
-    rhythmSec.append(rhythmHead, chart);
+    const axis = el(doc, "div", "spiral-day-dashboard__rhythm-axis");
+    for (const tickLabel of ["00", "06", "12", "18", "23"]) {
+      const tick = el(doc, "span", "spiral-day-dashboard__rhythm-tick");
+      tick.textContent = tickLabel;
+      axis.append(tick);
+    }
+    rhythmSec.append(rhythmHead, chart, axis);
     root.append(rhythmSec);
 
     // 5. Cross-Filtering Agent Distribution & Model Distribution
@@ -304,8 +320,16 @@ export function mountDashboardSurface(
       const tokText = row.tokenDataAvailable
         ? formatMetricTokens(row.totalTokens)
         : messages.t("insights", "dashboard.tokensUnavailable");
-      const cacheText = row.cacheHitRatePercent !== null ? ` · 缓存 ${row.cacheHitRatePercent}%` : "";
-      li.textContent = `${row.model} · ${tokText}${cacheText} · ${row.roundCount} 轮 · ${formatDurationCompact(row.dedupActiveMinutes)}`;
+      const cachePart = row.cacheHitRatePercent !== null
+        ? messages.t("insights", "dashboard.cacheHitPart", { percent: row.cacheHitRatePercent })
+        : "";
+      li.textContent = messages.t("insights", "dashboard.modelRow", {
+        model: row.model,
+        tokens: tokText,
+        cachePart,
+        rounds: row.roundCount,
+        duration: formatDurationCompact(row.dedupActiveMinutes),
+      });
       bind(li, "click", () => {
         filterModel = filterModel === row.model ? undefined : row.model;
         render();

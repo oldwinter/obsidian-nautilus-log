@@ -1,5 +1,6 @@
 import { indentationWidth, parseV2ListLine } from "./grammar-v2";
 import { priorityRank, V2_STATUS_META, type OrganizerSection } from "./task-state";
+import { detectLineEnding, isFenceClose, matchFenceOpen } from "./text-lines";
 import type { TaskPriority, V2TaskStatus } from "./v2-types";
 
 export interface OrganizerSectionHeadings {
@@ -30,10 +31,6 @@ interface TopLevelTaskBlock {
   readonly originalIndex: number;
   readonly blockId?: string;
   readonly isAiLinked: boolean;
-}
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
 }
 
 function findFrontmatterEnd(lines: readonly string[]): number {
@@ -68,28 +65,28 @@ function extractTopLevelBlocks(
 ): Readonly<{
   readonly tasks: readonly TopLevelTaskBlock[];
   readonly taskLineIndices: ReadonlySet<number>;
+  readonly fencedLineIndices: ReadonlySet<number>;
 }> {
   const tasks: TopLevelTaskBlock[] = [];
   const taskLineIndices = new Set<number>();
-  let inFence = false;
-  let fenceChar = "";
+  const fencedLineIndices = new Set<number>();
+  let openFence: { char: "`" | "~"; length: number } | undefined;
   let i = startFrom;
 
   while (i < lines.length) {
     const line = lines[i]!;
-    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      if (!inFence) {
-        inFence = true;
-        fenceChar = fenceMatch[1]![0]!;
-      } else if (fenceMatch[1]![0] === fenceChar) {
-        inFence = false;
-        fenceChar = "";
+    if (openFence) {
+      fencedLineIndices.add(i);
+      if (isFenceClose(line, openFence.char, openFence.length)) {
+        openFence = undefined;
       }
       i += 1;
       continue;
     }
-    if (inFence) {
+    const fenceOpen = matchFenceOpen(line);
+    if (fenceOpen) {
+      openFence = { char: fenceOpen.char, length: fenceOpen.length };
+      fencedLineIndices.add(i);
       i += 1;
       continue;
     }
@@ -102,11 +99,26 @@ function extractTopLevelBlocks(
       const startLine = i;
       let endLine = i;
       let j = i + 1;
+      let subtreeFence: { char: "`" | "~"; length: number } | undefined;
       while (j < lines.length) {
         const nextLine = lines[j]!;
+        if (subtreeFence) {
+          endLine = j;
+          fencedLineIndices.add(j);
+          if (isFenceClose(nextLine, subtreeFence.char, subtreeFence.length)) {
+            subtreeFence = undefined;
+          }
+          j += 1;
+          continue;
+        }
         if (nextLine.trim() === "") break;
         const nextIndent = indentationWidth(/^([ \t]*)/.exec(nextLine)![1]!);
         if (nextIndent > parsed.indent) {
+          const nestedFence = matchFenceOpen(nextLine);
+          if (nestedFence) {
+            subtreeFence = { char: nestedFence.char, length: nestedFence.length };
+            fencedLineIndices.add(j);
+          }
           endLine = j;
           j += 1;
         } else {
@@ -134,7 +146,7 @@ function extractTopLevelBlocks(
     i += 1;
   }
 
-  return Object.freeze({ tasks: Object.freeze(tasks), taskLineIndices });
+  return Object.freeze({ tasks: Object.freeze(tasks), taskLineIndices, fencedLineIndices });
 }
 
 function sortByPriorityStable(blocks: readonly TopLevelTaskBlock[]): readonly TopLevelTaskBlock[] {
@@ -166,7 +178,7 @@ export function organizeJournalLayout(
 
   const fmEnd = findFrontmatterEnd(rawLines);
   const scanStart = fmEnd + 1;
-  const { tasks, taskLineIndices } = extractTopLevelBlocks(rawLines, scanStart);
+  const { tasks, taskLineIndices, fencedLineIndices } = extractTopLevelBlocks(rawLines, scanStart);
 
   if (tasks.length === 0) {
     return Object.freeze({
@@ -185,7 +197,7 @@ export function organizeJournalLayout(
   for (let idx = 0; idx < rawLines.length; idx += 1) {
     if (taskLineIndices.has(idx)) continue;
     const line = rawLines[idx]!;
-    if (idx > fmEnd && isOrganizerHeading(line, headings)) continue;
+    if (idx > fmEnd && !fencedLineIndices.has(idx) && isOrganizerHeading(line, headings)) continue;
     keptLines.push(line);
   }
 
@@ -355,12 +367,13 @@ export function archiveCompletedAiTasks(
     summaryParts.push(tokLabel);
   }
 
+  const archiveEol = existingArchiveMarkdown.length > 0 ? detectLineEnding(existingArchiveMarkdown) : eol;
   const dateHeader = `## ${dateKey} · ${summaryParts.join(" · ")}`;
-  const entryText = [dateHeader, ...toArchive.flatMap((b) => b.lines)].join("\n");
+  const entryText = [dateHeader, ...toArchive.flatMap((b) => b.lines)].join(archiveEol);
   const trimmedArchive = existingArchiveMarkdown.trimEnd();
   const nextArchiveMarkdown = trimmedArchive.length === 0
-    ? `# AI 协作归档日志\n\n${entryText}\n`
-    : `${trimmedArchive}\n\n${entryText}\n`;
+    ? `# AI 协作归档日志${archiveEol}${archiveEol}${entryText}${archiveEol}`
+    : `${trimmedArchive}${archiveEol}${archiveEol}${entryText}${archiveEol}`;
 
   return Object.freeze({
     archivedCount: toArchive.length,

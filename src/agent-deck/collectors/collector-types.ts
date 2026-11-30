@@ -52,6 +52,7 @@ export interface CollectedSession {
   readonly startedAtEpochMs: number;
   readonly lastActiveAtEpochMs: number;
   readonly activeMinutes: number;
+  readonly intervals?: readonly Readonly<{ readonly startMs: number; readonly endMs: number }>[];
   readonly usage: TokenUsage;
   readonly rounds: readonly CollectedRound[];
   readonly toolCalls: readonly CollectedToolCall[];

@@ -44,13 +44,14 @@ function isExcludedAutoArtifact(relPath) {
 function findClosedFenceLineRanges(lines, startLine) {
   const ranges = [];
   for (let i = startLine; i < lines.length; i += 1) {
-    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i]);
+    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(lines[i]);
     if (!openMatch) continue;
     const fenceChar = openMatch[1][0];
     const fenceLen = openMatch[1].length;
+    if (fenceChar === "`" && (openMatch[2] ?? "").includes("`")) continue;
     let closeLine = -1;
     for (let j = i + 1; j < lines.length; j += 1) {
-      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[j]);
+      const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lines[j]);
       if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
         closeLine = j;
         break;

@@ -39,6 +39,7 @@ export interface HostSpawnOptions {
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
   readonly maxOutputBytes?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface HostSpawnResult {
@@ -47,6 +48,7 @@ export interface HostSpawnResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly timedOut: boolean;
+  readonly aborted?: boolean;
   readonly errorCode?: string;
 }
 

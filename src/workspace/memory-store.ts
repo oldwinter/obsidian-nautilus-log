@@ -1,5 +1,6 @@
 import { computeMemoryFingerprint } from "../core/dreaming-engine";
 import { indentationWidth, parseMemoryBacklinkChild, parseV2ListLine } from "../core/grammar-v2";
+import { detectLineEnding } from "../core/text-lines";
 import type { MemoryEntry, MemoryState, MemoryType } from "../core/v2-types";
 import {
   locateAnchoredLine,
@@ -174,10 +175,6 @@ export function renderMemoryBaseYaml(memoryFolder = "记忆"): string {
     "      - date",
     "",
   ].join("\n");
-}
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
 }
 
 function parseSourceLinkRef(sourceLink: string): Readonly<{ readonly notePath: string; readonly blockId?: string }> | undefined {

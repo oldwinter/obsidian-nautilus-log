@@ -15,6 +15,8 @@ import { parseV2ListLine } from "../core/grammar-v2";
 import { computeTokenCylinders, formatMetricTokens } from "../core/metrics";
 import { V2_STATUS_META } from "../core/task-state";
 import type { JournalDocument, JournalTaskNode, TaskPriority, V2TaskStatus } from "../core/v2-types";
+import { createMessages } from "../i18n/resolver";
+import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
 import { parseJournalDocument } from "../workspace/journal-parser";
 import {
   createJournalDocField,
@@ -50,6 +52,13 @@ export interface InlineLineDecorationModel {
   readonly progressStrip?: InlineProgressStripModel;
 }
 
+function inlineMessages(locale?: string): KanbanMessages {
+  return createMessages({
+    locale: locale ?? "zh-CN",
+    namespaces: { kanban: kanbanNamespace },
+  }) as unknown as KanbanMessages;
+}
+
 /**
  * Formats the live single-line ASCII progress strip rendered beneath active/delegated tasks (`M01`):
  * e.g. `[  ###  ] 在跑 · 扫描 JSONL 游标   1.4M 🛢🛢`
@@ -59,18 +68,20 @@ export function formatAsciiProgressStrip(
   step: string,
   tokens?: number,
   cylinders = 0,
+  locale?: string,
 ): string {
-  const cleanStep = step.trim() || "执行中";
+  const m = inlineMessages(locale);
+  const cleanStep = step.trim() || m.t("kanban", "inline.runningDefault");
   const bar =
     status === "running"
-      ? "[  ###  ] 在跑"
+      ? m.t("kanban", "inline.stripRunning")
       : status === "waiting-reply"
-        ? "[  ?!   ] 等你回复"
+        ? m.t("kanban", "inline.stripWaiting")
         : status === "review"
-          ? "[  ✓✓✓  ] 待验收"
-          : "[  xxx  ] 执行失败";
+          ? m.t("kanban", "inline.stripReview")
+          : m.t("kanban", "inline.stripError");
   const tokenPart = tokens !== undefined && tokens > 0
-    ? `   ${formatMetricTokens(tokens)}${cylinders > 0 ? ` ${"🛢".repeat(Math.min(5, cylinders))}` : ""}`
+    ? `   ${formatMetricTokens(tokens, m.t("kanban", "inline.usageUnavailable"))}${cylinders > 0 ? ` ${"🛢".repeat(Math.min(5, cylinders))}` : ""}`
     : "";
   return `${bar} · ${cleanStep}${tokenPart}`;
 }
@@ -90,6 +101,7 @@ export interface CollectInlineDecorationsOptions {
   readonly dispatchJobs?: readonly DispatchJobRecord[];
   readonly activeCursorLine?: number;
   readonly parsedDoc?: JournalDocument;
+  readonly locale?: string;
 }
 
 /**
@@ -107,6 +119,8 @@ export function collectInlineDecorationsModel(
   const lines = markdown.split(/\r?\n/);
   const sessions = options.activeSessions ?? [];
   const jobs = options.dispatchJobs ?? [];
+  const locale = options.locale;
+  const m = inlineMessages(locale);
 
   const sessionById = new Map(sessions.map((s) => [s.sessionId, s]));
   const sessionByBlock = new Map<string, DeduplicatedSession>();
@@ -138,16 +152,16 @@ export function collectInlineDecorationsModel(
     ) {
       const stripStatus = matchedJob.state === "failed" || matchedJob.state === "cancelled" ? "failed" : "running";
       const step = matchedJob.state === "failed"
-        ? (matchedJob.errorReason ?? "调用失败")
+        ? (matchedJob.errorReason ?? m.t("kanban", "inline.jobFailed"))
         : matchedJob.state === "cancelled"
-          ? "已取消"
-          : `${matchedJob.provider} 后台运行中`;
+          ? m.t("kanban", "inline.jobCancelled")
+          : m.t("kanban", "inline.jobRunning", { provider: matchedJob.provider });
       const tokens = matchedSession?.usage.totalTokens ?? task.tokens;
       const cylinders = computeTokenCylinders(tokens ?? null);
-      const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens);
+      const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens, m);
       progressStrip = Object.freeze({
         lineNumber: task.lineNumber,
-        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders),
+        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders, locale),
         status: stripStatus,
         step,
         ...(tokens !== undefined ? { tokens } : {}),
@@ -166,10 +180,10 @@ export function collectInlineDecorationsModel(
       const step = lastRound?.taskSummary ?? matchedSession.title;
       const tokens = matchedSession.usage.totalTokens ?? task.tokens;
       const cylinders = computeTokenCylinders(tokens ?? null);
-      const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens);
+      const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens, m);
       progressStrip = Object.freeze({
         lineNumber: task.lineNumber,
-        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders),
+        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders, locale),
         status: stripStatus,
         step,
         ...(tokens !== undefined ? { tokens } : {}),
@@ -182,18 +196,18 @@ export function collectInlineDecorationsModel(
       const stripStatus = task.status === "NEEDOK?" ? "waiting-reply" : "review";
       const step =
         task.status === "NEEDOK?"
-          ? (task.questions[task.questions.length - 1]?.question ?? "等待确认")
-          : (task.rounds[task.rounds.length - 1]?.conclusion || "等待验收确认");
+          ? (task.questions[task.questions.length - 1]?.question ?? m.t("kanban", "inline.waitingConfirm"))
+          : (task.rounds[task.rounds.length - 1]?.conclusion || m.t("kanban", "inline.waitingReview"));
       const tokens = task.tokens;
       const cylinders = computeTokenCylinders(tokens ?? null);
       progressStrip = Object.freeze({
         lineNumber: task.lineNumber,
-        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders),
+        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders, locale),
         status: stripStatus,
         step,
         ...(tokens !== undefined ? { tokens } : {}),
         cylinders,
-        hoverBreakdown: buildHoverBreakdown(matchedSession, tokens),
+        hoverBreakdown: buildHoverBreakdown(matchedSession, tokens, m),
         canCancel: false,
         canRetry: false,
       });
@@ -241,27 +255,33 @@ export function collectInlineDecorationsModel(
   );
 }
 
-function buildHoverBreakdown(session: DeduplicatedSession | undefined, totalTokens?: number): string {
+function buildHoverBreakdown(
+  session: DeduplicatedSession | undefined,
+  totalTokens?: number,
+  m: KanbanMessages = inlineMessages(),
+): string {
+  const unavailable = m.t("kanban", "inline.usageUnavailable");
   const parts: string[] = [];
   if (session?.usage.inputTokens !== undefined) {
-    parts.push(`输入 ${formatMetricTokens(session.usage.inputTokens)}`);
+    parts.push(m.t("kanban", "inline.usageInput", { value: formatMetricTokens(session.usage.inputTokens, unavailable) }));
   }
   if (session?.usage.outputTokens !== undefined) {
-    parts.push(`输出 ${formatMetricTokens(session.usage.outputTokens)}`);
+    parts.push(m.t("kanban", "inline.usageOutput", { value: formatMetricTokens(session.usage.outputTokens, unavailable) }));
   }
   if (session?.usage.cacheReadTokens !== undefined) {
-    parts.push(`缓存读 ${formatMetricTokens(session.usage.cacheReadTokens)}`);
+    parts.push(m.t("kanban", "inline.usageCache", { value: formatMetricTokens(session.usage.cacheReadTokens, unavailable) }));
   }
   if (parts.length === 0 && totalTokens !== undefined) {
-    parts.push(`总计 ${formatMetricTokens(totalTokens)}`);
+    parts.push(m.t("kanban", "inline.usageTotal", { value: formatMetricTokens(totalTokens, unavailable) }));
   }
-  return parts.length > 0 ? parts.join(" · ") : "用量未提供";
+  return parts.length > 0 ? parts.join(" · ") : unavailable;
 }
 
 export interface InlineWidgetsExtensionDependencies {
   readonly getActiveFilePath: () => string | undefined;
   readonly getActiveSessions: () => readonly DeduplicatedSession[];
   readonly getDispatchJobs: () => readonly DispatchJobRecord[];
+  readonly getLocale?: () => string;
   readonly onDispatchLine: (payload: TaskDragPayload) => void | Promise<void>;
   readonly onCancelJob?: (jobId: string) => void;
   readonly onRetryJob?: (jobId: string) => void | Promise<void>;
@@ -323,11 +343,20 @@ class StatusBadgeWidget extends WidgetType {
 class DispatchHandleWidget extends WidgetType {
   readonly #payload: TaskDragPayload;
   readonly #onDispatch: (payload: TaskDragPayload) => void | Promise<void>;
+  readonly #title: string;
+  readonly #ariaLabel: string;
 
-  constructor(payload: TaskDragPayload, onDispatch: (payload: TaskDragPayload) => void | Promise<void>) {
+  constructor(
+    payload: TaskDragPayload,
+    onDispatch: (payload: TaskDragPayload) => void | Promise<void>,
+    title: string,
+    ariaLabel: string,
+  ) {
     super();
     this.#payload = payload;
     this.#onDispatch = onDispatch;
+    this.#title = title;
+    this.#ariaLabel = ariaLabel;
   }
 
   override eq(other: DispatchHandleWidget): boolean {
@@ -335,6 +364,7 @@ class DispatchHandleWidget extends WidgetType {
       other.#payload.path === this.#payload.path
       && other.#payload.lineNumber === this.#payload.lineNumber
       && other.#payload.title === this.#payload.title
+      && other.#title === this.#title
     );
   }
 
@@ -344,8 +374,8 @@ class DispatchHandleWidget extends WidgetType {
     btn.type = "button";
     btn.className = "spiral-day-cm-dispatch-handle";
     btn.textContent = "➤";
-    btn.title = "派发给 Agent（或拖拽到右侧 Agent 卡片）";
-    btn.setAttribute("aria-label", "派发给 Agent");
+    btn.title = this.#title;
+    btn.setAttribute("aria-label", this.#ariaLabel);
     btn.draggable = true;
     btn.addEventListener("click", (event) => {
       event.preventDefault();
@@ -362,16 +392,22 @@ class DispatchHandleWidget extends WidgetType {
 
 class ProgressStripWidget extends WidgetType {
   readonly #strip: InlineProgressStripModel;
+  readonly #cancelLabel: string;
+  readonly #retryLabel: string;
   readonly #onCancel: ((jobId: string) => void) | undefined;
   readonly #onRetry: ((jobId: string) => void | Promise<void>) | undefined;
 
   constructor(
     strip: InlineProgressStripModel,
+    cancelLabel: string,
+    retryLabel: string,
     onCancel?: (jobId: string) => void,
     onRetry?: (jobId: string) => void | Promise<void>,
   ) {
     super();
     this.#strip = strip;
+    this.#cancelLabel = cancelLabel;
+    this.#retryLabel = retryLabel;
     this.#onCancel = onCancel;
     this.#onRetry = onRetry;
   }
@@ -381,6 +417,8 @@ class ProgressStripWidget extends WidgetType {
       other.#strip.text === this.#strip.text
       && other.#strip.status === this.#strip.status
       && other.#strip.jobId === this.#strip.jobId
+      && other.#cancelLabel === this.#cancelLabel
+      && other.#retryLabel === this.#retryLabel
     );
   }
 
@@ -400,7 +438,7 @@ class ProgressStripWidget extends WidgetType {
       const cancelBtn = doc.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "spiral-day-cm-strip-action";
-      cancelBtn.textContent = "取消";
+      cancelBtn.textContent = this.#cancelLabel;
       cancelBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -412,7 +450,7 @@ class ProgressStripWidget extends WidgetType {
       const retryBtn = doc.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "spiral-day-cm-strip-action";
-      retryBtn.textContent = "重试";
+      retryBtn.textContent = this.#retryLabel;
       retryBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -439,10 +477,17 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
     const text = state.doc.toString();
     const cursorPos = state.selection.main.head;
     const activeCursorLine = state.doc.lineAt(cursorPos).number - 1;
+    const locale = deps.getLocale?.();
+    const m = inlineMessages(locale);
+    const delegateTitle = m.t("kanban", "inline.delegateTitle");
+    const delegateAria = m.t("kanban", "inline.delegateAria");
+    const cancelLabel = m.t("kanban", "inline.cancel");
+    const retryLabel = m.t("kanban", "inline.retry");
     const models = collectInlineDecorationsModel(path, text, {
       activeSessions: deps.getActiveSessions(),
       dispatchJobs: deps.getDispatchJobs(),
       activeCursorLine,
+      ...(locale ? { locale } : {}),
       ...(parsedDoc ? { parsedDoc } : {}),
     });
 
@@ -472,7 +517,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
         widgets.push({
           from: line.to,
           dec: Decoration.widget({
-            widget: new DispatchHandleWidget(payload, deps.onDispatchLine),
+            widget: new DispatchHandleWidget(payload, deps.onDispatchLine, delegateTitle, delegateAria),
             side: 1,
           }),
         });
@@ -482,7 +527,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
         widgets.push({
           from: line.to,
           dec: Decoration.widget({
-            widget: new ProgressStripWidget(item.progressStrip, deps.onCancelJob, deps.onRetryJob),
+            widget: new ProgressStripWidget(item.progressStrip, cancelLabel, retryLabel, deps.onCancelJob, deps.onRetryJob),
             side: 2,
             block: true,
           }),

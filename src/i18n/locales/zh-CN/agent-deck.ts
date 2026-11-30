@@ -49,6 +49,11 @@ export const zhCNAgentDeck = Object.freeze({
   "matrix.acpSlugPlaceholder": "标识（如 kiro）",
   "matrix.acpNamePlaceholder": "显示名称",
   "matrix.acpCommandPlaceholder": "CLI 命令或会话目录",
+  "matrix.acpModeCommand": "CLI 命令",
+  "matrix.acpModeSessionDir": "会话目录",
+  "matrix.acpCommandInputPlaceholder": "CLI 命令或可执行路径（如 kiro 或 /usr/local/bin/kiro）",
+  "matrix.acpSessionDirPlaceholder": "会话日志目录（如 ~/.kiro/sessions）",
+  "matrix.acpInvalidError": "请填写有效的标识、显示名称，以及 CLI 命令或会话目录。",
   "matrix.acpSshPlaceholder": "可选 SSH 主机（user@host）",
   "matrix.acpSave": "添加",
   "matrix.acpCancel": "取消",
@@ -81,4 +86,6 @@ export const zhCNAgentDeck = Object.freeze({
   "settings.archiveNotePathDesc": "归档已完成 AI 任务子树时追加到的库内路径。",
   "settings.longReplyFolder": "长回复分流目录",
   "settings.longReplyFolderDesc": "超过字数阈值的长回复自动拆分为独立笔记并在日记中回链。",
+  "settings.dispatchTimeout": "ACP 派发超时时间（分钟）",
+  "settings.dispatchTimeoutDesc": "后台 CLI 派发允许的最长运行时间，超时后将终止子进程（默认 15 分钟）。",
 } satisfies AgentDeckCatalog);

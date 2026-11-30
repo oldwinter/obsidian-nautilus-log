@@ -6,6 +6,8 @@ import { providerVisualMeta } from "../planner/inner-tracks";
 export interface RenderReplyInboxOptions {
   readonly items: readonly PendingReplyItem[];
   readonly locale?: string;
+  readonly drafts?: Map<string, string>;
+  readonly onDraftChange?: (replyId: string, value: string) => void;
   readonly onJumpToSource?: (path: string, lineNumber: number) => void | Promise<void>;
   readonly onSubmitReply?: (
     item: PendingReplyItem,
@@ -80,7 +82,13 @@ export function renderReplyInboxSection(
 
     const textarea = doc.createElement("textarea");
     textarea.className = "spiral-day-reply-inbox__input";
+    textarea.dataset.replyInputId = item.id;
     textarea.placeholder = messages.t("kanban", "reply.placeholder");
+    textarea.value = options.drafts?.get(item.id) ?? "";
+    textarea.addEventListener("input", () => {
+      options.drafts?.set(item.id, textarea.value);
+      options.onDraftChange?.(item.id, textarea.value);
+    });
 
     if (item.quickOptions.length > 0) {
       const pills = doc.createElement("div");
@@ -93,6 +101,8 @@ export function renderReplyInboxSection(
         pill.textContent = opt;
         pill.addEventListener("click", () => {
           textarea.value = opt;
+          options.drafts?.set(item.id, opt);
+          options.onDraftChange?.(item.id, opt);
         });
         pills.append(pill);
       }
@@ -112,6 +122,8 @@ export function renderReplyInboxSection(
     recordBtn.addEventListener("click", () => {
       const answer = textarea.value.trim();
       if (!answer) return;
+      options.drafts?.delete(item.id);
+      textarea.value = "";
       void options.onSubmitReply?.(item, answer, "record-only");
     });
 
@@ -123,6 +135,8 @@ export function renderReplyInboxSection(
     sendBtn.addEventListener("click", () => {
       const answer = textarea.value.trim();
       if (!answer) return;
+      options.drafts?.delete(item.id);
+      textarea.value = "";
       void options.onSubmitReply?.(item, answer, "send-and-resume");
     });
 

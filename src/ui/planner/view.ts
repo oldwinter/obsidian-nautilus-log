@@ -1,13 +1,18 @@
 import { calculateCapacity } from "../../core/capacity";
 import { projectDay, type LogicalDate } from "../../core/day";
 import type { ParserDiagnosticCode } from "../../core/diagnostics";
+import type { PlanItem } from "../../core/model";
 import { projectPomodoro } from "../../core/pomo-rail";
 import { schedulePlan } from "../../core/scheduler";
 import {
+  mapToExtendedDayMinute,
   packInnerAgentTracks,
+  resolveDayCutoffConfig,
+  resolveEffectiveLogicalDate,
   scheduleV2Day,
   summarizeAgentCollaboration,
 } from "../../core/spiral-v2";
+import { V2_STATUS_META } from "../../core/task-state";
 import type {
   InnerTrackSpan,
   JournalDocument,
@@ -16,6 +21,7 @@ import type {
   PomodoroBoundTask,
   PomodoroPreset,
   PomodoroReservationState,
+  SchedulePresetId,
   V2TaskStatus,
 } from "../../core/v2-types";
 import { createMessages } from "../../i18n/resolver";
@@ -25,6 +31,7 @@ import type {
 } from "../../i18n/types";
 import type {
   RuntimeConnection,
+  RuntimePlanItemSource,
   RuntimePlanProjection,
   RuntimeSnapshotListener,
   RuntimeViewContext,
@@ -123,10 +130,13 @@ export interface PlannerV2Snapshot {
   readonly defaultDurationMinutes: number;
   readonly defaultCustomPomodoroMinutes: number;
   readonly historicalBiasMinutes?: number;
+  readonly journalModeEnabled?: boolean;
+  readonly schedulePreset?: SchedulePresetId;
+  readonly dayCutoffHour?: number;
 }
 
 export interface PlannerV2SurfaceOptions {
-  readonly getSnapshot: () => PlannerV2Snapshot | undefined;
+  readonly getSnapshot: (logicalDate?: LogicalDate) => PlannerV2Snapshot | undefined;
   readonly subscribe?: (listener: () => void) => () => void;
   readonly onStartPomodoro?: (
     preset: PomodoroPreset,
@@ -1154,12 +1164,128 @@ class PlannerSurfaceController implements PlannerSurface {
       return;
     }
     if (this.#snapshot.state !== "confirmed") {
+      const v2Snap = this.#v2?.getSnapshot(this.#context.logicalDate);
+      if (
+        this.#snapshot.state === "missing"
+        && v2Snap
+        && v2Snap.journalModeEnabled !== false
+        && (v2Snap.journal.tasks.length > 0
+          || v2Snap.journal.fixedEvents.length > 0
+          || v2Snap.innerTracks.length > 0)
+      ) {
+        this.#renderConfirmed(this.#buildV2SyntheticProjection(v2Snap), v2Snap);
+        if (restoreKey) this.#focus.restore(restoreKey, "control-completed");
+        return;
+      }
       this.#renderSnapshotState(this.#snapshot);
       if (restoreKey) this.#focus.restore(restoreKey, "status");
       return;
     }
     this.#renderConfirmed(this.#snapshot.projection);
     if (restoreKey) this.#focus.restore(restoreKey, "control-completed");
+  }
+
+  #buildV2SyntheticProjection(v2Snap: PlannerV2Snapshot): RuntimePlanProjection {
+    const items: PlanItem<RuntimePlanItemSource>[] = [];
+    for (const fixed of v2Snap.journal.fixedEvents) {
+      items.push(
+        Object.freeze({
+          kind: "fixed-event" as const,
+          source: Object.freeze({
+            path: fixed.path,
+            blockId: fixed.blockId ?? null,
+            sourceOrder: fixed.lineNumber,
+          }),
+          sourceOrder: fixed.lineNumber,
+          status: "plain" as const,
+          label: fixed.title,
+          startMinutes: fixed.startMinutes,
+          endMinutes: fixed.endMinutes,
+          durationMinutes: Math.max(1, fixed.endMinutes - fixed.startMinutes),
+          progressPercent: 0,
+          remainingDurationMinutes: Math.max(1, fixed.endMinutes - fixed.startMinutes),
+          urgent: false,
+          executionEligible: false,
+          tokens: Object.freeze({}),
+        }),
+      );
+    }
+    for (const task of v2Snap.journal.tasks) {
+      if (task.status === "CANCELLED") continue;
+      const durationMinutes = Math.max(1, task.estimateMinutes ?? v2Snap.defaultDurationMinutes);
+      const isDone = task.status === "DONE";
+      const progressPercent = isDone ? 100 : Math.max(0, Math.min(100, task.progressPercent));
+      const remainingDurationMinutes = isDone
+        ? 0
+        : Math.max(1, Math.round(durationMinutes * (1 - progressPercent / 100)));
+      const lastTiming = task.timingBlocks[task.timingBlocks.length - 1];
+      const completionAnchorMinutes = isDone
+        ? (task.timeRange?.endMinutes ?? lastTiming?.endMinutes)
+        : undefined;
+      items.push(
+        Object.freeze({
+          kind: "flexible-task" as const,
+          source: Object.freeze({
+            path: task.path,
+            blockId: task.blockId ?? null,
+            sourceOrder: task.lineNumber,
+          }),
+          sourceOrder: task.lineNumber,
+          status: isDone ? ("done" as const) : ("open" as const),
+          label: task.title,
+          durationMinutes,
+          progressPercent,
+          remainingDurationMinutes,
+          urgent: task.priority === "A",
+          executionEligible: !isDone,
+          tokens: Object.freeze({}),
+          ...(completionAnchorMinutes !== undefined ? { completionAnchorMinutes } : {}),
+        }),
+      );
+    }
+    items.sort((a, b) => a.sourceOrder - b.sourceOrder);
+
+    const nowDate = new Date(v2Snap.nowEpochMs);
+    const preset = v2Snap.schedulePreset ?? "standard";
+    const cutoffConfig = resolveDayCutoffConfig(preset, {
+      startHour: Math.floor(this.#context.bounds.startMinutes / 60),
+      endHour: Math.ceil(this.#context.bounds.endMinutes / 60),
+      cutoffHour: v2Snap.dayCutoffHour ?? 4,
+    });
+    const rawToday: LogicalDate = Object.freeze({
+      year: nowDate.getFullYear(),
+      month: nowDate.getMonth() + 1,
+      day: nowDate.getDate(),
+    });
+    const today = resolveEffectiveLogicalDate(rawToday, nowDate.getHours(), cutoffConfig.cutoffHour);
+    const rawNowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
+    const extendedNow = mapToExtendedDayMinute(rawNowMinutes, cutoffConfig);
+    const day = projectDay({
+      displayedDate: this.#context.logicalDate,
+      today,
+      startMinutes: this.#context.bounds.startMinutes,
+      endMinutes: this.#context.bounds.endMinutes,
+      nowMinutes: extendedNow,
+    });
+    const scheduleInput = {
+      startMinutes: this.#context.bounds.startMinutes,
+      endMinutes: this.#context.bounds.endMinutes,
+      nowMinutes: day.scheduleFromMinutes,
+      items,
+    };
+    const dateKey = `${String(this.#context.logicalDate.year).padStart(4, "0")}-${String(this.#context.logicalDate.month).padStart(2, "0")}-${String(this.#context.logicalDate.day).padStart(2, "0")}`;
+    return Object.freeze({
+      contextKey: `v2-journal:${dateKey}`,
+      sourcePath: v2Snap.journal.path,
+      sourceFingerprint: `v2:${v2Snap.journal.path}:${items.length}`,
+      displayedDate: this.#context.logicalDate,
+      today,
+      items: Object.freeze(items),
+      diagnostics: Object.freeze([]),
+      day,
+      schedule: schedulePlan(scheduleInput),
+      capacity: calculateCapacity(scheduleInput),
+    });
   }
 
   #clearRenderBindings(): void {
@@ -1232,7 +1358,7 @@ class PlannerSurfaceController implements PlannerSurface {
     return button;
   }
 
-  #renderConfirmed(projection: RuntimePlanProjection): void {
+  #renderConfirmed(projection: RuntimePlanProjection, v2SnapshotOverride?: PlannerV2Snapshot): void {
     const controlsState = this.#controls.state;
     if (controlsState.collapsed) {
       const expand = this.#createIconButton("expand", this.#messages.t("planner", "control.expand"), () => {
@@ -1371,7 +1497,7 @@ class PlannerSurfaceController implements PlannerSurface {
     }
     header.append(headerEnd);
     this.#content.append(header);
-    const v2Snapshot = this.#v2?.getSnapshot();
+    const v2Snapshot = v2SnapshotOverride ?? this.#v2?.getSnapshot(this.#context.logicalDate);
     let v2HeaderStack: RenderedV2HeaderStack | undefined;
     if (this.#v2 && v2Snapshot) {
       const collabSummary = summarizeAgentCollaboration(v2Snapshot.innerTracks);
@@ -1923,8 +2049,24 @@ class PlannerSurfaceController implements PlannerSurface {
       group.setAttribute("aria-hidden", "true");
     }
     if (this.#v2 && v2Snapshot) {
-      const matchedTask = v2Snapshot.journal.tasks.find((candidate) => candidate.title === item.title);
+      const sourceItem = projection.items.find((candidate) => candidate.sourceOrder === item.sourceOrder);
+      const matchedTask =
+        (sourceItem?.source.blockId
+          ? v2Snapshot.journal.tasks.find((candidate) => candidate.blockId === sourceItem.source.blockId)
+          : undefined)
+        ?? (sourceItem
+          ? v2Snapshot.journal.tasks.find(
+              (candidate) =>
+                candidate.path === sourceItem.source.path
+                && candidate.lineNumber === sourceItem.source.sourceOrder,
+            )
+          : undefined)
+        ?? v2Snapshot.journal.tasks.find((candidate) => candidate.title === item.title);
       if (matchedTask) {
+        const statusMeta = V2_STATUS_META[matchedTask.status];
+        group.dataset.v2Status = matchedTask.status;
+        group.dataset.v2Tone = statusMeta.cssTone;
+        path.style.fill = `var(${statusMeta.spiralColorVar})`;
         if (this.#v2.onJumpToLine) {
           const onDblClick = (): void => {
             void this.#v2?.onJumpToLine?.(matchedTask.path, matchedTask.lineNumber);

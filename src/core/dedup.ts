@@ -11,6 +11,7 @@ const DEFAULT_OVERLAP_TOLERANCE_MS = 5 * 60_000;
 
 export interface DeduplicatedSession extends CollectedSession {
   readonly hostedBy?: AgentProviderId;
+  readonly hostedByContainers?: readonly AgentProviderId[];
   readonly containerSessionId?: string;
   readonly subsessionCount: number;
   readonly mergedSourceSessionIds: readonly string[];
@@ -84,46 +85,57 @@ function fuzzyMatchContainerToNative(
     containerSession.firstPrompt ?? containerSession.rounds[0]?.userPrompt ?? containerSession.title,
   );
   if (!nativeFp || !containerFp) return false;
-  return nativeFp === containerFp || nativeFp.startsWith(containerFp) || containerFp.startsWith(nativeFp);
+  if (nativeFp === containerFp) return true;
+  // Require at least 16 chars before allowing prefix matching so short generic titles ("fix", "test") never false-merge
+  if (Math.min(nativeFp.length, containerFp.length) < 16) return false;
+  return nativeFp.startsWith(containerFp) || containerFp.startsWith(nativeFp);
 }
 
 function mergeNativeWithContainer(
   nativeSession: CollectedSession,
   containerSession: CollectedSession,
-  priorHostedBy?: AgentProviderId,
-  priorContainerId?: string,
-  priorMergedIds: readonly string[] = [],
+  prior?: DeduplicatedSession,
 ): DeduplicatedSession {
-  const mergedIds = [...new Set([...priorMergedIds, nativeSession.sessionId, containerSession.sessionId])];
+  const mergedIds = [
+    ...new Set([...(prior?.mergedSourceSessionIds ?? []), nativeSession.sessionId, containerSession.sessionId]),
+  ];
+  const hostedByContainers = [
+    ...new Set([
+      ...(prior?.hostedByContainers ?? (prior?.hostedBy ? [prior.hostedBy] : [])),
+      containerSession.provider,
+    ]),
+  ];
+  const baseSession = prior ?? nativeSession;
   const mergedRounds =
-    nativeSession.rounds.length >= containerSession.rounds.length
-      ? nativeSession.rounds
+    baseSession.rounds.length >= containerSession.rounds.length
+      ? baseSession.rounds
       : containerSession.rounds;
   const mergedUsage =
-    (nativeSession.usage.totalTokens ?? 0) >= (containerSession.usage.totalTokens ?? 0)
-      ? nativeSession.usage
+    (baseSession.usage.totalTokens ?? 0) >= (containerSession.usage.totalTokens ?? 0)
+      ? baseSession.usage
       : containerSession.usage;
-  const startedAtEpochMs = Math.min(nativeSession.startedAtEpochMs, containerSession.startedAtEpochMs);
-  const lastActiveAtEpochMs = Math.max(nativeSession.lastActiveAtEpochMs, containerSession.lastActiveAtEpochMs);
-  const activeMinutes = Math.max(nativeSession.activeMinutes, containerSession.activeMinutes);
+  const startedAtEpochMs = Math.min(baseSession.startedAtEpochMs, containerSession.startedAtEpochMs);
+  const lastActiveAtEpochMs = Math.max(baseSession.lastActiveAtEpochMs, containerSession.lastActiveAtEpochMs);
+  const activeMinutes = Math.max(baseSession.activeMinutes, containerSession.activeMinutes);
 
   return Object.freeze({
-    ...nativeSession,
-    title: nativeSession.title || containerSession.title,
-    ...(nativeSession.projectName ?? containerSession.projectName
-      ? { projectName: nativeSession.projectName ?? containerSession.projectName! }
+    ...baseSession,
+    title: baseSession.title || containerSession.title,
+    ...(baseSession.projectName ?? containerSession.projectName
+      ? { projectName: baseSession.projectName ?? containerSession.projectName! }
       : {}),
-    ...(nativeSession.workspacePath ?? containerSession.workspacePath
-      ? { workspacePath: nativeSession.workspacePath ?? containerSession.workspacePath! }
+    ...(baseSession.workspacePath ?? containerSession.workspacePath
+      ? { workspacePath: baseSession.workspacePath ?? containerSession.workspacePath! }
       : {}),
     startedAtEpochMs,
     lastActiveAtEpochMs,
     activeMinutes,
     usage: mergedUsage,
     rounds: mergedRounds,
-    containerProvider: priorHostedBy ?? containerSession.provider,
-    hostedBy: priorHostedBy ?? containerSession.provider,
-    containerSessionId: priorContainerId ?? containerSession.sessionId,
+    containerProvider: hostedByContainers[0]!,
+    hostedBy: hostedByContainers[0]!,
+    hostedByContainers: Object.freeze(hostedByContainers),
+    containerSessionId: prior?.containerSessionId ?? containerSession.sessionId,
     subsessionCount: 0,
     mergedSourceSessionIds: Object.freeze(mergedIds),
   });
@@ -191,13 +203,7 @@ export function deduplicateCollectedSessions(
       const base = nativeSessions[nIdx]!;
       mergedNative.set(
         nIdx,
-        mergeNativeWithContainer(
-          base,
-          container,
-          prior?.hostedBy,
-          prior?.containerSessionId,
-          prior?.mergedSourceSessionIds,
-        ),
+        mergeNativeWithContainer(base, container, prior),
       );
       matchedContainers.add(cIdx);
       containerDupes += 1;
@@ -214,13 +220,7 @@ export function deduplicateCollectedSessions(
       const base = nativeSessions[nIdx]!;
       mergedNative.set(
         nIdx,
-        mergeNativeWithContainer(
-          base,
-          container,
-          prior?.hostedBy,
-          prior?.containerSessionId,
-          prior?.mergedSourceSessionIds,
-        ),
+        mergeNativeWithContainer(base, container, prior),
       );
       matchedContainers.add(cIdx);
       containerDupes += 1;

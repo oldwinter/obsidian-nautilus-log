@@ -1,4 +1,5 @@
 import { parseTerminalBlockId } from "../core/grammar-v2";
+import { isFenceClose, matchFenceOpen } from "../core/text-lines";
 
 export interface BlockAnchor {
   readonly blockId?: string;
@@ -89,22 +90,20 @@ export function locateAnchoredLine(markdown: string, anchor: BlockAnchor): Ancho
   if (anchor.blockId !== undefined && anchor.blockId.trim() !== "") {
     const targetId = anchor.blockId.trim();
     const matches: number[] = [];
-    let inFence = false;
-    let fenceChar = "";
+    let openFence: { char: "`" | "~"; length: number } | undefined;
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]!;
-      const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-      if (fenceMatch) {
-        if (!inFence) {
-          inFence = true;
-          fenceChar = fenceMatch[1]![0]!;
-        } else if (fenceMatch[1]![0] === fenceChar) {
-          inFence = false;
-          fenceChar = "";
+      if (openFence) {
+        if (isFenceClose(line, openFence.char, openFence.length)) {
+          openFence = undefined;
         }
         continue;
       }
-      if (inFence) continue;
+      const fenceOpen = matchFenceOpen(line);
+      if (fenceOpen) {
+        openFence = { char: fenceOpen.char, length: fenceOpen.length };
+        continue;
+      }
       const { blockId } = parseTerminalBlockId(line);
       if (blockId === targetId) matches.push(i);
     }

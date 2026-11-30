@@ -3,6 +3,7 @@ import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } fr
 import type { MarkdownPostProcessor } from "obsidian";
 import { indentationWidth, parseV2ListLine } from "../core/grammar-v2";
 import { V2_STATUS_META } from "../core/task-state";
+import { detectLineEnding } from "../core/text-lines";
 import type {
   AgentProviderId,
   JournalDocument,
@@ -209,10 +210,6 @@ export function buildKanbanCards(
   }
 
   return Object.freeze(cards);
-}
-
-function detectLineEnding(markdown: string): "\r\n" | "\n" {
-  return markdown.includes("\r\n") ? "\r\n" : "\n";
 }
 
 /**
@@ -576,13 +573,21 @@ export function renderFractalKanbanBoard(
     addBtn.className = "spiral-day-kanban__quick-btn";
     addBtn.dataset.kanbanAction = "quick-add";
     addBtn.textContent = messages.t("kanban", "kanban.quickAddButton");
-    addBtn.addEventListener("click", () => {
+    const submitQuickAdd = (): void => {
       const val = input.value.trim();
       if (!val) return;
       const chosen = providerSelect.value ? (providerSelect.value as AgentProviderId) : undefined;
       input.value = "";
       void options.onQuickAddChild?.(options.parentNode, val, chosen);
+    };
+    input.addEventListener("keydown", (event) => {
+      const kbEvent = event as unknown as { key?: string; isComposing?: boolean; preventDefault(): void };
+      if (kbEvent.key === "Enter" && !kbEvent.isComposing) {
+        kbEvent.preventDefault();
+        submitQuickAdd();
+      }
     });
+    addBtn.addEventListener("click", submitQuickAdd);
 
     quickAdd.append(input, providerSelect, addBtn);
     board.append(quickAdd);
@@ -726,26 +731,34 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
 }
 
 /**
- * Reading View MarkdownPostProcessor rendering a read-only Kanban summary badge for parent lists.
+ * Reading View MarkdownPostProcessor rendering read-only Kanban summary widgets strictly
+ * for parent task nodes whose source line falls within the rendered section `[lineStart, lineEnd]`.
  */
 export function createFractalKanbanPostProcessor(
   stateStore: KanbanBoardStateStore,
   getLocale: () => string,
+  getResolvedMirrors?: (parentNode: JournalTaskNode) => readonly ResolvedMirrorCard[],
 ): MarkdownPostProcessor {
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
     if (!section) return;
     const doc = parseJournalDocument(ctx.sourcePath, section.text);
-    const parents = extractKanbanParentNodes(doc);
+    const hasBounds = Number.isInteger(section.lineStart) && Number.isInteger(section.lineEnd);
+    const parents = extractKanbanParentNodes(doc).filter(
+      (node) => !hasBounds || (node.lineNumber >= section.lineStart && node.lineNumber <= section.lineEnd),
+    );
     if (parents.length === 0) return;
-    const firstParent = parents[0]!;
-    const board = renderFractalKanbanBoard(element.ownerDocument, {
-      path: ctx.sourcePath,
-      parentNode: firstParent,
-      stateStore,
-      locale: getLocale(),
-      readOnly: true,
-    });
-    element.append(board);
+    const locale = getLocale();
+    for (const parentNode of parents) {
+      const board = renderFractalKanbanBoard(element.ownerDocument, {
+        path: ctx.sourcePath,
+        parentNode,
+        ...(getResolvedMirrors ? { resolvedMirrors: getResolvedMirrors(parentNode) } : {}),
+        stateStore,
+        locale,
+        readOnly: true,
+      });
+      element.append(board);
+    }
   };
 }

@@ -35,6 +35,7 @@ export interface SquadSubtaskDraft {
   readonly title: string;
   readonly roleId: string;
   readonly provider: AgentProviderId;
+  readonly model?: string;
   readonly batch: 1 | 2 | 3;
   readonly touchPaths: readonly string[];
   readonly instructions?: string;

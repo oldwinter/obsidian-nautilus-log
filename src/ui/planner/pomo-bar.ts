@@ -28,6 +28,7 @@ export function playPomodoroChime(win?: Window | null): boolean {
           connect(dest: unknown): void;
           start(time?: number): void;
           stop(time?: number): void;
+          onended?: (() => void) | null;
         };
         createGain(): {
           gain: {
@@ -53,6 +54,15 @@ export function playPomodoroChime(win?: Window | null): boolean {
       gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.35);
       osc.connect(gain);
       gain.connect(ctx.destination);
+      if (idx === notes.length - 1) {
+        osc.onended = () => {
+          try {
+            void ctx.close?.();
+          } catch {
+            // ignore close failures in mock/legacy audio contexts
+          }
+        };
+      }
       osc.start(now + idx * 0.14);
       osc.stop(now + idx * 0.14 + 0.36);
     });

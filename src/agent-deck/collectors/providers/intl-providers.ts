@@ -119,13 +119,30 @@ function normalizeCodexRecords(
     }
     if (rec.type === "event_msg" && payload?.type === "token_count") {
       const info = asRecord(payload.info);
-      const usage = asRecord(info?.total_token_usage) ?? asRecord(info?.last_token_usage) ?? payload;
-      out.push(
-        Object.freeze({
-          usage,
-          ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
-        }),
-      );
+      const lastTurnUsage = asRecord(info?.last_token_usage);
+      const cumulativeUsage = asRecord(info?.total_token_usage);
+      if (lastTurnUsage) {
+        out.push(
+          Object.freeze({
+            usage: lastTurnUsage,
+            ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
+          }),
+        );
+      } else if (cumulativeUsage) {
+        out.push(
+          Object.freeze({
+            cumulativeUsage,
+            ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
+          }),
+        );
+      } else {
+        out.push(
+          Object.freeze({
+            usage: payload,
+            ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
+          }),
+        );
+      }
       continue;
     }
     out.push(rec);
@@ -358,19 +375,132 @@ export const antigravityCollector: AgentCollector = Object.freeze({
   },
 });
 
+function cursorStateDbCandidates(host: LocalHostPort): readonly string[] {
+  const home = host.homedir();
+  const appData = host.getEnv("APPDATA");
+  const candidates = [
+    host.joinPath(home, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb"),
+    host.joinPath(home, ".config", "Cursor", "User", "globalStorage", "state.vscdb"),
+  ];
+  if (appData) {
+    candidates.push(host.joinPath(appData, "Cursor", "User", "globalStorage", "state.vscdb"));
+  }
+  return candidates;
+}
+
+async function scanCursorSqliteVscdb(
+  host: LocalHostPort,
+  options: CollectorScanOptions,
+): Promise<Readonly<{ readonly foundDb: boolean; readonly sessions: readonly CollectedSession[] }>> {
+  let foundDb = false;
+  const sessions: CollectedSession[] = [];
+
+  for (const dbPath of cursorStateDbCandidates(host)) {
+    const stat = await host.stat(dbPath);
+    if (!stat?.isFile) continue;
+    foundDb = true;
+    if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
+
+    const queryRes = await host.querySqliteReadOnly(
+      dbPath,
+      "SELECT key, value FROM ItemTable WHERE key IN ('composer.composerData', 'aiService.prompts', 'aiService.generations') OR key LIKE 'composerData:%' LIMIT 100",
+    );
+    if (!queryRes.ok) continue;
+
+    for (const row of queryRes.rows) {
+      const key = asString(row.key);
+      const rawValue = typeof row.value === "string" ? row.value : undefined;
+      if (!key || !rawValue) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawValue) as unknown;
+      } catch {
+        continue;
+      }
+      if (key === "composer.composerData") {
+        const rec = asRecord(parsed);
+        const allComposers = Array.isArray(rec?.allComposers) ? rec.allComposers : [];
+        for (let idx = 0; idx < allComposers.length; idx += 1) {
+          const item = asRecord(allComposers[idx]);
+          if (!item) continue;
+          const id = asString(item.composerId) ?? asString(item.id) ?? `cursor-composer-${idx + 1}`;
+          const built = buildSessionFromJsonDocument(
+            "cursor",
+            dbPath,
+            id,
+            JSON.stringify({
+              sessionId: id,
+              title: asString(item.name) ?? asString(item.subtitle) ?? id,
+              createdAt: item.createdAt ?? stat.mtimeMs,
+              updatedAt: item.lastUpdatedAt ?? item.updatedAt ?? stat.mtimeMs,
+              status: item.status,
+              workspacePath: asString(item.workspacePath),
+            }),
+            stat.mtimeMs,
+            options.nowEpochMs,
+          );
+          if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
+            sessions.push(built);
+          }
+        }
+      } else if (key.startsWith("composerData:")) {
+        const fallbackId = key.slice("composerData:".length) || "cursor-composer";
+        const built = buildSessionFromJsonDocument(
+          "cursor",
+          dbPath,
+          fallbackId,
+          rawValue,
+          stat.mtimeMs,
+          options.nowEpochMs,
+        );
+        if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
+          sessions.push(built);
+        }
+      } else if (key === "aiService.prompts" && Array.isArray(parsed) && parsed.length > 0) {
+        const lastEntry = asRecord(parsed[parsed.length - 1]);
+        const promptText = asString(lastEntry?.text) ?? asString(lastEntry?.prompt);
+        if (promptText) {
+          const built = buildSessionFromJsonDocument(
+            "cursor",
+            dbPath,
+            "cursor-prompts",
+            JSON.stringify({
+              sessionId: "cursor-prompts",
+              title: summarizeText(promptText, 56),
+              prompt: promptText,
+              updatedAt: stat.mtimeMs,
+            }),
+            stat.mtimeMs,
+            options.nowEpochMs,
+          );
+          if (built) sessions.push(built);
+        }
+      }
+    }
+  }
+
+  return Object.freeze({ foundDb, sessions: Object.freeze(sessions) });
+}
+
 /**
- * 4. Cursor collector (`~/.cursor/hooks.json` + local workspace/composer state)
+ * 4. Cursor collector (`~/.cursor/hooks.json`, local workspace/composer state, and `state.vscdb` SQLite)
  */
 export const cursorCollector: AgentCollector = Object.freeze({
   catalog: INTL_PROVIDER_CATALOG[3]!,
 
   async detect(host: LocalHostPort): Promise<boolean> {
     const base = host.joinPath(host.homedir(), ".cursor");
-    return (
+    if (
       (await host.pathExists(host.joinPath(base, "hooks.json")))
       || (await host.pathExists(host.joinPath(base, "projects")))
       || (await host.pathExists(host.joinPath(base, "sessions")))
-    );
+    ) {
+      return true;
+    }
+    for (const dbPath of cursorStateDbCandidates(host)) {
+      if (await host.pathExists(dbPath)) return true;
+    }
+    return false;
   },
 
   async scan(host: LocalHostPort, options: CollectorScanOptions): Promise<CollectorScanResult> {
@@ -383,12 +513,19 @@ export const cursorCollector: AgentCollector = Object.freeze({
       ],
       extensions: [".jsonl", ".json"],
     });
-    const res = await delegate.scan(host, options);
+    const [res, sqliteRes] = await Promise.all([
+      delegate.scan(host, options),
+      scanCursorSqliteVscdb(host, options),
+    ]);
     const hasHooks = await host.pathExists(host.joinPath(host.homedir(), ".cursor", "hooks.json"));
-    if (!res.installed && hasHooks) {
-      return Object.freeze({ ...res, installed: true });
-    }
-    return res;
+    const installed = res.installed || sqliteRes.foundDb || hasHooks;
+    const mergedSessions = [...res.sessions, ...sqliteRes.sessions];
+    return Object.freeze({
+      ...res,
+      installed,
+      sessions: Object.freeze(mergedSessions),
+      scannedFiles: res.scannedFiles + (sqliteRes.foundDb ? 1 : 0),
+    });
   },
 });
 

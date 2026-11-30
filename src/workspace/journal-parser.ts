@@ -10,6 +10,7 @@ import {
   parseV2ListLine,
 } from "../core/grammar-v2";
 import { checkMainlineRecommendation } from "../core/task-state";
+import { isFenceClose, matchFenceOpen } from "../core/text-lines";
 import type {
   AgentMention,
   AgentProviderId,
@@ -157,23 +158,33 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
   const fixedEvents: JournalFixedEvent[] = [];
   const taskStack: MutableTaskNode[] = [];
 
-  let inFence = false;
-  let fenceChar = "";
+  let openFence: { char: "`" | "~"; length: number; insideTask: boolean } | undefined;
 
   for (let lineNumber = frontmatterEndLine + 1; lineNumber < lines.length; lineNumber += 1) {
     const line = lines[lineNumber]!;
-    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      if (!inFence) {
-        inFence = true;
-        fenceChar = fenceMatch[1]![0]!;
-      } else if (fenceMatch[1]![0] === fenceChar) {
-        inFence = false;
-        fenceChar = "";
+    if (openFence) {
+      if (openFence.insideTask && taskStack.length > 0) {
+        extendStackEndLines(taskStack, lineNumber);
+      }
+      if (isFenceClose(line, openFence.char, openFence.length)) {
+        openFence = undefined;
       }
       continue;
     }
-    if (inFence) continue;
+    const fenceOpen = matchFenceOpen(line);
+    if (fenceOpen) {
+      while (taskStack.length > 0 && taskStack[taskStack.length - 1]!.indent >= fenceOpen.indent) {
+        taskStack.pop();
+      }
+      const insideTask = taskStack.length > 0 && fenceOpen.indent > taskStack[taskStack.length - 1]!.indent;
+      if (insideTask) {
+        extendStackEndLines(taskStack, lineNumber);
+      } else {
+        taskStack.length = 0;
+      }
+      openFence = { char: fenceOpen.char, length: fenceOpen.length, insideTask };
+      continue;
+    }
 
     if (line.trim() === "") {
       taskStack.length = 0;

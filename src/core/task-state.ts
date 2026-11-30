@@ -292,9 +292,13 @@ export function checkMainlineRecommendation(tasks: readonly JournalTaskNode[]): 
   });
 }
 
+const DATE_CUE_RE = /(?:^|\s)(?:due|ddl|by|on|before|after|until|since|date|截止|到期|日期|于)[:：]?\s*$/i;
+const PROGRESS_CUE_RE = /(?:进度|完成|progress|step|part|stage|done|completed)[:：\s]*$/i;
+
 /**
  * Parses both v1 `dNN%` and manual inline progress markers (`25%`, `1/3`, `一半`, `半数`).
- * Manual markers are flagged `manual: true` so auto-loggers never overwrite them.
+ * Excludes calendar date patterns (`11/24`, `12/01`, `03/15`, `2026/05/10`) unless preceded
+ * by an explicit progress cue. Manual markers are flagged `manual: true` so auto-loggers never overwrite them.
  */
 export function parseInlineProgress(text: string): InlineProgressInfo | undefined {
   const v1Match = /(?:^|\s)([dD]([0-9]{1,3})%)(?=\s|$)/.exec(text);
@@ -309,14 +313,28 @@ export function parseInlineProgress(text: string): InlineProgressInfo | undefine
     return Object.freeze({ rawText: pctMatch[1], percent, manual: true });
   }
 
-  const fracMatch = /(?:^|\s)(([0-9]{1,2})\/([1-9][0-9]{0,2}))(?=\s|$|[.,，。；;])/.exec(text);
-  if (fracMatch?.[1] && fracMatch[2] && fracMatch[3]) {
-    const num = Number.parseInt(fracMatch[2], 10);
-    const den = Number.parseInt(fracMatch[3], 10);
-    if (den > 0 && num <= den) {
-      const percent = Math.min(100, Math.round((num / den) * 100));
-      return Object.freeze({ rawText: fracMatch[1], percent, manual: true });
+  const fracPattern = /(?:^|[\s(（])(([0-9]{1,2})\/([0-9]{1,3}))(?=$|[\s.,，。；;)）])(?!\/)/g;
+  for (const fracMatch of text.matchAll(fracPattern)) {
+    const rawFrac = fracMatch[1];
+    const rawNum = fracMatch[2];
+    const rawDen = fracMatch[3];
+    if (!rawFrac || !rawNum || !rawDen) continue;
+    // Skip zero-padded MM/DD calendar dates like `03/15`, `01/05`, `12/01`
+    if ((rawNum.length > 1 && rawNum.startsWith("0")) || rawDen.startsWith("0")) {
+      continue;
     }
+    const num = Number.parseInt(rawNum, 10);
+    const den = Number.parseInt(rawDen, 10);
+    if (den <= 0 || num > den) continue;
+    const matchStart = fracMatch.index ?? 0;
+    const prefix = text.slice(0, matchStart);
+    // Reject explicit date cues (`due 5/10`, `截止 4/8`) and unpadded `M/DD` dates (`11/24`, `5/20`)
+    if (DATE_CUE_RE.test(prefix)) continue;
+    if (num >= 1 && num <= 12 && den >= 13 && den <= 31 && !PROGRESS_CUE_RE.test(prefix)) {
+      continue;
+    }
+    const percent = Math.min(100, Math.round((num / den) * 100));
+    return Object.freeze({ rawText: rawFrac, percent, manual: true });
   }
 
   const halfMatch = /(一半|半数)/.exec(text);
@@ -365,12 +383,13 @@ export function transitionLineToDoneWithRange(
 ): string {
   const range = `${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)}`;
   const kwPattern =
-    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+)(?:[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?[ \t]+)?(.*)$/;
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+)(?:[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?(?:[ \t]*·)?[ \t]+)?(.*)$/;
   const kwMatch = kwPattern.exec(line);
   if (kwMatch) {
     return `${kwMatch[1]}DONE${kwMatch[3]}${range} ${kwMatch[4]}`;
   }
-  const cbPattern = /^([ \t]*[-+*][ \t]+)\[([ xX])\]([ \t]+)(.*)$/;
+  const cbPattern =
+    /^([ \t]*[-+*][ \t]+)\[([ xX])\]([ \t]+)(?:[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?(?:[ \t]*·)?[ \t]+)?(.*)$/;
   const cbMatch = cbPattern.exec(line);
   if (cbMatch) {
     return `${cbMatch[1]}[x]${cbMatch[3]}${range} ${cbMatch[4]}`;
