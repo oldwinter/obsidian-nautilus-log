@@ -740,19 +740,49 @@ async function createLifecycleBundle() {
       }));
       build.onLoad({ filter: /.*/, namespace: "foundation-cm6-stub" }, () => ({
         contents: `
-          export const StateEffect = { define() { return { of(value) { return { value, is() { return false; } }; } }; } };
+          export const StateEffect = {
+            define() {
+              const type = {
+                of(value) {
+                  return { value, is(candidate) { return candidate === type; } };
+                },
+              };
+              return type;
+            },
+          };
           export const StateField = { define(spec) { return { spec }; } };
           export const Decoration = {
-            none: { map() { return this; } },
-            line() { return { range() { return {}; } }; },
-            widget() { return { range() { return {}; } }; },
-            set() { return { map() { return this; } }; },
+            none: { __ranges: [], map() { return this; } },
+            line(spec) { return { __block: false, spec, range(from) { return { from, value: this }; } }; },
+            widget(spec) { return { __block: Boolean(spec && spec.block), spec, range(from) { return { from, value: this }; } }; },
+            set(ranges) { return { __ranges: Array.isArray(ranges) ? ranges : [], map() { return this; } }; },
           };
           export class WidgetType { eq() { return false; } toDOM() { return {}; } }
-          export const ViewPlugin = { fromClass(cls, spec) { return { cls, spec }; } };
+          export const ViewPlugin = {
+            fromClass(cls, spec) {
+              const wrappedSpec = spec && typeof spec.decorations === "function"
+                ? {
+                    ...spec,
+                    decorations(value) {
+                      const decoSet = spec.decorations(value);
+                      if (decoSet && Array.isArray(decoSet.__ranges)) {
+                        for (const item of decoSet.__ranges) {
+                          if (item && item.value && item.value.__block) {
+                            throw new RangeError("Block decorations may not be specified via plugins");
+                          }
+                        }
+                      }
+                      return decoSet;
+                    },
+                  }
+                : spec;
+              return { cls, spec: wrappedSpec };
+            },
+          };
           export const EditorView = {
             decorations: { from(field) { return field; } },
             domEventHandlers(handlers) { return { handlers }; },
+            updateListener: { of(listener) { return { listener }; } },
           };
         `,
         loader: "js",

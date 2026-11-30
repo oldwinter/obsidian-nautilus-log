@@ -274,6 +274,7 @@ export function parseStructuredRoundChild(
   lineNumber: number,
 ): JournalRoundRecord | undefined {
   // `- ① **任务**：梳理 indexer；**结论**：定位 3 处边界 📌`
+  // `- ① [Claude] **任务**：深度输出；**结论**：完成 · [[Agent Deck/长回复/...|查看完整回复]] 200k tok`
   const match =
     /^[ \t]*[-+*][ \t]+([①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]|#[0-9]{1,2})[ \t]+(.+)$/.exec(
       line,
@@ -289,9 +290,13 @@ export function parseStructuredRoundChild(
   const pinned = /(?:^|\s)📌(?:\s|$)/.test(body);
   body = body.replace(/\s*📌\s*/g, " ").trim();
 
-  // Optional token suffix like `540k` or `1.2M`
+  // Strip optional trailing offload wikilink(s) before AND/OR after token suffix
+  const offloadLinkRe = /(?:\s*·\s*\[\[[^\]]+\]\])+$/;
+  body = body.replace(offloadLinkRe, "").trim();
+
+  // Optional token suffix like `540k`, `1.2M tok`, `· 12.5k tok`
   let tokens: number | undefined;
-  const tokenMatch = /\s+([0-9]+(?:\.[0-9]+)?)([kKmM])(?:\s*tok(?:ens?)?)?$/.exec(body);
+  const tokenMatch = /(?:(?:\s*·)?\s+)([0-9]+(?:\.[0-9]+)?)([kKmM])(?:\s*tok(?:ens?)?)?$/.exec(body);
   if (tokenMatch) {
     const num = Number.parseFloat(tokenMatch[1]!);
     const unit = tokenMatch[2]!.toLowerCase();
@@ -299,15 +304,40 @@ export function parseStructuredRoundChild(
     body = body.slice(0, tokenMatch.index).trim();
   }
 
+  // Strip offload wikilink if it appeared immediately before the token suffix
+  body = body.replace(offloadLinkRe, "").trim();
+
+  // Optional leading `[Provider]` badge emitted in detailed or multi-agent rounds
+  let provider: AgentProviderId | undefined;
+  const providerBadge = /^\[([^\]]+)\]\s+/.exec(body);
+  if (providerBadge?.[1]) {
+    provider = normalizeProviderId(providerBadge[1]);
+    body = body.slice(providerBadge[0].length).trim();
+  }
+
   const structured =
     /^\*\*(?:任务|Task)\*\*[：:]\s*(.+?)[；;]\s*\*\*(?:结论|Conclusion|Result)\*\*[：:]\s*(.+)$/i.exec(
       body,
     );
-  const taskSummary = structured ? structured[1]!.trim() : body;
-  const conclusion = structured ? structured[2]!.trim() : "";
+  let taskSummary: string;
+  let conclusion: string;
+  if (structured) {
+    taskSummary = structured[1]!.trim();
+    conclusion = structured[2]!.trim();
+  } else {
+    const splitMatch = /^(.+?)\s*(?:[；;]|—|→)\s*(.+)$/.exec(body);
+    if (splitMatch?.[1] && splitMatch[2]) {
+      taskSummary = splitMatch[1].trim();
+      conclusion = splitMatch[2].trim();
+    } else {
+      taskSummary = body;
+      conclusion = body;
+    }
+  }
 
   return Object.freeze({
     roundNumber,
+    ...(provider ? { provider } : {}),
     taskSummary,
     conclusion,
     pinned,

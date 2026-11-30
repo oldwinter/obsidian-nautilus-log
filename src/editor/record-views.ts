@@ -1,10 +1,15 @@
-import type { Extension } from "@codemirror/state";
-import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
 import type { MarkdownPostProcessor } from "obsidian";
 import { parseStructuredRoundChild } from "../core/grammar-v2";
 import { formatMetricTokens } from "../core/metrics";
-import type { JournalRoundRecord, JournalTaskNode, RecordViewMode } from "../core/v2-types";
+import type { JournalDocument, JournalRoundRecord, JournalTaskNode, RecordViewMode } from "../core/v2-types";
 import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
+import {
+  createJournalDocField,
+  refreshJournalWidgetsEffect,
+  setJournalPathEffect,
+} from "./journal-doc-field";
 import { createMessages } from "../i18n/resolver";
 import type {
   BlockMutationTransformResult,
@@ -13,6 +18,8 @@ import type {
   JournalTextPort,
 } from "../workspace/block-write-queue";
 import { parseJournalDocument } from "../workspace/journal-parser";
+
+export const refreshRecordViewsEffect = StateEffect.define<void>();
 
 export type RecordExportFormat = "markdown" | "html" | "json" | "csv" | "pdf-print-html";
 
@@ -487,6 +494,7 @@ export interface RecordViewsExtensionDependencies {
   readonly onDelegateRound?: (task: JournalTaskNode, round: JournalRoundRecord) => void | Promise<void>;
   readonly onOpenSession?: (task: JournalTaskNode) => void | Promise<void>;
   readonly onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>;
+  readonly journalDocField?: StateField<JournalDocument>;
 }
 
 class RecordViewWidget extends WidgetType {
@@ -519,17 +527,22 @@ function walkTasksWithRounds(
 }
 
 export function createRecordViewsExtension(deps: RecordViewsExtensionDependencies): Extension {
-  const buildDecorations = (view: EditorView): DecorationSet => {
-    const path = deps.getActiveFilePath() ?? "";
-    const doc = parseJournalDocument(path, view.state.doc.toString());
+  const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
+  const docField = deps.journalDocField ?? ownDocField!;
+
+  const buildDecorations = (state: EditorState): DecorationSet => {
+    const doc =
+      state.field(docField, false)
+      ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
+    const path = doc.path;
     const tasksWithRounds: JournalTaskNode[] = [];
     walkTasksWithRounds(doc.tasks, tasksWithRounds);
 
     const widgets: Array<{ from: number; dec: Decoration }> = [];
     for (const task of tasksWithRounds) {
       const oneBased = task.lineNumber + 1;
-      if (oneBased < 1 || oneBased > view.state.doc.lines) continue;
-      const line = view.state.doc.line(oneBased);
+      if (oneBased < 1 || oneBased > state.doc.lines) continue;
+      const line = state.doc.line(oneBased);
       const key = RecordViewStateStore.keyFor(path, task);
       const st = deps.stateStore.get(key);
       const sig = `${key}|${st.mode}|${st.collapsed}|${task.rounds.map((r) => `${r.roundNumber}:${r.pinned}:${r.conclusion}`).join("|")}`;
@@ -557,25 +570,50 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
     return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
   };
 
-  return ViewPlugin.fromClass(
+  const decorationField = StateField.define<DecorationSet>({
+    create(state) {
+      return buildDecorations(state);
+    },
+    update(decorations, tr) {
+      const shouldRefresh =
+        tr.docChanged
+        || tr.effects.some(
+          (effect) =>
+            effect.is(refreshRecordViewsEffect)
+            || effect.is(refreshJournalWidgetsEffect)
+            || effect.is(setJournalPathEffect),
+        );
+      return shouldRefresh ? buildDecorations(tr.state) : decorations;
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
+
+  const storeBridge = ViewPlugin.fromClass(
     class {
-      decorations: DecorationSet;
       readonly #unsub: () => void;
+      #destroyed = false;
       constructor(view: EditorView) {
-        this.decorations = buildDecorations(view);
         this.#unsub = deps.stateStore.subscribe(() => {
-          view.dispatch({});
+          if (this.#destroyed) return;
+          try {
+            view.dispatch({ effects: refreshRecordViewsEffect.of(undefined) });
+          } catch {
+            queueMicrotask(() => {
+              if (!this.#destroyed) {
+                view.dispatch({ effects: refreshRecordViewsEffect.of(undefined) });
+              }
+            });
+          }
         });
       }
-      update(update: ViewUpdate): void {
-        this.decorations = buildDecorations(update.view);
-      }
       destroy(): void {
+        this.#destroyed = true;
         this.#unsub();
       }
     },
-    { decorations: (value) => value.decorations },
   );
+
+  return [...(ownDocField ? [ownDocField] : []), decorationField, storeBridge];
 }
 
 /**

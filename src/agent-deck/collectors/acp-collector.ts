@@ -1,4 +1,5 @@
 import type { LocalHostPort } from "../host/host-port";
+import { buildSshInvocation, isValidSshHost } from "../host/ssh-command";
 import type {
   AgentCollector,
   CollectedSession,
@@ -42,7 +43,7 @@ export function validateCustomAcpConfig(raw: unknown): CustomAcpProviderConfig |
       ? rec.sessionDir.trim()
       : undefined;
   const sshHost =
-    typeof rec.sshHost === "string" && /^[a-zA-Z0-9._@:-]{1,128}$/.test(rec.sshHost.trim())
+    typeof rec.sshHost === "string" && isValidSshHost(rec.sshHost)
       ? rec.sshHost.trim()
       : undefined;
   const enabled = typeof rec.enabled === "boolean" ? rec.enabled : true;
@@ -133,13 +134,19 @@ export function createCustomAcpCollector(config: CustomAcpProviderConfig): Agent
       // 2. Local or SSH CLI JSON query if configured
       if (config.command) {
         const cliArgs = [...(config.args ?? []), "--list-sessions", "--json"];
-        const spawnRes = config.sshHost
-          ? await host.spawnLocal("ssh", [config.sshHost, config.command, ...cliArgs], {
-              timeoutMs: 8_000,
-            })
-          : await host.spawnLocal(config.command, cliArgs, { timeoutMs: 8_000 });
+        let spawnRes;
+        if (config.sshHost) {
+          if (!isValidSshHost(config.sshHost)) {
+            warning = `Custom ACP ${config.displayName} rejected invalid SSH host`;
+          } else {
+            const sshInv = buildSshInvocation(config.sshHost, config.command, cliArgs);
+            spawnRes = await host.spawnLocal(sshInv.command, sshInv.args, { timeoutMs: 8_000 });
+          }
+        } else {
+          spawnRes = await host.spawnLocal(config.command, cliArgs, { timeoutMs: 8_000 });
+        }
 
-        if (spawnRes.ok) {
+        if (spawnRes?.ok) {
           installed = true;
           try {
             const payload = JSON.parse(spawnRes.stdout) as unknown;
@@ -168,7 +175,7 @@ export function createCustomAcpCollector(config: CustomAcpProviderConfig): Agent
           } catch {
             warning = `Custom ACP ${config.displayName} returned non-JSON output`;
           }
-        } else if (spawnRes.errorCode !== "ENOENT") {
+        } else if (spawnRes && spawnRes.errorCode !== "ENOENT") {
           installed = true;
           warning = `Custom ACP ${config.displayName} exited with code ${String(spawnRes.exitCode ?? spawnRes.errorCode ?? "unknown")}`;
         }

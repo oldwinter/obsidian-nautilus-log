@@ -48,7 +48,14 @@ test("Custom ACP validates configs cleanly and collects from local sessionDir, l
         timedOut: false,
       };
     }
-    if (cmd === "ssh" && args[0] === "dev@gpu-box" && args[1] === "vibe") {
+    if (
+      cmd === "ssh"
+      && args[0] === "-o"
+      && args[1] === "BatchMode=yes"
+      && args[2] === "--"
+      && args[3] === "dev@gpu-box"
+      && args[4] === "'vibe' '--list-sessions' '--json'"
+    ) {
       return {
         ok: true,
         exitCode: 0,

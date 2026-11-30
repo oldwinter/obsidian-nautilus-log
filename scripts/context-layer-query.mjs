@@ -8,7 +8,8 @@
  * Usage (MCP stdio server):
  *   node scripts/context-layer-query.mjs --mcp --vault /path/to/vault [--memory-folder 记忆]
  *
- * Local-only, zero external dependencies, hard-excludes `private: true`, `#private`, and AI auto-log subtrees.
+ * Local-only, zero external dependencies, hard-excludes `private: true`, `#private`,
+ * `Agent Deck/派发/`, `Agent Deck/长回复/`, and AI auto-log subtrees.
  */
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -18,43 +19,120 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const SKIP_DIRS = new Set([".obsidian", ".git", ".trash", "node_modules", ".stfolder"]);
+const EXCLUDED_VAULT_PREFIXES = ["agent deck/派发/", "agent deck/长回复/"];
+const AI_CHILD_MARKER_RE =
+  /^[ \t]*[-+*][ \t]+(?:🤖|🔗|⏱|❓|✍️|⬆️|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,2}[ \t])/;
+const PRIVATE_BLOCK_MARKER_RE = /<!--\s*(?:private|spiral-day:private|encrypted)\s*-->|%%[ \t]*private[ \t]*%%/i;
+const PRIVATE_TAG_RE = /(?:^|[\s,(（])#private(?:\/[^\s,.)），。；;]+)?(?=$|[\s,.)），。；;])/i;
+const MIN_FUZZY_TRIGRAM_OVERLAP_RATIO = 0.25;
+
+/**
+ * In-memory per-(vaultDir, memoryFolder) corpus cache keyed by relative path with `{ mtimeMs, size }`.
+ * Long-lived `--mcp` stdio sessions only re-read files whose mtime or size changed.
+ */
+const corpusCacheByKey = new Map();
+
+export function clearContextLayerCache() {
+  corpusCacheByKey.clear();
+}
+
+function isExcludedAutoArtifact(relPath) {
+  const normalized = relPath.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+  return EXCLUDED_VAULT_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+function findClosedFenceLineRanges(lines, startLine) {
+  const ranges = [];
+  for (let i = startLine; i < lines.length; i += 1) {
+    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i]);
+    if (!openMatch) continue;
+    const fenceChar = openMatch[1][0];
+    const fenceLen = openMatch[1].length;
+    let closeLine = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[j]);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        closeLine = j;
+        break;
+      }
+    }
+    if (closeLine >= 0) {
+      ranges.push([i, closeLine]);
+      i = closeLine;
+    }
+  }
+  return ranges;
+}
+
+function isLineInRanges(lineIndex, ranges) {
+  for (const [start, end] of ranges) {
+    if (lineIndex >= start && lineIndex <= end) return true;
+  }
+  return false;
+}
+
+function inlineYamlTagsHasPrivate(rawValue) {
+  const withoutComment = rawValue.replace(/[ \t]+#.*$/, "").trim();
+  if (!withoutComment) return false;
+  const inner =
+    withoutComment.startsWith("[") && withoutComment.endsWith("]")
+      ? withoutComment.slice(1, -1)
+      : withoutComment;
+  return inner
+    .split(",")
+    .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
+    .some((token) => /^#?private(?:\/.+)?$/i.test(token));
+}
 
 function isPrivateMarkdown(relPath, content) {
+  if (/(?:^|\/)private\//i.test(relPath)) return true;
+  if (PRIVATE_BLOCK_MARKER_RE.test(content)) return true;
+
   const lines = content.split(/\r?\n/);
   let bodyStart = 0;
   if (lines[0]?.replace(/^\uFEFF/, "") === "---") {
+    let inTagsList = false;
     for (let i = 1; i < lines.length; i += 1) {
       const line = lines[i];
       if (line === "---" || line === "...") {
         bodyStart = i + 1;
         break;
       }
-      if (/^private[ \t]*:[ \t]*true\b/i.test(line)) return true;
-      if (/^tags[ \t]*:[^\n]*\bprivate\b/i.test(line)) return true;
-      if (/^[ \t]*-[ \t]*["']?#?private["']?[ \t]*$/i.test(line)) return true;
-    }
-  }
-  let inFence = false;
-  let fenceChar = "";
-  for (let i = bodyStart; i < lines.length; i += 1) {
-    const line = lines[i];
-    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      if (!inFence) {
-        inFence = true;
-        fenceChar = fence[1][0];
-      } else if (fence[1][0] === fenceChar) {
-        inFence = false;
-        fenceChar = "";
+      if (/^[ \t]*private[ \t]*:[ \t]*true(?=[ \t]*(?:#.*)?$)/i.test(line)) return true;
+      const trimmed = line.trim();
+      if (!inTagsList) {
+        const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+        if (inlineMatch) {
+          const rest = (inlineMatch[1] ?? "").trim();
+          if (rest === "" || rest.startsWith("#")) {
+            inTagsList = true;
+          } else if (inlineYamlTagsHasPrivate(rest)) {
+            return true;
+          }
+        }
+      } else if (/^[ \t]+-[ \t]+/.test(line)) {
+        const item = trimmed
+          .replace(/^-[ \t]+/, "")
+          .replace(/[ \t]+#.*$/, "")
+          .replace(/^["']|["']$/g, "")
+          .trim();
+        if (/^#?private(?:\/.+)?$/i.test(item)) return true;
+      } else if (trimmed.length > 0 && !trimmed.startsWith("#")) {
+        inTagsList = false;
+        const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+        if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return true;
       }
-      continue;
     }
-    if (inFence) continue;
-    const withoutCode = line.replace(/`[^`]*`/g, " ");
-    if (/(?:^|\s)#private(?:\s|$|[.,，。；;!?])/i.test(withoutCode)) return true;
-    if (/<!--\s*(?:private|encrypted)\s*-->/i.test(withoutCode)) return true;
   }
-  return /(?:^|\/)private\//i.test(relPath);
+
+  // Only skip CLOSED code fences so an unclosed backtick fence cannot mask `#private`
+  const closedFences = findClosedFenceLineRanges(lines, bodyStart);
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    if (isLineInRanges(i, closedFences)) continue;
+    const withoutCode = lines[i].replace(/`[^`]*`/g, " ");
+    if (PRIVATE_TAG_RE.test(withoutCode)) return true;
+  }
+  return false;
 }
 
 function stripFrontmatterAndAiSubtrees(content) {
@@ -81,7 +159,11 @@ function stripFrontmatterAndAiSubtrees(content) {
         continue;
       }
     }
-    if (/^[ \t]*[-+*][ \t]+(?:🤖|🔗|⏱|[①②③④⑤⑥⑦⑧⑨⑩]\s)/.test(line)) {
+    if (AI_CHILD_MARKER_RE.test(line)) {
+      skipIndent = indent;
+      continue;
+    }
+    if (indent > 0 && line.includes("agent-deck://")) {
       skipIndent = indent;
       continue;
     }
@@ -105,7 +187,7 @@ function parseFrontmatterFields(content) {
   return fields;
 }
 
-function walkVaultMarkdown(vaultDir, currentDir = vaultDir, results = []) {
+function walkVaultMarkdownStats(vaultDir, currentDir = vaultDir, results = []) {
   let entries;
   try {
     entries = readdirSync(currentDir, { withFileTypes: true });
@@ -116,20 +198,99 @@ function walkVaultMarkdown(vaultDir, currentDir = vaultDir, results = []) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      walkVaultMarkdown(vaultDir, full, results);
+      walkVaultMarkdownStats(vaultDir, full, results);
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
       const relPath = path.relative(vaultDir, full).replaceAll("\\", "/");
+      if (isExcludedAutoArtifact(relPath)) continue;
       try {
         const st = statSync(full);
         if (st.size > 2 * 1024 * 1024) continue;
-        const content = readFileSync(full, "utf8");
-        results.push({ relPath, content });
+        results.push({ relPath, full, mtimeMs: st.mtimeMs, size: st.size });
       } catch {
         // skip unreadable file
       }
     }
   }
   return results;
+}
+
+function loadCachedVaultEntries(vaultDir, memoryFolder) {
+  const cacheKey = `${path.resolve(vaultDir)}::${memoryFolder}`;
+  let entryMap = corpusCacheByKey.get(cacheKey);
+  if (!entryMap) {
+    entryMap = new Map();
+    corpusCacheByKey.set(cacheKey, entryMap);
+  }
+
+  const cleanMemFolder = `${memoryFolder.replace(/\/+$/, "")}/`;
+  const scanned = walkVaultMarkdownStats(vaultDir);
+  const activePaths = new Set();
+  let diskReads = 0;
+  let cacheHits = 0;
+
+  for (const item of scanned) {
+    activePaths.add(item.relPath);
+    const cached = entryMap.get(item.relPath);
+    if (cached && cached.mtimeMs === item.mtimeMs && cached.size === item.size) {
+      cacheHits += 1;
+      continue;
+    }
+
+    let content;
+    try {
+      content = readFileSync(item.full, "utf8");
+      diskReads += 1;
+    } catch {
+      continue;
+    }
+
+    const isPrivate = isPrivateMarkdown(item.relPath, content);
+    const isMemory = item.relPath.startsWith(cleanMemFolder);
+    if (isPrivate) {
+      entryMap.set(item.relPath, {
+        mtimeMs: item.mtimeMs,
+        size: item.size,
+        isPrivate: true,
+        isMemory,
+        validMemory: false,
+        doc: null,
+      });
+      continue;
+    }
+
+    const fm = parseFrontmatterFields(content);
+    let validMemory = true;
+    if (isMemory) {
+      const state = (fm.get("state") ?? fm.get("status") ?? "").toLowerCase();
+      validMemory = state === "有效" || state === "valid" || state === "approved";
+    }
+    const title = fm.get("title") || path.basename(item.relPath, ".md");
+    const body = stripFrontmatterAndAiSubtrees(content);
+    entryMap.set(item.relPath, {
+      mtimeMs: item.mtimeMs,
+      size: item.size,
+      isPrivate: false,
+      isMemory,
+      validMemory,
+      doc: {
+        path: item.relPath,
+        kind: isMemory ? "memory" : "note",
+        title,
+        type: fm.get("type") || undefined,
+        project: fm.get("project") || undefined,
+        source: fm.get("source") || undefined,
+        date: fm.get("date") || undefined,
+        body,
+      },
+    });
+  }
+
+  // Prune deleted files from cache
+  for (const key of [...entryMap.keys()]) {
+    if (!activePaths.has(key)) entryMap.delete(key);
+  }
+
+  return { entries: [...entryMap.values()], diskReads, cacheHits };
 }
 
 function buildTrigrams(text) {
@@ -148,10 +309,30 @@ function buildTrigrams(text) {
 function scorePureTrigram(query, title, body) {
   const qLower = query.toLowerCase().trim();
   if (!qLower) return 1;
-  const hay = `${title}\n${body}`.toLowerCase();
+  const titleLower = title.toLowerCase();
+  const hay = `${titleLower}\n${body.toLowerCase()}`;
+
   let score = 0;
-  if (title.toLowerCase().includes(qLower)) score += 20;
-  if (hay.includes(qLower)) score += 10;
+  let hasDirectHit = false;
+  if (titleLower.includes(qLower)) {
+    score += 20;
+    hasDirectHit = true;
+  }
+  if (hay.includes(qLower)) {
+    score += 10;
+    hasDirectHit = true;
+  }
+
+  const tokens = qLower.split(/[\s,.;:!?/\\()[\]{}，。；：！？]+/).filter((t) => t.length >= 2);
+  for (const tok of tokens) {
+    if (titleLower.includes(tok)) {
+      score += 4;
+      hasDirectHit = true;
+    } else if (hay.includes(tok)) {
+      score += 2;
+      hasDirectHit = true;
+    }
+  }
 
   const qGrams = buildTrigrams(qLower);
   if (qGrams.size > 0) {
@@ -160,14 +341,12 @@ function scorePureTrigram(query, title, body) {
     for (const g of qGrams) {
       if (hayGrams.has(g)) overlap += 1;
     }
-    score += (overlap / qGrams.size) * 15;
+    const ratio = overlap / qGrams.size;
+    if (hasDirectHit || qGrams.size < 3 || ratio >= MIN_FUZZY_TRIGRAM_OVERLAP_RATIO) {
+      score += ratio * 15;
+    }
   }
 
-  const tokens = qLower.split(/[\s,.;:!?/\\()[\]{}，。；：！？]+/).filter((t) => t.length >= 2);
-  for (const tok of tokens) {
-    if (title.toLowerCase().includes(tok)) score += 4;
-    else if (hay.includes(tok)) score += 2;
-  }
   return Number(score.toFixed(3));
 }
 
@@ -206,38 +385,19 @@ export async function queryVaultContext({
   mode = "all",
   memoryFolder = "记忆",
 }) {
-  const cleanMemFolder = `${memoryFolder.replace(/\/+$/, "")}/`;
-  const rawFiles = walkVaultMarkdown(vaultDir);
+  const { entries, diskReads, cacheHits } = loadCachedVaultEntries(vaultDir, memoryFolder);
   const docs = [];
   let skippedPrivateCount = 0;
 
-  for (const file of rawFiles) {
-    if (isPrivateMarkdown(file.relPath, file.content)) {
+  for (const entry of entries) {
+    if (entry.isPrivate) {
       skippedPrivateCount += 1;
       continue;
     }
-    const isMemory = file.relPath.startsWith(cleanMemFolder);
-    if (mode === "memories" && !isMemory) continue;
-    if (mode === "notes" && isMemory) continue;
-
-    const fm = parseFrontmatterFields(file.content);
-    if (isMemory) {
-      const state = (fm.get("state") ?? fm.get("status") ?? "").toLowerCase();
-      if (state !== "有效" && state !== "valid" && state !== "approved") continue;
-    }
-
-    const title = fm.get("title") || path.basename(file.relPath, ".md");
-    const body = stripFrontmatterAndAiSubtrees(file.content);
-    docs.push({
-      path: file.relPath,
-      kind: isMemory ? "memory" : "note",
-      title,
-      type: fm.get("type") || undefined,
-      project: fm.get("project") || undefined,
-      source: fm.get("source") || undefined,
-      date: fm.get("date") || undefined,
-      body,
-    });
+    if (mode === "memories" && !entry.isMemory) continue;
+    if (mode === "notes" && entry.isMemory) continue;
+    if (entry.isMemory && !entry.validMemory) continue;
+    if (entry.doc) docs.push(entry.doc);
   }
 
   const ftsBoost = await scoreWithOptionalSqliteFts5(docs, query);
@@ -268,6 +428,8 @@ export async function queryVaultContext({
     mode,
     indexedCount: docs.length,
     skippedPrivateCount,
+    diskReads,
+    cacheHits,
     engine: ftsBoost ? "sqlite-fts5-trigram" : "js-trigram",
     results: ranked,
   };

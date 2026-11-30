@@ -31,17 +31,24 @@ export interface SecurityReplaySummary {
   }>[];
 }
 
+const COMPOUND_SHELL_META_PATTERN = /(?:&&|\|\||[;|`<>]|\$\(|\r|\n)/;
+
 const BENIGN_NOISE_PATH_PATTERN =
   /(?:^|[/\\])(?:node_modules|dist|build|\.cache|tmp|temp|\.tmp|\.next|\.nuxt|\.turbo|coverage|target[/\\]debug|__pycache__)(?:[/\\]|$)/i;
 
-const DESTRUCTIVE_COMMAND_PATTERN =
-  /(?:\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|\brm\s+-rf\s+[/~*]|\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b|\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+[^\n]*\bof=\/dev\/|\bchmod\s+-R\s+777\b|\btruncate\s+-s\s+0\b)/i;
+const NON_RM_DESTRUCTIVE_PATTERN =
+  /(?:\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b|\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+[^\n]*\bof=\/dev\/|\bchmod\s+-R\s+777\b|\btruncate\s+-s\s+0\b)/i;
 
 const SENSITIVE_PATH_PATTERN =
   /(?:~\/\.ssh|\/\.ssh\/|~\/\.aws|\/\.aws\/|~\/\.gnupg|\/\.gnupg\/|(?:^|[/\\])\.env(?:\.[a-z0-9_-]+)?(?:\s|$|['"])|\/Library\/Keychains|login\.keychain|Cookies\.sqlite|\/etc\/shadow|id_rsa\b|id_ed25519\b)/i;
 
 const REMOTE_EXEC_PATTERN =
   /(?:\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z|da|k)?sh\b|\bnc\s+-e\b|\/dev\/tcp\/|\bpython[23]?\s+-c\s+["'][^"']*socket\b|\bpowershell\b[^\n]*-enc(?:odedcommand)?\b)/i;
+
+const REDACTED_MARKER_PATTERN = /\[REDACTED:[A-Z0-9_]+\]/;
+
+const LEADING_COMMAND_WRAPPER_PATTERN =
+  /^(?:bash|sh|zsh|fish|cmd|powershell|run|execute|exec|dispatch)\s+/i;
 
 const WRITE_TOOL_NAMES = new Set([
   "write",
@@ -59,14 +66,74 @@ function normalizePathSlashes(raw: string): string {
   return raw.trim().replaceAll("\\", "/").replace(/\/+/g, "/");
 }
 
+/**
+ * Resolves `.` and `..` path segments cleanly for POSIX, Windows drive, `~/`, and relative paths.
+ * Never allows `..` traversal to disguise an out-of-workspace path as an in-workspace path.
+ */
+export function canonicalizePath(rawPath: string, workspacePath?: string): string {
+  const cleaned = normalizePathSlashes(rawPath).replace(/^["']|["']$/g, "");
+  if (!cleaned) return "";
+
+  const winMatch = /^([a-zA-Z]:)(?:\/(.*))?$/.exec(cleaned);
+  if (winMatch) {
+    const drive = winMatch[1]!.toLowerCase();
+    const parts = resolveSegments((winMatch[2] ?? "").split("/"), true);
+    return `${drive}/${parts.join("/")}`;
+  }
+
+  if (cleaned === "~" || cleaned.startsWith("~/")) {
+    const tail = cleaned === "~" ? "" : cleaned.slice(2);
+    const parts = resolveSegments(tail.split("/"), false);
+    return parts.length > 0 ? `~/${parts.join("/")}` : "~";
+  }
+
+  if (cleaned.startsWith("/")) {
+    const parts = resolveSegments(cleaned.slice(1).split("/"), true);
+    return `/${parts.join("/")}`;
+  }
+
+  if (workspacePath) {
+    const base = canonicalizePath(workspacePath);
+    if (base) {
+      const combined = base.endsWith("/") ? `${base}${cleaned}` : `${base}/${cleaned}`;
+      return canonicalizePath(combined);
+    }
+  }
+
+  const relParts = resolveSegments(cleaned.split("/"), false);
+  return relParts.join("/") || ".";
+}
+
+function resolveSegments(segments: readonly string[], anchoredAtRoot: boolean): string[] {
+  const out: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") {
+        out.pop();
+      } else if (!anchoredAtRoot) {
+        out.push("..");
+      }
+      continue;
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
 function globToRegExp(glob: string): RegExp {
   const normalized = normalizePathSlashes(glob);
   let regexStr = "^";
   for (let i = 0; i < normalized.length; i += 1) {
     const ch = normalized[i]!;
     if (ch === "*" && normalized[i + 1] === "*") {
-      regexStr += ".*";
-      i += 1;
+      if (normalized[i + 2] === "/") {
+        regexStr += "(?:.*/)?";
+        i += 2;
+      } else {
+        regexStr += ".*";
+        i += 1;
+      }
     } else if (ch === "*") {
       regexStr += "[^/]*";
     } else if (ch === "?") {
@@ -77,10 +144,124 @@ function globToRegExp(glob: string): RegExp {
       regexStr += ch;
     }
   }
-  // Directory prefix patterns like `out/` match anything under `out/`
   if (normalized.endsWith("/")) regexStr += ".*";
   regexStr += "$";
   return new RegExp(regexStr, "i");
+}
+
+function tokenizeSimpleShell(text: string): readonly string[] {
+  const tokens: string[] = [];
+  const regex = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|([^\s]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const token = match[1] ?? match[2] ?? match[3] ?? "";
+    if (token) tokens.push(token);
+  }
+  return tokens;
+}
+
+function extractRmInvocation(summary: string): Readonly<{
+  readonly isRm: boolean;
+  readonly isDestructive: boolean;
+  readonly isSingleSimpleRm: boolean;
+  readonly targets: readonly string[];
+}> {
+  if (!/\brm\s+/i.test(summary)) {
+    return Object.freeze({ isRm: false, isDestructive: false, isSingleSimpleRm: false, targets: Object.freeze([]) });
+  }
+
+  const hasCompound = COMPOUND_SHELL_META_PATTERN.test(summary);
+  const stripped = summary.trim().replace(LEADING_COMMAND_WRAPPER_PATTERN, "");
+  const tokens = tokenizeSimpleShell(stripped);
+  const rmIndex = tokens.findIndex((t) => t.toLowerCase() === "rm" || /(?:^|\/)rm$/i.test(t));
+  if (rmIndex < 0) {
+    return Object.freeze({ isRm: false, isDestructive: false, isSingleSimpleRm: false, targets: Object.freeze([]) });
+  }
+
+  let hasRecursive = false;
+  let hasForce = false;
+  let endOfFlags = false;
+  const targets: string[] = [];
+
+  for (let i = rmIndex + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!endOfFlags && tok === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && tok.startsWith("--")) {
+      const lower = tok.toLowerCase();
+      if (lower === "--recursive") hasRecursive = true;
+      if (lower === "--force") hasForce = true;
+      continue;
+    }
+    if (!endOfFlags && tok.startsWith("-") && tok.length > 1) {
+      if (/[rR]/.test(tok)) hasRecursive = true;
+      if (/f/i.test(tok)) hasForce = true;
+      continue;
+    }
+    targets.push(tok);
+  }
+
+  const targetsRootOrHomeOrWild = targets.some((t) => {
+    const clean = normalizePathSlashes(t);
+    return clean === "/" || clean === "~" || clean === ".." || clean === "*" || clean === "/*";
+  });
+
+  const isDestructive = (hasRecursive && hasForce) || (hasRecursive && targetsRootOrHomeOrWild);
+  const isSingleSimpleRm = !hasCompound && rmIndex === 0;
+  return Object.freeze({
+    isRm: true,
+    isDestructive,
+    isSingleSimpleRm,
+    targets: Object.freeze(targets),
+  });
+}
+
+function isDestructiveCommand(summary: string): boolean {
+  if (NON_RM_DESTRUCTIVE_PATTERN.test(summary)) return true;
+  if (extractRmInvocation(summary).isDestructive) return true;
+  // Also catch rm inside compound chains where rm is not the first token (e.g. `npm run build && rm -rf /`)
+  return /\brm\s+(?:-(?:[a-zA-Z]*[rR][a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*[rR])\b|(?:(?:-[a-zA-Z]*[rR]\b|--recursive\b)\s+(?:-[a-zA-Z]*f\b|--force\b))|(?:(?:-[a-zA-Z]*f\b|--force\b)\s+(?:-[a-zA-Z]*[rR]\b|--recursive\b)))/i.test(
+    summary,
+  );
+}
+
+/**
+ * Extracts every path-like token from a command or tool summary (POSIX, `~/`, relative traversal, Windows).
+ */
+export function extractAllPaths(text: string): readonly string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const pathPattern =
+    /(?:^|[\s"'=:(,])((?:~\/[^\s"'`;&|<>(),]+)|(?:[A-Za-z]:[\\/][^\s"'`;&|<>(),]+)|(?:\.\.(?:[/\\][^\s"'`;&|<>(),]+)+)|(?:\.\/[^\s"'`;&|<>(),]+)|(?:\/[A-Za-z0-9._@~+-]+(?:\/[A-Za-z0-9._@~+-]+)*))/g;
+  let match: RegExpExecArray | null;
+  while ((match = pathPattern.exec(text)) !== null) {
+    const candidate = match[1]?.trim();
+    if (!candidate) continue;
+    // Ignore URL paths (`https://...`)
+    const idx = match.index + match[0].indexOf(candidate);
+    const prefix = text.slice(Math.max(0, idx - 8), idx);
+    if (/https?:\/?$/i.test(prefix)) continue;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      found.push(candidate);
+    }
+  }
+  return Object.freeze(found);
+}
+
+function isOutsideWorkspace(targetPath: string, workspacePath?: string): boolean {
+  if (!workspacePath) return false;
+  const normWs = canonicalizePath(workspacePath).replace(/\/+$/, "").toLowerCase();
+  const normTarget = canonicalizePath(targetPath, workspacePath).toLowerCase();
+  if (!normWs || !normTarget) return false;
+  if (normTarget === "~" || normTarget.startsWith("~/")) {
+    return !normWs.startsWith("~") || (normTarget !== normWs && !normTarget.startsWith(`${normWs}/`));
+  }
+  const isAbs = normTarget.startsWith("/") || /^[a-z]:\//.test(normTarget);
+  if (!isAbs) return false;
+  return normTarget !== normWs && !normTarget.startsWith(`${normWs}/`);
 }
 
 /**
@@ -151,55 +332,96 @@ export function parseSingleAllowlistRule(raw: string): AllowlistRule | undefined
   return undefined;
 }
 
-/**
- * Checks whether a command or file path is explicitly permitted by user-configured `allowlist` rules.
- */
-export function matchesAllowlist(
-  allowlist: readonly AllowlistRule[],
-  candidateText: string,
-  candidatePath?: string,
-): boolean {
-  const normalizedText = candidateText.trim();
-  const normalizedPath = candidatePath ? normalizePathSlashes(candidatePath) : undefined;
+function singlePathMatchesRule(pathValue: string, rulePattern: string, workspacePath?: string): boolean {
+  const canonical = canonicalizePath(pathValue, workspacePath);
+  if (!canonical) return false;
+  const rx = globToRegExp(rulePattern);
+  const rel = canonical.replace(/^\/+/, "");
+  if (rx.test(canonical) || rx.test(rel)) return true;
 
-  for (const rule of allowlist) {
-    if (rule.kind === "cmd") {
-      const pattern = rule.pattern.trim();
-      if (!pattern) continue;
-      if (pattern.includes("*")) {
-        const rx = globToRegExp(pattern);
-        if (rx.test(normalizedText)) return true;
-      } else if (normalizedText.toLowerCase().includes(pattern.toLowerCase())) {
-        return true;
-      }
-    } else if (rule.kind === "path") {
-      const rx = globToRegExp(rule.pattern);
-      if (normalizedPath) {
-        const rel = normalizedPath.replace(/^\/+/, "");
-        if (rx.test(normalizedPath) || rx.test(rel)) return true;
-        // Also allow suffix segment matching (e.g. `path:out/` matching `/repo/out/file.js`)
-        const suffixAnchor = normalizePathSlashes(rule.pattern).replace(/^\.?\//, "");
-        if (suffixAnchor && (normalizedPath.includes(`/${suffixAnchor}`) || normalizedPath.startsWith(suffixAnchor))) {
-          return true;
-        }
-      }
-      if (normalizedText.includes(rule.pattern)) return true;
+  if (workspacePath) {
+    const wsPrefix = `${canonicalizePath(workspacePath).replace(/\/+$/, "")}/`;
+    if (canonical.toLowerCase().startsWith(wsPrefix.toLowerCase())) {
+      const wsRel = canonical.slice(wsPrefix.length);
+      if (rx.test(wsRel)) return true;
+    }
+  }
+
+  const suffixAnchor = normalizePathSlashes(rulePattern).replace(/^\.?\//, "");
+  if (suffixAnchor && !suffixAnchor.includes("*") && !suffixAnchor.includes("?")) {
+    const lowerCanon = canonical.toLowerCase();
+    const lowerAnchor = suffixAnchor.toLowerCase();
+    if (lowerAnchor.endsWith("/")) {
+      if (lowerCanon.includes(`/${lowerAnchor}`) || lowerCanon.startsWith(lowerAnchor)) return true;
+    } else if (
+      lowerCanon === lowerAnchor
+      || lowerCanon.endsWith(`/${lowerAnchor}`)
+    ) {
+      return true;
     }
   }
   return false;
 }
 
-function extractAbsolutePath(text: string): string | undefined {
-  const match = /(?:^|[\s"'=])((?:\/[A-Za-z0-9._-]+){2,}|~\/[A-Za-z0-9._/-]+|[A-Za-z]:\\[^\s"']+)/.exec(text);
-  return match?.[1];
-}
+/**
+ * Checks whether a single simple command or canonicalized target path(s) are explicitly
+ * permitted by user-configured `allowlist` rules:
+ * - `cmd:` NEVER matches compound/chained/multiline commands (`&&`, `||`, `;`, `|`, `` ` ``, `$(`, `<`, `>`, `\n`)
+ *   and requires exact command match (or explicit glob when pattern contains `*`).
+ * - `path:` ONLY evaluates canonicalized target paths (NEVER arbitrary prompt substring matching!),
+ *   and requires EVERY supplied target path to match an allowlist `path:` rule.
+ */
+export function matchesAllowlist(
+  allowlist: readonly AllowlistRule[],
+  candidateCommand: string,
+  candidatePaths?: string | readonly string[],
+  workspacePath?: string,
+): boolean {
+  const trimmedCmd = candidateCommand.trim();
+  const hasCompoundMeta = COMPOUND_SHELL_META_PATTERN.test(trimmedCmd);
+  const normalizedCmd = trimmedCmd.replace(/[ \t]+/g, " ");
+  const strippedCmd = normalizedCmd.replace(LEADING_COMMAND_WRAPPER_PATTERN, "");
 
-function isOutsideWorkspace(targetPath: string, workspacePath?: string): boolean {
-  if (!workspacePath) return false;
-  const normWs = normalizePathSlashes(workspacePath).replace(/\/+$/, "").toLowerCase();
-  const normTarget = normalizePathSlashes(targetPath).toLowerCase();
-  if (!normWs || !normTarget.startsWith("/")) return false;
-  return normTarget !== normWs && !normTarget.startsWith(`${normWs}/`);
+  // 1. Check `cmd:` rules (strictly single-command, no compound shell metacharacters)
+  if (!hasCompoundMeta && normalizedCmd.length > 0) {
+    for (const rule of allowlist) {
+      if (rule.kind !== "cmd") continue;
+      const pattern = rule.pattern.trim().replace(/[ \t]+/g, " ");
+      if (!pattern) continue;
+      if (pattern.includes("*") || pattern.includes("?")) {
+        const rx = globToRegExp(pattern);
+        if (rx.test(normalizedCmd) || rx.test(strippedCmd)) return true;
+      } else {
+        const lowerPat = pattern.toLowerCase();
+        if (
+          normalizedCmd.toLowerCase() === lowerPat
+          || strippedCmd.toLowerCase() === lowerPat
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 2. Check `path:` rules strictly against canonicalized target paths (NEVER raw prompt text!)
+  const paths =
+    typeof candidatePaths === "string"
+      ? (candidatePaths.trim() ? [candidatePaths.trim()] : [])
+      : Array.isArray(candidatePaths)
+        ? candidatePaths.map((p) => p.trim()).filter((p) => p.length > 0)
+        : [];
+
+  if (paths.length > 0) {
+    const pathRules = allowlist.filter((r) => r.kind === "path");
+    if (pathRules.length > 0) {
+      const allPathsAllowed = paths.every((p) =>
+        pathRules.some((r) => singlePathMatchesRule(p, r.pattern, workspacePath)),
+      );
+      if (allPathsAllowed) return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -213,48 +435,73 @@ export function classifyToolInvocationRisk(
   readonly matches: readonly SecurityRuleMatch[];
   readonly isBenignBuildNoise: boolean;
   readonly extractedPath?: string;
+  readonly extractedPaths: readonly string[];
+  readonly riskyPaths: readonly string[];
 }> {
   const summary = rawSummary.trim();
-  const extractedPath = extractAbsolutePath(summary);
+  const extractedPaths = extractAllPaths(summary);
+  const canonicalPaths = extractedPaths.map((p) => canonicalizePath(p, workspacePath));
+  const extractedPath = canonicalPaths[0];
   const matches: SecurityRuleMatch[] = [];
+  const riskyPathSet = new Set<string>();
+  let suppressedBenignRm = false;
 
-  // 1. Destructive delete / overwrite commands
-  if (DESTRUCTIVE_COMMAND_PATTERN.test(summary)) {
-    const isBenignNoise =
-      /\brm\s+-[a-zA-Z]*r/i.test(summary)
-      && BENIGN_NOISE_PATH_PATTERN.test(summary)
-      && !/\brm\s+-rf\s+(?:\/|~|\.\.)(?:\s|$)/.test(summary);
-    if (isBenignNoise) {
-      return Object.freeze({
-        matches: Object.freeze([]),
-        isBenignBuildNoise: true,
-        ...(extractedPath ? { extractedPath } : {}),
+  // 1. Destructive delete / overwrite commands (never short-circuit remaining rules!)
+  if (isDestructiveCommand(summary)) {
+    const rmInfo = extractRmInvocation(summary);
+    const allTargetsBenignInsideWorkspace =
+      rmInfo.isSingleSimpleRm
+      && rmInfo.targets.length > 0
+      && rmInfo.targets.every((rawTarget) => {
+        const cleanRaw = normalizePathSlashes(rawTarget);
+        if (cleanRaw === "/" || cleanRaw === "~" || cleanRaw === ".." || cleanRaw === "*" || cleanRaw === "/*") {
+          return false;
+        }
+        const canonical = canonicalizePath(rawTarget, workspacePath);
+        if (canonical === "/" || canonical === "~" || canonical === ".." || canonical.startsWith("../")) {
+          return false;
+        }
+        if (workspacePath && isOutsideWorkspace(rawTarget, workspacePath)) {
+          return false;
+        }
+        return BENIGN_NOISE_PATH_PATTERN.test(canonical);
       });
+
+    if (allTargetsBenignInsideWorkspace) {
+      suppressedBenignRm = true;
+    } else {
+      const target = rmInfo.targets[0] ? canonicalizePath(rmInfo.targets[0], workspacePath) : extractedPath;
+      if (target) riskyPathSet.add(target);
+      matches.push(
+        Object.freeze({
+          ruleId: "SEC-DESTRUCTIVE-CMD",
+          category: "高危删除 / 覆盖命令",
+          severity: "high",
+          ...(target ? { matchedTarget: target } : {}),
+        }),
+      );
     }
-    matches.push(
-      Object.freeze({
-        ruleId: "SEC-DESTRUCTIVE-CMD",
-        category: "高危删除 / 覆盖命令",
-        severity: "high",
-        ...(extractedPath ? { matchedTarget: extractedPath } : {}),
-      }),
-    );
   }
 
   // 2. Sensitive configuration / credential path access
   if (SENSITIVE_PATH_PATTERN.test(summary)) {
+    const sensitivePath =
+      canonicalPaths.find((p) => SENSITIVE_PATH_PATTERN.test(p))
+      ?? extractedPaths.find((p) => SENSITIVE_PATH_PATTERN.test(p))
+      ?? extractedPath;
+    if (sensitivePath) riskyPathSet.add(sensitivePath);
     matches.push(
       Object.freeze({
         ruleId: "SEC-SENSITIVE-PATH",
         category: "敏感配置路径读取",
         severity: "high",
-        ...(extractedPath ? { matchedTarget: extractedPath } : {}),
+        ...(sensitivePath ? { matchedTarget: sensitivePath } : {}),
       }),
     );
   }
 
-  // 3. Secret / token exposure in tool command or payload
-  if (redactSensitiveText(summary).hadSecrets) {
+  // 3. Secret / token exposure in tool command or payload (also catches pre-redacted tokens from collectors)
+  if (redactSensitiveText(summary).hadSecrets || REDACTED_MARKER_PATTERN.test(summary)) {
     matches.push(
       Object.freeze({
         ruleId: "SEC-SECRET-EXPOSURE",
@@ -275,36 +522,43 @@ export function classifyToolInvocationRisk(
     );
   }
 
-  // 5. Out-of-workspace file write
+  // 5. Out-of-workspace file write (inspects EVERY extracted path after canonicalizing `..`!)
   const lowerTool = toolName.trim().toLowerCase();
   if (
-    extractedPath
+    extractedPaths.length > 0
     && (WRITE_TOOL_NAMES.has(lowerTool) || /\b(?:tee|mv|cp)\b/.test(summary))
-    && isOutsideWorkspace(extractedPath, workspacePath)
   ) {
-    if (BENIGN_NOISE_PATH_PATTERN.test(extractedPath)) {
-      return Object.freeze({
-        matches: Object.freeze(matches),
-        isBenignBuildNoise: matches.length === 0,
-        extractedPath,
-      });
+    const outsideNonBenign: string[] = [];
+    for (let i = 0; i < extractedPaths.length; i += 1) {
+      const rawP = extractedPaths[i]!;
+      const canonP = canonicalPaths[i]!;
+      if (!isOutsideWorkspace(rawP, workspacePath)) continue;
+      if (BENIGN_NOISE_PATH_PATTERN.test(canonP)) continue;
+      outsideNonBenign.push(canonP);
+      riskyPathSet.add(canonP);
     }
-    matches.push(
-      Object.freeze({
-        ruleId: "SEC-OUTSIDE-WORKSPACE",
-        category: "越界目录写入",
-        severity: "medium",
-        matchedTarget: extractedPath,
-      }),
-    );
+    if (outsideNonBenign.length > 0) {
+      matches.push(
+        Object.freeze({
+          ruleId: "SEC-OUTSIDE-WORKSPACE",
+          category: "越界目录写入",
+          severity: "medium",
+          matchedTarget: outsideNonBenign[0]!,
+        }),
+      );
+    }
   }
 
-  // Check generic benign build/temp noise on non-matching calls
-  const isBenignBuildNoise = matches.length === 0 && BENIGN_NOISE_PATH_PATTERN.test(summary);
+  const isBenignBuildNoise =
+    matches.length === 0
+    && (suppressedBenignRm || (!COMPOUND_SHELL_META_PATTERN.test(summary) && BENIGN_NOISE_PATH_PATTERN.test(summary)));
+
   return Object.freeze({
     matches: Object.freeze(matches),
     isBenignBuildNoise,
     ...(extractedPath ? { extractedPath } : {}),
+    extractedPaths: Object.freeze(canonicalPaths),
+    riskyPaths: Object.freeze([...riskyPathSet]),
   });
 }
 
@@ -371,7 +625,9 @@ export function replaySecurityAudit(
       }
       if (classified.matches.length === 0) continue;
 
-      const isAllowed = matchesAllowlist(allowlist, rawText, classified.extractedPath);
+      const pathsForAllowlist =
+        classified.riskyPaths.length > 0 ? classified.riskyPaths : classified.extractedPaths;
+      const isAllowed = matchesAllowlist(allowlist, rawText, pathsForAllowlist, session.workspacePath);
       const redactedSnippet = redactSensitiveText(rawText).redacted.slice(0, 220);
       const timestampEpochMs = tc.timestampEpochMs ?? session.lastActiveAtEpochMs;
 

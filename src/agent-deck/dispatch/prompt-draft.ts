@@ -1,3 +1,4 @@
+import { redactText } from "../../core/redactor";
 import type {
   AgentProviderId,
   DispatchDestination,
@@ -91,7 +92,7 @@ export function renderPromptDraftMarkdown(input: PromptDraftInput): string {
   if (context.mountedSkills.length > 0) {
     lines.push("", "## 已挂载技能");
     for (const skill of context.mountedSkills) {
-      lines.push(`### [[${skill.link}|${skill.title}]]`, skill.body, "");
+      lines.push(`### [[${skill.link}|${skill.title}]]`, redactText(skill.body), "");
     }
   }
 
@@ -99,14 +100,14 @@ export function renderPromptDraftMarkdown(input: PromptDraftInput): string {
     lines.push("", "## 相关历史记忆");
     for (const mem of context.injectedMemories) {
       const src = mem.sourceLink ? `（来源：${mem.sourceLink}）` : "";
-      lines.push(`- **${mem.title}**${src}：${mem.body.slice(0, 240)}`);
+      lines.push(`- **${mem.title}**${src}：${redactText(mem.body).slice(0, 240)}`);
     }
   }
 
   if (context.referencedNotes.length > 0) {
     lines.push("", "## 参考上下文（已脱敏）");
     for (const ref of context.referencedNotes) {
-      lines.push(`### ${ref.path}`, ref.excerpt, "");
+      lines.push(`### ${ref.path}`, redactText(ref.excerpt), "");
     }
   }
 

@@ -30,9 +30,18 @@ export function parseSpiralDayProtocolParams(
   if (action === "open-workbench") return Object.freeze({ action: "open-workbench" });
   if (action === "jump") {
     const file = (params.file ?? "").trim();
-    if (!file || file.includes("\0") || file.includes("..")) return undefined;
-    const parsedLine = params.line !== undefined ? Number.parseInt(params.line, 10) : 0;
-    const line = Number.isInteger(parsedLine) && parsedLine >= 0 ? parsedLine : 0;
+    if (!file || file.includes("\0")) return undefined;
+    if (file.startsWith("/") || file.startsWith("\\") || /^[a-zA-Z]:/.test(file)) return undefined;
+    const segments = file.split(/[/\\]/);
+    if (segments.some((seg) => seg === "..")) return undefined;
+    let line = 0;
+    if (params.line !== undefined && params.line.trim() !== "") {
+      const trimmedLine = params.line.trim();
+      if (!/^\d+$/.test(trimmedLine)) return undefined;
+      const parsedLine = Number.parseInt(trimmedLine, 10);
+      if (!Number.isSafeInteger(parsedLine) || parsedLine < 0) return undefined;
+      line = parsedLine;
+    }
     return Object.freeze({ action: "jump", file, line });
   }
   return undefined;

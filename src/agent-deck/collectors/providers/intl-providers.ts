@@ -14,6 +14,7 @@ import {
   buildSessionFromTranscriptRecords,
   createDirectorySessionCollector,
   summarizeText,
+  summarizeToolInput,
 } from "./provider-helpers";
 
 export const INTL_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freeze([
@@ -95,6 +96,19 @@ function normalizeCodexRecords(
       continue;
     }
     if (rec.type === "response_item" && payload) {
+      if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+        const toolName = asString(payload.name) ?? asString(payload.tool_name);
+        const toolSummary = summarizeToolInput(payload.arguments ?? payload.input);
+        out.push(
+          Object.freeze({
+            ...payload,
+            ...(toolName ? { toolName } : {}),
+            ...(toolSummary ? { toolSummary } : {}),
+            ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
+          }),
+        );
+        continue;
+      }
       out.push(
         Object.freeze({
           ...payload,

@@ -295,8 +295,8 @@ export class V2SettingsStore {
 
   async update(patch: Partial<V2Settings>): Promise<V2Settings> {
     const validated = validateV2Settings({ ...this.#settings, ...patch }).settings;
-    this.#settings = validated;
     if (this.#persist) await this.#persist(validated);
+    this.#settings = validated;
     for (const listener of [...this.#listeners]) listener(validated);
     return validated;
   }

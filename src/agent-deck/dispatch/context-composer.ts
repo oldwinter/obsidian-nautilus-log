@@ -1,4 +1,5 @@
 import { parseWikiLinks } from "../../core/grammar-v2";
+import { redactText } from "../../core/redactor";
 import type { JournalTaskNode, MemoryEntry } from "../../core/v2-types";
 import { parseJournalDocument } from "../../workspace/journal-parser";
 import {
@@ -253,14 +254,14 @@ export async function composeDispatchContext(
   });
   const maxExcerpt = options.maxExcerptChars ?? 800;
   const referencedNotes = privacy.allowedNotes.map((n) => {
-    const body = stripFrontmatterBody(n.content);
+    const body = redactText(stripFrontmatterBody(n.content));
     return Object.freeze({
       path: n.path,
       excerpt: body.length > maxExcerpt ? `${body.slice(0, maxExcerpt - 1)}…` : body,
     });
   });
 
-  // Mount skills (also respecting privacy gate!)
+  // Mount skills (also respecting privacy gate + secret redaction!)
   const mountedSkills: MountedSkill[] = [];
   let extraPrivateSkips = 0;
   const extraSkippedPaths: string[] = [];
@@ -277,19 +278,22 @@ export async function composeDispatchContext(
         link: skillLink,
         path: note.path,
         title: skillLink.split("/").pop() ?? skillLink,
-        body: stripFrontmatterBody(note.content),
+        body: redactText(stripFrontmatterBody(note.content)),
       }),
     );
   }
 
-  // Inject relevant memories (up to 5)
+  // Inject relevant memories (up to 5; never inject private memories & redact secrets)
   const memoryLookup =
     options.memoryLookup ?? createVaultMemoryLookup(options.vault, options.memoryFolder ?? "记忆");
-  const injectedMemories = await memoryLookup.findRelevantMemories(
+  const rawMemories = await memoryLookup.findRelevantMemories(
     `${taskTitle} ${parentBreadcrumbs.join(" ")} ${childBlocks.join(" ")}`,
     projectName,
     MAX_INJECTED_MEMORIES,
   );
+  const injectedMemories = rawMemories
+    .filter((mem) => !isPrivateNote(mem.path, mem.body, options.excludeGlobs))
+    .map((mem) => Object.freeze({ ...mem, body: redactText(mem.body) }));
 
   // Explicit continuation hint for manual inline progress (`25%`, `1/3`, `一半`)
   const inlineProgressHint = task?.inlineProgress

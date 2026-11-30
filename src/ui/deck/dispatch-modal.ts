@@ -17,6 +17,7 @@ export interface DispatchModalConfirmPayload {
   readonly permissionMode: PermissionMode;
   readonly cwd?: string;
   readonly prompt: string;
+  readonly promptModified: boolean;
   readonly draftPath?: string;
 }
 
@@ -243,6 +244,7 @@ export function mountDispatchModalContent(
         permissionMode,
         ...(cwd ? { cwd } : {}),
         prompt: promptText,
+        promptModified: promptText !== options.initialPrompt,
         ...(options.draftPath ? { draftPath: options.draftPath } : {}),
       }),
     );

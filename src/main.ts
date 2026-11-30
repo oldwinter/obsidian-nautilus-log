@@ -1,3 +1,4 @@
+import { EditorView } from "@codemirror/view";
 import {
   MarkdownView,
   Notice,
@@ -9,6 +10,7 @@ import {
   type WorkspaceItem,
   type WorkspaceLeaf,
 } from "obsidian";
+import { ObsidianJournalTextPort } from "./adapters/obsidian-journal-port";
 import {
   ACTIVE_TASK_VIEW_TYPE,
   createActiveTaskViewFactory,
@@ -133,6 +135,7 @@ import {
   createInlineWidgetsExtension,
   createInlineWidgetsPostProcessor,
 } from "./editor/inline-widgets";
+import { createJournalDocField } from "./editor/journal-doc-field";
 import {
   createLineHighlighterExtension,
   pulseHighlightEditorLine,
@@ -189,11 +192,7 @@ import {
   zonedTimeParts,
 } from "./runtime/system-clock";
 import { V2SettingsStore } from "./runtime/v2-settings";
-import {
-  BlockWriteQueue,
-  type JournalPortWriteOutcome,
-  type JournalTextPort,
-} from "./workspace/block-write-queue";
+import { BlockWriteQueue } from "./workspace/block-write-queue";
 import { ObsidianAtomicTextAccess, type AtomicTextAccess } from "./workspace/commit";
 import { resolveDailyNotePath } from "./workspace/daily-notes";
 import { HistoryIndex, type HistoryIndexSnapshot } from "./workspace/history-index";
@@ -217,6 +216,7 @@ import {
   saveMemoryNote,
 } from "./workspace/memory-store";
 import { syncMirrorCardStatus } from "./workspace/mirror-sync";
+import { isPrivateNote } from "./workspace/privacy-filter";
 import type {
   SourceChange,
   SourceChangeListener,
@@ -338,80 +338,6 @@ class ExecutionActivationRejected extends Error {
   override readonly name = "ExecutionActivationRejected";
 }
 
-class ObsidianJournalTextPort implements JournalTextPort {
-  readonly #plugin: Plugin;
-  readonly #editorForPath: (path: string) => { getValue(): string; setValue?(value: string): void } | undefined;
-
-  constructor(
-    plugin: Plugin,
-    editorForPath: (path: string) => { getValue(): string; setValue?(value: string): void } | undefined,
-  ) {
-    this.#plugin = plugin;
-    this.#editorForPath = editorForPath;
-  }
-
-  async read(path: string): Promise<string | undefined> {
-    const editor = this.#editorForPath(path);
-    if (editor) return editor.getValue();
-    const file = this.#plugin.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md") return undefined;
-    return this.#plugin.app.vault.read(file);
-  }
-
-  async write(
-    path: string,
-    expectedBefore: string,
-    nextContent: string,
-  ): Promise<JournalPortWriteOutcome> {
-    const editor = this.#editorForPath(path);
-    if (editor?.setValue) {
-      if (editor.getValue() !== expectedBefore) {
-        return Object.freeze({ ok: false, code: "source-changed" });
-      }
-      editor.setValue(nextContent);
-      return Object.freeze({ ok: true });
-    }
-    const file = this.#plugin.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md") {
-      return Object.freeze({ ok: false, code: "file-missing" });
-    }
-    let conflicted = false;
-    try {
-      await this.#plugin.app.vault.process(file, (live) => {
-        if (live !== expectedBefore) {
-          conflicted = true;
-          return live;
-        }
-        return nextContent;
-      });
-    } catch (error) {
-      return Object.freeze({
-        ok: false,
-        code: "write-failed",
-        detail: error instanceof Error ? error.message : String(error),
-      });
-    }
-    if (conflicted) return Object.freeze({ ok: false, code: "source-changed" });
-    return Object.freeze({ ok: true });
-  }
-
-  async create(path: string, content: string): Promise<JournalPortWriteOutcome> {
-    if (this.#plugin.app.vault.getAbstractFileByPath(path)) {
-      return Object.freeze({ ok: false, code: "source-changed" });
-    }
-    try {
-      await this.#plugin.app.vault.create(path, content);
-      return Object.freeze({ ok: true });
-    } catch (error) {
-      return Object.freeze({
-        ok: false,
-        code: "write-failed",
-        detail: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-}
-
 export default class SpiralDayPlugin extends Plugin {
   #textAccess: ObsidianVaultTextAccess | undefined;
   #atomicAccess: AtomicTextAccess | undefined;
@@ -452,6 +378,7 @@ export default class SpiralDayPlugin extends Plugin {
   #kanbanStateStore: KanbanBoardStateStore | undefined;
   #recordViewStateStore: RecordViewStateStore | undefined;
   #replyWatcher: ManualReplyWatcher | undefined;
+  #lastActiveReplyPath: string | undefined;
   #activeHighlightDispose: (() => void) | undefined;
   #pomodoroState: PomodoroReservationState = createIdlePomodoroState();
   #pomodoroTimer: ReturnType<typeof setInterval> | undefined;
@@ -566,8 +493,18 @@ export default class SpiralDayPlugin extends Plugin {
     });
 
     this.#v2Queue = new BlockWriteQueue();
-    this.#v2Settings = new V2SettingsStore();
-    this.#v2TextPort = new ObsidianJournalTextPort(this, editorResolver.editorForPath);
+    this.#v2Settings = new V2SettingsStore(
+      this.#pluginData.data.v2,
+      async (next) => {
+        if (this.#stopping || !this.#pluginData) return;
+        await this.#pluginData.saveV2Settings(next);
+      },
+    );
+    this.#v2TextPort = new ObsidianJournalTextPort({
+      vault: this.app.vault,
+      isFile: (entry): entry is TFile => entry instanceof TFile,
+      editorForPath: editorResolver.editorForPath,
+    });
     this.#pomodoroState = createIdlePomodoroState();
     this.#hostPort =
       typeof globalThis !== "undefined" && "process" in globalThis
@@ -631,6 +568,7 @@ export default class SpiralDayPlugin extends Plugin {
       }),
     );
     this.#replyWatcher = new ManualReplyWatcher({
+      debounceMs: 800,
       onNewManualReply: async (reply) => {
         if (this.#stopping || !this.#hostPort || !this.#v2Queue || !this.#v2TextPort) return;
         const item: PendingReplyItem = Object.freeze({
@@ -645,11 +583,12 @@ export default class SpiralDayPlugin extends Plugin {
           ...(reply.parentBlockId ? { blockId: reply.parentBlockId } : {}),
           questionLineNumber: reply.questionLineNumber,
         });
-        await sendReplyAndResume(
+        const outcome = await sendReplyAndResume(
           {
             host: this.#hostPort,
             queue: this.#v2Queue,
             textPort: this.#v2TextPort,
+            ...(this.#guardrailEnforcer ? { guardrails: this.#guardrailEnforcer } : {}),
             customAcpByProvider: (provider) =>
               this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
           },
@@ -657,15 +596,31 @@ export default class SpiralDayPlugin extends Plugin {
           reply.answer,
           "send-and-resume",
         );
+        if (!outcome.ok && outcome.error) {
+          new Notice(outcome.error, 5_000);
+        }
       },
     });
     this.registerEvent(
       this.app.workspace.on("editor-change", (editor, info) => {
         if (this.#stopping || !info.file) return;
         const path = info.file.path;
+        this.#lastActiveReplyPath = path;
         const text = editor.getValue();
-        void this.#replyWatcher?.onDocumentChanged(path, text).catch(() => undefined);
+        const cursorLine = typeof editor.getCursor === "function" ? editor.getCursor().line : undefined;
+        void this.#replyWatcher?.onDocumentChanged(path, text, cursorLine).catch(() => undefined);
         this.#triPane?.notifyJournalMutated(path);
+      }),
+    );
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => {
+        if (this.#stopping) return;
+        const currentPath = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+        if (this.#lastActiveReplyPath && this.#lastActiveReplyPath !== currentPath) {
+          const prevPath = this.#lastActiveReplyPath;
+          void this.#replyWatcher?.flushPending(prevPath).catch(() => undefined);
+        }
+        this.#lastActiveReplyPath = currentPath;
       }),
     );
     this.registerEditorSuggest(
@@ -675,12 +630,32 @@ export default class SpiralDayPlugin extends Plugin {
         getCustomAcpProviders: () => this.#v2Settings?.settings.customAcpProviders ?? [],
       }),
     );
+    const sharedJournalDocField = createJournalDocField(
+      () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+    );
+    const replyCursorListener = EditorView.updateListener.of((update) => {
+      if (this.#stopping || !update.selectionSet || update.docChanged) return;
+      const path = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+      if (!path) return;
+      const cursorLine = update.state.doc.lineAt(update.state.selection.main.head).number - 1;
+      void this.#replyWatcher?.onCursorMoved(path, cursorLine).catch(() => undefined);
+    });
     this.registerEditorExtension([
+      sharedJournalDocField,
       createLineHighlighterExtension(),
       createInlineWidgetsExtension({
+        journalDocField: sharedJournalDocField,
         getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
         getActiveSessions: () => this.#agentDeckRuntime?.snapshot.todaySessions ?? [],
         getDispatchJobs: () => this.#acpDispatcher?.jobs ?? [],
+        subscribeExternal: (onChange) => {
+          const unsubDeck = this.#agentDeckRuntime?.subscribe(() => onChange());
+          const unsubDisp = this.#acpDispatcher?.subscribe(() => onChange());
+          return () => {
+            unsubDeck?.();
+            unsubDisp?.();
+          };
+        },
         onDispatchLine: (payload) => this.#openDispatchModalForTask(payload),
         onCancelJob: (jobId) => {
           this.#acpDispatcher?.cancel(jobId);
@@ -692,6 +667,7 @@ export default class SpiralDayPlugin extends Plugin {
           this.#handleSessionDroppedOnLine(path, lineNumber, session, altKey),
       }),
       createFractalKanbanExtension({
+        journalDocField: sharedJournalDocField,
         stateStore: this.#kanbanStateStore,
         getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
         getLocale: () => this.#requireMessages().locale,
@@ -711,6 +687,7 @@ export default class SpiralDayPlugin extends Plugin {
         },
       }),
       createRecordViewsExtension({
+        journalDocField: sharedJournalDocField,
         stateStore: this.#recordViewStateStore,
         getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
         getLocale: () => this.#requireMessages().locale,
@@ -734,6 +711,7 @@ export default class SpiralDayPlugin extends Plugin {
           if (found) await this.#openSessionTarget(found);
         },
       }),
+      replyCursorListener,
     ]);
     this.registerMarkdownPostProcessor(createInlineWidgetsPostProcessor());
     this.registerMarkdownPostProcessor(
@@ -2081,19 +2059,62 @@ export default class SpiralDayPlugin extends Plugin {
     if (!path || !this.#v2Queue || !this.#v2TextPort || !this.#v2Settings || !this.#clock) return;
     const settings = this.#v2Settings.settings;
     const tz = this.#clock.timeZone();
+
+    // Group sessions targeting the same bound task so multi-session `🤖 协作汇总` is emitted cleanly
+    const currentText = await this.#v2TextPort.read(path);
+    const currentDoc = currentText !== undefined ? parseJournalDocument(path, currentText) : this.#v2JournalDoc;
+    const flatTasks: JournalTaskNode[] = [];
+    const walk = (nodes: readonly JournalTaskNode[]): void => {
+      for (const n of nodes) {
+        flatTasks.push(n);
+        if (n.children.length > 0) walk(n.children);
+      }
+    };
+    if (currentDoc) walk(currentDoc.tasks);
+
+    const groups = new Map<string, DeduplicatedSession[]>();
+    const groupKeyFor = (session: DeduplicatedSession): string => {
+      if (session.boundBlockId) return `block:${session.boundBlockId}`;
+      const matched = flatTasks.find(
+        (t) =>
+          t.sessionLinks.some(
+            (link) =>
+              link.sessionId === session.sessionId
+              || link.uri.includes(`/${session.sessionId}`)
+              || link.uri.includes(`session=${session.sessionId}`),
+          ),
+      );
+      if (matched) return `task:${matched.blockId ?? matched.lineNumber}`;
+      return `solo:${session.sessionId}`;
+    };
+    for (const session of sessions) {
+      const key = groupKeyFor(session);
+      const list = groups.get(key) ?? [];
+      list.push(session);
+      groups.set(key, list);
+    }
+
     for (const session of sessions) {
       if (this.#stopping) return;
-      await syncSessionToJournal(this.#v2Queue, this.#v2TextPort, path, session, {
-        verbosity: settings.recordVerbosity,
-        timingWriteStyle: settings.timingWriteStyle,
-        maxInlineReplyChars: settings.maxInlineReplyChars,
-        longReplyFolder: settings.longReplyFolder,
-        unboundInsertHeading: settings.unboundInsertHeading,
-        minutesOfDayFromEpoch: (epochMs) => {
-          const parts = zonedTimeParts(epochMs, tz);
-          return parts.hour * 60 + parts.minute;
+      const group = groups.get(groupKeyFor(session));
+      await syncSessionToJournal(
+        this.#v2Queue,
+        this.#v2TextPort,
+        path,
+        session,
+        {
+          verbosity: settings.recordVerbosity,
+          timingWriteStyle: settings.timingWriteStyle,
+          maxInlineReplyChars: settings.maxInlineReplyChars,
+          longReplyFolder: settings.longReplyFolder,
+          unboundInsertHeading: settings.unboundInsertHeading,
+          minutesOfDayFromEpoch: (epochMs) => {
+            const parts = zonedTimeParts(epochMs, tz);
+            return parts.hour * 60 + parts.minute;
+          },
         },
-      });
+        group && group.length >= 2 ? group : undefined,
+      );
     }
     await this.#refreshV2Journal();
   }
@@ -2179,6 +2200,15 @@ export default class SpiralDayPlugin extends Plugin {
       locale: this.#requireMessages().locale,
       onConfirm: async (confirmed) => {
         if (!this.#acpDispatcher) return;
+        if (confirmed.draftPath && confirmed.promptModified && this.#v2Queue && this.#v2TextPort) {
+          await this.#v2Queue.mutate(this.#v2TextPort, confirmed.draftPath, () =>
+            Object.freeze({
+              ok: true as const,
+              changed: true,
+              markdown: confirmed.prompt,
+            }),
+          );
+        }
         const customAcp = this.#v2Settings?.settings.customAcpProviders.find(
           (c) => c.id === confirmed.provider,
         );
@@ -2190,6 +2220,7 @@ export default class SpiralDayPlugin extends Plugin {
           destination: confirmed.destination,
           prompt: confirmed.prompt,
           ...(confirmed.draftPath ? { draftPath: confirmed.draftPath } : {}),
+          preferRequestPrompt: confirmed.promptModified,
           ...(confirmed.cwd ? { cwd: confirmed.cwd } : {}),
           title: context.taskTitle,
           sourcePath: payload.path,
@@ -2324,6 +2355,7 @@ export default class SpiralDayPlugin extends Plugin {
         host: this.#hostPort,
         queue: this.#v2Queue,
         textPort: this.#v2TextPort,
+        ...(this.#guardrailEnforcer ? { guardrails: this.#guardrailEnforcer } : {}),
         customAcpByProvider: (provider) =>
           this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
       },
@@ -2431,6 +2463,7 @@ export default class SpiralDayPlugin extends Plugin {
     if (!lookup.listNotesInFolder) return Object.freeze([]);
     const files = await lookup.listNotesInFolder(folder);
     const parsed = files
+      .filter((f) => !isPrivateNote(f.path, f.content))
       .map((f) => parseMemoryNoteMarkdown(f.path, f.content))
       .filter((m): m is MemoryEntry => m !== undefined);
     return Object.freeze(parsed);
@@ -2594,6 +2627,7 @@ export default class SpiralDayPlugin extends Plugin {
     this.#triPane = undefined;
     this.#replyWatcher?.dispose();
     this.#replyWatcher = undefined;
+    this.#lastActiveReplyPath = undefined;
     this.#squadOrchestrator?.dispose();
     this.#squadOrchestrator = undefined;
     this.#acpDispatcher?.dispose();

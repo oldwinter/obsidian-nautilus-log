@@ -61,8 +61,25 @@ final class MenubarStateStore: ObservableObject {
     }
 
     func openDeepLink(_ raw: String) {
-        guard let url = URL(string: raw) else { return }
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "obsidian",
+              url.host?.lowercased() == "spiral-day" else {
+            return
+        }
         NSWorkspace.shared.open(url)
+    }
+
+    func actionDeepLink(_ action: String) -> String {
+        var components = URLComponents()
+        components.scheme = "obsidian"
+        components.host = "spiral-day"
+        var items: [URLQueryItem] = []
+        if let vault = state?.vaultName, !vault.isEmpty {
+            items.append(URLQueryItem(name: "vault", value: vault))
+        }
+        items.append(URLQueryItem(name: "action", value: action))
+        components.queryItems = items
+        return components.string ?? "obsidian://spiral-day?action=\(action)"
     }
 }
 
@@ -118,8 +135,8 @@ struct MenubarPopoverView: View {
 
             Divider()
             HStack {
-                Button("打开面板") { store.openDeepLink("obsidian://spiral-day?action=open-deck") }
-                Button("重新扫描") { store.openDeepLink("obsidian://spiral-day?action=rescan") }
+                Button("打开面板") { store.openDeepLink(store.actionDeepLink("open-deck")) }
+                Button("重新扫描") { store.openDeepLink(store.actionDeepLink("rescan")) }
                 Spacer()
                 Button("隐藏") { onHide() }
             }

@@ -1,3 +1,4 @@
+import { redactText } from "../../../core/redactor";
 import type { AgentProviderId, SessionStatus, TokenUsage } from "../../../core/v2-types";
 import type { LocalHostPort } from "../../host/host-port";
 import type {
@@ -11,6 +12,73 @@ import type {
 } from "../collector-types";
 import { readAllJsonlRecordsIncremental } from "../jsonl-cursor";
 import { readSqliteRowsSafe, type SqliteCandidateQuery } from "../sqlite-reader";
+
+const MAX_TOOL_SUMMARY_CHARS = 240;
+
+/**
+ * Extracts a bounded, secret-redacted command/path summary from a tool call's
+ * structured `input` object or JSON-encoded `arguments` string (`P1-1`).
+ */
+export function summarizeToolInput(input: unknown): string | undefined {
+  if (input === undefined || input === null) return undefined;
+
+  let normalized: unknown = input;
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        normalized = JSON.parse(trimmed) as unknown;
+      } catch {
+        return redactText(trimmed).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+      }
+    } else {
+      return redactText(trimmed).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+    }
+  }
+
+  const rec = asRecord(normalized);
+  if (!rec) {
+    const fallback = typeof normalized === "string" ? normalized : JSON.stringify(normalized);
+    if (!fallback) return undefined;
+    return redactText(fallback).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+  }
+
+  const commandField =
+    asString(rec.command)
+    ?? asString(rec.cmd)
+    ?? asString(rec.script)
+    ?? asString(rec.code);
+  if (commandField) {
+    return redactText(commandField).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+  }
+
+  const pathKeys = [
+    "file_path",
+    "filePath",
+    "target_file",
+    "targetFile",
+    "path",
+    "TargetFile",
+    "AbsolutePath",
+    "source",
+    "src",
+    "destination",
+    "dest",
+    "url",
+    "uri",
+    "pattern",
+    "query",
+  ] as const;
+  const parts: string[] = [];
+  for (const key of pathKeys) {
+    const val = asString(rec[key]);
+    if (val && !parts.includes(val)) parts.push(val);
+  }
+  const raw = parts.length > 0 ? parts.join(" ") : JSON.stringify(rec);
+  if (!raw || raw === "{}") return undefined;
+  return redactText(raw).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+}
 
 const RUNNING_THRESHOLD_MS = 3 * 60_000;
 
@@ -284,9 +352,13 @@ export function buildSessionFromTranscriptRecords(
     // Extract tool calls
     const toolName = asString(record.tool) ?? asString(record.toolName) ?? asString(record.tool_name);
     if (toolName) {
+      const explicitSummary = asString(record.toolSummary);
+      const summary = explicitSummary
+        ? redactText(explicitSummary).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS)
+        : summarizeToolInput(record.toolInput ?? record.arguments ?? record.input);
       const tc: CollectedToolCall = Object.freeze({
         name: toolName,
-        ...(asString(record.toolSummary) ? { summary: asString(record.toolSummary)! } : {}),
+        ...(summary ? { summary } : {}),
         ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
         ...(record.isError === true || record.failed === true ? { failed: true } : {}),
       });
@@ -297,8 +369,10 @@ export function buildSessionFromTranscriptRecords(
       for (const block of msgObj.content) {
         const b = asRecord(block);
         if (b?.type === "tool_use" && asString(b.name)) {
+          const summary = summarizeToolInput(b.input);
           const tc: CollectedToolCall = Object.freeze({
             name: asString(b.name)!,
+            ...(summary ? { summary } : {}),
             ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
           });
           allToolCalls.push(tc);

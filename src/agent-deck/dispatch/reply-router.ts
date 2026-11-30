@@ -15,7 +15,8 @@ import {
   type JournalTextPort,
 } from "../../workspace/block-write-queue";
 import type { LocalHostPort } from "../host/host-port";
-import type { DispatchInvocationSpec } from "./acp-dispatcher";
+import { buildSshInvocation } from "../host/ssh-command";
+import type { DispatchInvocationSpec, GuardrailCheckPort } from "./acp-dispatcher";
 
 export interface PendingReplyItem {
   readonly id: string;
@@ -38,6 +39,7 @@ export interface ReplyRouterDependencies {
   readonly host: LocalHostPort;
   readonly queue: BlockWriteQueue;
   readonly textPort: JournalTextPort;
+  readonly guardrails?: GuardrailCheckPort;
   readonly customAcpByProvider?: (provider: AgentProviderId) => CustomAcpProviderEntry | undefined;
 }
 
@@ -338,9 +340,10 @@ export function buildAgentResumeInvocation(
   if (provider.startsWith("acp:") && customAcp?.command) {
     const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", answerText];
     if (customAcp.sshHost) {
+      const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, args);
       return Object.freeze({
-        command: "ssh",
-        args: Object.freeze([customAcp.sshHost, customAcp.command, ...args]),
+        command: sshInv.command,
+        args: sshInv.args,
         ...(cwd ? { cwd } : {}),
       });
     }
@@ -453,13 +456,45 @@ export async function sendReplyAndResume(
     });
   }
 
-  const inv = buildAgentResumeInvocation(
-    item.provider,
-    item.sessionId,
-    trimmed,
-    item.cwd,
-    deps.customAcpByProvider?.(item.provider),
-  );
+  let inv: DispatchInvocationSpec;
+  try {
+    inv = buildAgentResumeInvocation(
+      item.provider,
+      item.sessionId,
+      trimmed,
+      item.cwd,
+      deps.customAcpByProvider?.(item.provider),
+    );
+  } catch (error) {
+    return Object.freeze({
+      ok: false,
+      mode,
+      wroteJournal,
+      resumedAgent: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  if (deps.guardrails) {
+    const check = await deps.guardrails.evaluateDispatch({
+      provider: item.provider,
+      command: inv.command,
+      args: inv.args,
+      ...(inv.cwd ? { cwd: inv.cwd } : {}),
+      permissionMode: "manual",
+      prompt: trimmed,
+    });
+    if (!check.allowed) {
+      return Object.freeze({
+        ok: false,
+        mode,
+        wroteJournal,
+        resumedAgent: false,
+        error: check.reason ?? "Blocked by security allowlist guardrail.",
+      });
+    }
+  }
+
   const spawn = await deps.host.spawnLocal(inv.command, inv.args, {
     ...(inv.cwd ? { cwd: inv.cwd } : {}),
     timeoutMs: 60_000,

@@ -268,8 +268,11 @@ test("Prompt draft materialization, AcpDispatcher (honors edited draft, guardrai
     },
   });
   assert.equal(sshSpec.command, "ssh");
-  assert.equal(sshSpec.args[0], "dev@builder");
-  assert.equal(sshSpec.args[1], "kiro-cli");
+  assert.deepEqual(sshSpec.args.slice(0, 4), ["-o", "BatchMode=yes", "--", "dev@builder"]);
+  assert.equal(
+    sshSpec.args[4],
+    "'kiro-cli' '--non-interactive' '--mode' 'accept-edits' '--prompt' 'Run audit; rm -rf /'",
+  );
 
   // DispatchModal UI renders destination, 4 work modes, draft banner, privacy banner, and submits choices
   const fakeDoc = new FakeDocument();

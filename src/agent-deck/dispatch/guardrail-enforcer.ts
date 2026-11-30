@@ -16,7 +16,8 @@ export interface GuardrailEnforcerOptions {
  * Live ACP Pre-Dispatch Guardrail Enforcer (`M16`), implementing Wave 3's `GuardrailCheckPort`.
  * - Loads & caches frontmatter `allowlist` rules (`path:<glob>`, `cmd:<pattern>`) from `Agent Deck/安全审计.md`.
  * - Recomputes cache on demand via `recomputeAllowlistCache()` (wired to command `重算 ACP 护栏缓存`).
- * - Blocks unallowlisted high-risk commands/prompts before `AcpDispatcher` ever spawns a local CLI!
+ * - Evaluates CLI invocation and prompt strictly without letting unrelated `path:` substrings or
+ *   compound shell chains (`&&`, `||`, `;`, `|`, `$(...)`, newlines) bypass high-risk blocks.
  */
 export class AcpGuardrailEnforcer implements GuardrailCheckPort {
   readonly #options: GuardrailEnforcerOptions;
@@ -64,24 +65,39 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
       await this.recomputeAllowlistCache();
     }
 
-    const commandLine = `${request.command} ${request.args.join(" ")}`.trim();
-    const inspectedText = `${commandLine}\n${request.prompt}`;
-    const classified = classifyToolInvocationRisk("dispatch", inspectedText, request.cwd);
+    // Evaluate non-prompt CLI arguments and prompt text independently so prompt text
+    // cannot piggyback on unrelated command prefixes or `cwd` paths.
+    const nonPromptArgs = request.args.filter((arg) => arg !== request.prompt);
+    const commandOnly = `${request.command} ${nonPromptArgs.join(" ")}`.trim();
+    const promptOnly = request.prompt.trim();
 
-    if (classified.isBenignBuildNoise || classified.matches.length === 0) {
+    const cmdClassified = classifyToolInvocationRisk("dispatch", commandOnly, request.cwd);
+    const promptClassified = classifyToolInvocationRisk("dispatch", promptOnly, request.cwd);
+
+    const cmdHighRisks = cmdClassified.matches.filter((m) => m.severity === "high");
+    const promptHighRisks = promptClassified.matches.filter((m) => m.severity === "high");
+
+    if (cmdHighRisks.length === 0 && promptHighRisks.length === 0) {
       return Object.freeze({ allowed: true });
     }
 
-    const highRisks = classified.matches.filter((m) => m.severity === "high");
-    if (highRisks.length === 0) {
+    const cmdPermitted =
+      cmdHighRisks.length === 0
+      || matchesAllowlist(this.#cachedRules, commandOnly, cmdClassified.riskyPaths, request.cwd);
+
+    const promptPermitted =
+      promptHighRisks.length === 0
+      || matchesAllowlist(this.#cachedRules, promptOnly, promptClassified.riskyPaths, request.cwd);
+
+    if (cmdPermitted && promptPermitted) {
       return Object.freeze({ allowed: true });
     }
 
-    if (matchesAllowlist(this.#cachedRules, inspectedText, classified.extractedPath ?? request.cwd)) {
-      return Object.freeze({ allowed: true });
-    }
-
-    const categories = [...new Set(highRisks.map((r) => r.category))].join(" / ");
+    const blockedCategories = [
+      ...(!cmdPermitted ? cmdHighRisks : []),
+      ...(!promptPermitted ? promptHighRisks : []),
+    ].map((r) => r.category);
+    const categories = [...new Set(blockedCategories)].join(" / ");
     return Object.freeze({
       allowed: false,
       reason: `ACP 安全护栏拦截：检测到未在白名单放行的高危操作（${categories}）。请检查指令或在安全审计笔记 frontmatter allowlist 中显式放行。`,

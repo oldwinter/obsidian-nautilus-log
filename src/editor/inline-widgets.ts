@@ -1,5 +1,5 @@
-import type { Extension } from "@codemirror/state";
-import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
 import type { MarkdownPostProcessor } from "obsidian";
 import {
   decodeSessionDragPayload,
@@ -14,8 +14,15 @@ import type { DeduplicatedSession } from "../core/dedup";
 import { parseV2ListLine } from "../core/grammar-v2";
 import { computeTokenCylinders, formatMetricTokens } from "../core/metrics";
 import { V2_STATUS_META } from "../core/task-state";
-import type { JournalTaskNode, TaskPriority, V2TaskStatus } from "../core/v2-types";
+import type { JournalDocument, JournalTaskNode, TaskPriority, V2TaskStatus } from "../core/v2-types";
 import { parseJournalDocument } from "../workspace/journal-parser";
+import {
+  createJournalDocField,
+  refreshJournalWidgetsEffect,
+  setJournalPathEffect,
+} from "./journal-doc-field";
+
+export const refreshInlineWidgetsEffect = StateEffect.define<void>();
 
 export interface InlineProgressStripModel {
   readonly lineNumber: number;
@@ -82,6 +89,7 @@ export interface CollectInlineDecorationsOptions {
   readonly activeSessions?: readonly DeduplicatedSession[];
   readonly dispatchJobs?: readonly DispatchJobRecord[];
   readonly activeCursorLine?: number;
+  readonly parsedDoc?: JournalDocument;
 }
 
 /**
@@ -95,7 +103,7 @@ export function collectInlineDecorationsModel(
   markdown: string,
   options: CollectInlineDecorationsOptions = {},
 ): readonly InlineLineDecorationModel[] {
-  const doc = parseJournalDocument(path, markdown);
+  const doc = options.parsedDoc ?? parseJournalDocument(path, markdown);
   const lines = markdown.split(/\r?\n/);
   const sessions = options.activeSessions ?? [];
   const jobs = options.dispatchJobs ?? [];
@@ -263,6 +271,8 @@ export interface InlineWidgetsExtensionDependencies {
     session: SessionDragPayload,
     altKey: boolean,
   ) => void | Promise<void>;
+  readonly journalDocField?: StateField<JournalDocument>;
+  readonly subscribeExternal?: (onChange: () => void) => () => void;
 }
 
 class StatusBadgeWidget extends WidgetType {
@@ -420,22 +430,27 @@ class ProgressStripWidget extends WidgetType {
  * draggable `➤` dispatch handles, live ASCII progress strips, and Deck-to-Editor session drops.
  */
 export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDependencies): Extension {
-  const buildDecorations = (view: EditorView): DecorationSet => {
-    const path = deps.getActiveFilePath() ?? "";
-    const text = view.state.doc.toString();
-    const cursorPos = view.state.selection.main.head;
-    const activeCursorLine = view.state.doc.lineAt(cursorPos).number - 1;
+  const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
+  const docField = deps.journalDocField ?? ownDocField!;
+
+  const buildDecorations = (state: EditorState): DecorationSet => {
+    const parsedDoc = state.field(docField, false);
+    const path = parsedDoc?.path ?? deps.getActiveFilePath() ?? "";
+    const text = state.doc.toString();
+    const cursorPos = state.selection.main.head;
+    const activeCursorLine = state.doc.lineAt(cursorPos).number - 1;
     const models = collectInlineDecorationsModel(path, text, {
       activeSessions: deps.getActiveSessions(),
       dispatchJobs: deps.getDispatchJobs(),
       activeCursorLine,
+      ...(parsedDoc ? { parsedDoc } : {}),
     });
 
     const widgets: Array<{ from: number; dec: Decoration }> = [];
     for (const item of models) {
       const oneBased = item.lineNumber + 1;
-      if (oneBased < 1 || oneBased > view.state.doc.lines) continue;
-      const line = view.state.doc.line(oneBased);
+      if (oneBased < 1 || oneBased > state.doc.lines) continue;
+      const line = state.doc.line(oneBased);
 
       if (item.status && item.statusTone && item.statusIcon) {
         widgets.push({
@@ -479,20 +494,60 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
     return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
   };
 
-  const plugin = ViewPlugin.fromClass(
-    class {
-      decorations: DecorationSet;
-      constructor(view: EditorView) {
-        this.decorations = buildDecorations(view);
+  const decorationField = StateField.define<DecorationSet>({
+    create(state) {
+      return buildDecorations(state);
+    },
+    update(decorations, tr) {
+      const needsEffectRefresh = tr.effects.some(
+        (effect) =>
+          effect.is(refreshInlineWidgetsEffect)
+          || effect.is(refreshJournalWidgetsEffect)
+          || effect.is(setJournalPathEffect),
+      );
+      if (tr.docChanged || needsEffectRefresh) {
+        return buildDecorations(tr.state);
       }
-      update(update: ViewUpdate): void {
-        if (update.docChanged || update.selectionSet || update.viewportChanged) {
-          this.decorations = buildDecorations(update.view);
+      if (tr.selection) {
+        const prevLine = tr.startState.doc.lineAt(tr.startState.selection.main.head).number;
+        const nextLine = tr.state.doc.lineAt(tr.state.selection.main.head).number;
+        if (prevLine !== nextLine) {
+          return buildDecorations(tr.state);
         }
       }
+      return decorations;
     },
-    { decorations: (value) => value.decorations },
-  );
+    provide: (field) => EditorView.decorations.from(field),
+  });
+
+  const externalBridge = deps.subscribeExternal
+    ? [
+        ViewPlugin.fromClass(
+          class {
+            readonly #unsub: () => void;
+            #destroyed = false;
+            constructor(view: EditorView) {
+              this.#unsub = deps.subscribeExternal!(() => {
+                if (this.#destroyed) return;
+                try {
+                  view.dispatch({ effects: refreshInlineWidgetsEffect.of(undefined) });
+                } catch {
+                  queueMicrotask(() => {
+                    if (!this.#destroyed) {
+                      view.dispatch({ effects: refreshInlineWidgetsEffect.of(undefined) });
+                    }
+                  });
+                }
+              });
+            }
+            destroy(): void {
+              this.#destroyed = true;
+              this.#unsub();
+            }
+          },
+        ),
+      ]
+    : [];
 
   const dropHandler = EditorView.domEventHandlers({
     dragover(event) {
@@ -517,7 +572,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
     },
   });
 
-  return [plugin, dropHandler];
+  return [...(ownDocField ? [ownDocField] : []), decorationField, ...externalBridge, dropHandler];
 }
 
 /**

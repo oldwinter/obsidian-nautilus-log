@@ -96,7 +96,8 @@ export function insertOrUpdateTimingInMarkdown(
     });
   }
 
-  // `child-block`: determine child indent & insert after any consecutive existing `⏱` children
+  // `child-block`: determine child indent, update existing same-start `⏱` line in place,
+  // or insert after any consecutive existing `⏱` children
   const parentWs = /^([ \t]*)/.exec(targetLine)![1]!;
   let childIndentPrefix = `${parentWs}  `;
   let insertAt = located.lineNumber + 1;
@@ -107,9 +108,21 @@ export function insertOrUpdateTimingInMarkdown(
     const candidateWs = /^([ \t]*)/.exec(candidate)![1]!;
     if (indentationWidth(candidateWs) <= parsed.indent) break;
     if (i === located.lineNumber + 1) childIndentPrefix = candidateWs;
-    if (parseTimingChild(candidate, i)) {
-      insertAt = i + 1;
+    const existingTiming = parseTimingChild(candidate, i);
+    if (existingTiming) {
       childIndentPrefix = candidateWs;
+      if (existingTiming.startMinutes === startMinutes) {
+        const updatedLine = `${candidateWs}${timingLine.trim()}`;
+        const changed = updatedLine !== candidate;
+        if (changed) lines[i] = updatedLine;
+        return Object.freeze({
+          ok: true,
+          changed,
+          markdown: changed ? lines.join(eol) : markdown,
+          meta: Object.freeze({ lineNumber: located.lineNumber, relocated: located.relocated }),
+        });
+      }
+      insertAt = i + 1;
     } else {
       break;
     }
@@ -347,22 +360,36 @@ export async function applyArchiveCompletedAiTasks(
     });
   }
 
-  return queue.enqueue(sourcePath, async () => {
-    const sourceText = await port.read(sourcePath);
-    if (sourceText === undefined) {
-      return Object.freeze({ ok: false, code: "file-missing" as const });
-    }
-    const sourceHash = computeContentHash(sourceText);
+  // Acquire both file locks in deterministic lexicographical order to prevent AB/BA deadlocks
+  const [firstPath, secondPath] =
+    sourcePath.localeCompare(archivePath) < 0
+      ? [sourcePath, archivePath]
+      : [archivePath, sourcePath];
 
-    const archiveOutcome = await queue.enqueue<
-      | Readonly<{ ok: true; result: ArchiveCompletedAiTasksResult }>
-      | Readonly<{ ok: false; code: "file-missing" | "source-changed" | "write-failed"; detail?: string }>
-    >(archivePath, async () => {
-      const existingArchive = await port.read(archivePath);
-      const computed = archiveCompletedAiTasks(sourceText, dateKey, existingArchive ?? "");
-      if (computed.archivedCount === 0 && computed.nextSourceMarkdown === sourceText) {
-        return Object.freeze({ ok: true as const, result: computed });
+  return queue.enqueue(firstPath, () =>
+    queue.enqueue(secondPath, async () => {
+      const sourceText = await port.read(sourcePath);
+      if (sourceText === undefined) {
+        return Object.freeze({ ok: false, code: "file-missing" as const });
       }
+      const sourceHash = computeContentHash(sourceText);
+
+      const existingArchive = await port.read(archivePath);
+      const computed: ArchiveCompletedAiTasksResult = archiveCompletedAiTasks(
+        sourceText,
+        dateKey,
+        existingArchive ?? "",
+      );
+      if (computed.archivedCount === 0 && computed.nextSourceMarkdown === sourceText) {
+        return Object.freeze({
+          ok: true,
+          archivedCount: 0,
+          totalMinutes: 0,
+          totalTokens: 0,
+          archivedBlockIds: Object.freeze([]),
+        });
+      }
+
       if (computed.archivedCount > 0) {
         if (existingArchive === undefined) {
           if (!port.create) {
@@ -379,40 +406,26 @@ export async function applyArchiveCompletedAiTasks(
           if (!written.ok) return written;
         }
       }
-      return Object.freeze({ ok: true as const, result: computed });
-    });
 
-    if (!archiveOutcome.ok) return archiveOutcome;
-    const { result } = archiveOutcome;
+      const latestSource = await port.read(sourcePath);
+      if (latestSource === undefined) {
+        return Object.freeze({ ok: false, code: "file-missing" as const });
+      }
+      if (computeContentHash(latestSource) !== sourceHash) {
+        return Object.freeze({ ok: false, code: "source-changed" as const });
+      }
+      if (computed.nextSourceMarkdown !== latestSource) {
+        const stripOutcome = await port.write(sourcePath, latestSource, computed.nextSourceMarkdown);
+        if (!stripOutcome.ok) return stripOutcome;
+      }
 
-    if (result.archivedCount === 0 && result.nextSourceMarkdown === sourceText) {
       return Object.freeze({
         ok: true,
-        archivedCount: 0,
-        totalMinutes: 0,
-        totalTokens: 0,
-        archivedBlockIds: Object.freeze([]),
+        archivedCount: computed.archivedCount,
+        totalMinutes: computed.totalMinutes,
+        totalTokens: computed.totalTokens,
+        archivedBlockIds: computed.archivedBlockIds,
       });
-    }
-
-    const latestSource = await port.read(sourcePath);
-    if (latestSource === undefined) {
-      return Object.freeze({ ok: false, code: "file-missing" as const });
-    }
-    if (computeContentHash(latestSource) !== sourceHash) {
-      return Object.freeze({ ok: false, code: "source-changed" as const });
-    }
-    if (result.nextSourceMarkdown !== latestSource) {
-      const stripOutcome = await port.write(sourcePath, latestSource, result.nextSourceMarkdown);
-      if (!stripOutcome.ok) return stripOutcome;
-    }
-
-    return Object.freeze({
-      ok: true,
-      archivedCount: result.archivedCount,
-      totalMinutes: result.totalMinutes,
-      totalTokens: result.totalTokens,
-      archivedBlockIds: result.archivedBlockIds,
-    });
-  });
+    }),
+  );
 }

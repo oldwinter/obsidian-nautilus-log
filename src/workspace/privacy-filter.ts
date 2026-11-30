@@ -21,38 +21,130 @@ export interface PrivacyFilterResult {
   readonly skippedPaths: readonly string[];
 }
 
-const PRIVATE_FRONTMATTER_RE = /^[ \t]*private[ \t]*:[ \t]*true[ \t]*$/im;
-const PRIVATE_TAG_RE = /(?:^|[\s,(（])#private(?=$|[\s,.)），。；;])/i;
+const PRIVATE_FRONTMATTER_RE = /^[ \t]*private[ \t]*:[ \t]*true(?=[ \t]*(?:#.*)?$)/im;
+const PRIVATE_TAG_VALUE_RE = /^#?private(?:\/.+)?$/i;
+const PRIVATE_TAG_RE = /(?:^|[\s,(（])#private(?:\/[^\s,.)），。；;]+)?(?=$|[\s,.)），。；;])/i;
 const PRIVATE_BLOCK_MARKER_RE = /<!--\s*(?:private|spiral-day:private|encrypted)\s*-->|%%[ \t]*private[ \t]*%%/i;
 const AI_CHILD_MARKER_RE =
-  /^[ \t]*[-+*][ \t]+(?:🔗|❓|✍️|⬆️|🤖|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,2}[ \t])/;
+  /^[ \t]*[-+*][ \t]+(?:🔗|❓|✍️|⬆️|🤖|⏱|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,2}[ \t])/;
 
-function extractFrontmatter(content: string): string {
+function extractFrontmatter(content: string): { readonly frontmatter: string; readonly bodyStartLine: number } {
   const lines = content.split(/\r?\n/);
-  if (lines[0]?.replace(/^\uFEFF/, "") !== "---") return "";
+  if (lines[0]?.replace(/^\uFEFF/, "") !== "---") {
+    return { frontmatter: "", bodyStartLine: 0 };
+  }
   for (let i = 1; i < lines.length; i += 1) {
     if (lines[i] === "---" || lines[i] === "...") {
-      return lines.slice(1, i).join("\n");
+      return { frontmatter: lines.slice(1, i).join("\n"), bodyStartLine: i + 1 };
     }
   }
-  return "";
+  return { frontmatter: "", bodyStartLine: 0 };
 }
+
+function inlineYamlTagsHasPrivate(rawValue: string): boolean {
+  const withoutComment = rawValue.replace(/[ \t]+#.*$/, "").trim();
+  if (!withoutComment) return false;
+  const inner =
+    withoutComment.startsWith("[") && withoutComment.endsWith("]")
+      ? withoutComment.slice(1, -1)
+      : withoutComment;
+  return inner
+    .split(",")
+    .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
+    .some((token) => PRIVATE_TAG_VALUE_RE.test(token));
+}
+
+function hasPrivateFrontmatterTag(frontmatter: string): boolean {
+  if (!frontmatter) return false;
+  if (PRIVATE_FRONTMATTER_RE.test(frontmatter)) return true;
+
+  const lines = frontmatter.split(/\r?\n/);
+  let inTagsList = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!inTagsList) {
+      const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+      if (inlineMatch) {
+        const rest = (inlineMatch[1] ?? "").trim();
+        if (rest === "" || rest.startsWith("#")) {
+          inTagsList = true;
+        } else if (inlineYamlTagsHasPrivate(rest)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (/^[ \t]+-[ \t]+/.test(line)) {
+      const item = trimmed
+        .replace(/^-[ \t]+/, "")
+        .replace(/[ \t]+#.*$/, "")
+        .replace(/^["']|["']$/g, "")
+        .trim();
+      if (PRIVATE_TAG_VALUE_RE.test(item)) return true;
+    } else if (trimmed.length > 0 && !trimmed.startsWith("#")) {
+      inTagsList = false;
+      const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+      if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return true;
+    }
+  }
+  return false;
+}
+
+const GLOBSTAR_SLASH_TOKEN = "\u0000GLOBSTAR_SLASH\u0000";
+const GLOBSTAR_TOKEN = "\u0000GLOBSTAR\u0000";
 
 function globToRegExp(glob: string): RegExp {
   const escaped = glob
     .trim()
     .replaceAll("\\", "/")
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replaceAll("**/", "(?:.*/)?")
-    .replaceAll("**", ".*")
+    .replaceAll("**/", GLOBSTAR_SLASH_TOKEN)
+    .replaceAll("**", GLOBSTAR_TOKEN)
     .replaceAll("*", "[^/]*")
-    .replaceAll("?", ".");
+    .replaceAll("?", ".")
+    .replaceAll(GLOBSTAR_SLASH_TOKEN, "(?:.*/)?")
+    .replaceAll(GLOBSTAR_TOKEN, ".*");
   return new RegExp(`^${escaped}$`, "i");
 }
 
 function matchesAnyGlob(notePath: string, globs: readonly string[]): boolean {
   const normalized = notePath.replaceAll("\\", "/").replace(/^\/+/, "");
   return globs.some((g) => g.trim().length > 0 && globToRegExp(g).test(normalized));
+}
+
+/**
+ * Computes closed fenced-code-block line ranges starting from `startLine`.
+ * Unclosed fences are intentionally NOT treated as code fences so an unclosed
+ * triple-backtick can never hide `#private` tags later in the note.
+ */
+function findClosedFenceLineRanges(lines: readonly string[], startLine: number): readonly Readonly<[number, number]>[] {
+  const ranges: Array<readonly [number, number]> = [];
+  for (let i = startLine; i < lines.length; i += 1) {
+    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i]!);
+    if (!openMatch) continue;
+    const fenceChar = openMatch[1]![0]!;
+    const fenceLen = openMatch[1]!.length;
+    let closeLine = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[j]!);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        closeLine = j;
+        break;
+      }
+    }
+    if (closeLine >= 0) {
+      ranges.push([i, closeLine]);
+      i = closeLine;
+    }
+  }
+  return ranges;
+}
+
+function isLineInRanges(lineIndex: number, ranges: readonly Readonly<[number, number]>[]): boolean {
+  for (const [start, end] of ranges) {
+    if (lineIndex >= start && lineIndex <= end) return true;
+  }
+  return false;
 }
 
 /**
@@ -64,34 +156,23 @@ export function isPrivateNote(
   excludeGlobs: readonly string[] = [],
 ): boolean {
   if (matchesAnyGlob(notePath, excludeGlobs)) return true;
-  const fm = extractFrontmatter(content);
-  if (fm && PRIVATE_FRONTMATTER_RE.test(fm)) return true;
+  const { frontmatter, bodyStartLine } = extractFrontmatter(content);
+  if (hasPrivateFrontmatterTag(frontmatter)) return true;
   if (PRIVATE_BLOCK_MARKER_RE.test(content)) return true;
 
-  // Scan body outside code fences for `#private`
+  // Scan body outside CLOSED code fences for `#private` / `#private/*`
   const lines = content.split(/\r?\n/);
-  let inFence = false;
-  let fenceChar = "";
-  for (const line of lines) {
-    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      if (!inFence) {
-        inFence = true;
-        fenceChar = fence[1]![0]!;
-      } else if (fence[1]![0] === fenceChar) {
-        inFence = false;
-        fenceChar = "";
-      }
-      continue;
-    }
-    if (inFence) continue;
-    if (PRIVATE_TAG_RE.test(line)) return true;
+  const closedFences = findClosedFenceLineRanges(lines, bodyStartLine);
+  for (let i = bodyStartLine; i < lines.length; i += 1) {
+    if (isLineInRanges(i, closedFences)) continue;
+    const withoutInlineCode = lines[i]!.replace(/`[^`]*`/g, " ");
+    if (PRIVATE_TAG_RE.test(withoutInlineCode)) return true;
   }
   return false;
 }
 
 /**
- * Strips AI auto-logged child subtrees (`🔗`, `①`, `🤖`, `❓`, `✍️`, `⬆️`) from human context notes
+ * Strips AI auto-logged child subtrees (`🔗`, `①`, `🤖`, `❓`, `✍️`, `⬆️`, `⏱`) from human context notes
  * so dispatched prompts contain clean human intent without stale AI log echo.
  */
 export function stripAiAutoLogSubtrees(content: string): string {
@@ -114,8 +195,6 @@ export function stripAiAutoLogSubtrees(content: string): string {
       skipIndent = indent;
       continue;
     }
-    // Also skip tasks solely created as auto-logged mirror/archive summaries if requested?
-    // Keep human tasks intact, stripping only AI auto-log child records.
     const parsed = parseV2ListLine(line);
     if (parsed && parsed.indent > 0 && line.includes("agent-deck://")) {
       skipIndent = indent;

@@ -1,5 +1,5 @@
-import type { Extension } from "@codemirror/state";
-import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
 import type { MarkdownPostProcessor } from "obsidian";
 import { indentationWidth, parseV2ListLine } from "../core/grammar-v2";
 import { V2_STATUS_META } from "../core/task-state";
@@ -25,6 +25,13 @@ import {
 } from "../workspace/block-write-queue";
 import { parseJournalDocument } from "../workspace/journal-parser";
 import type { ResolvedMirrorCard } from "../workspace/mirror-sync";
+import {
+  createJournalDocField,
+  refreshJournalWidgetsEffect,
+  setJournalPathEffect,
+} from "./journal-doc-field";
+
+export const refreshFractalKanbanEffect = StateEffect.define<void>();
 
 export const kanbanNamespace = defineLocaleNamespace("kanban", enKanban, zhCNKanban);
 export type KanbanMessages = Messages<{ readonly kanban: KanbanCatalog }>;
@@ -603,6 +610,7 @@ export interface FractalKanbanExtensionDependencies {
   ) => void | Promise<void>;
   readonly onOpenWorkbench?: (parentNode: JournalTaskNode) => void | Promise<void>;
   readonly onJumpToCard?: (card: KanbanCardModel) => void | Promise<void>;
+  readonly journalDocField?: StateField<JournalDocument>;
 }
 
 class FractalKanbanWidget extends WidgetType {
@@ -625,17 +633,21 @@ class FractalKanbanWidget extends WidgetType {
 }
 
 export function createFractalKanbanExtension(deps: FractalKanbanExtensionDependencies): Extension {
-  const buildDecorations = (view: EditorView): DecorationSet => {
-    const path = deps.getActiveFilePath() ?? "";
-    const markdown = view.state.doc.toString();
-    const journalDoc = parseJournalDocument(path, markdown);
+  const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
+  const docField = deps.journalDocField ?? ownDocField!;
+
+  const buildDecorations = (state: EditorState): DecorationSet => {
+    const journalDoc =
+      state.field(docField, false)
+      ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
+    const path = journalDoc.path;
     const parents = extractKanbanParentNodes(journalDoc);
     const widgets: Array<{ from: number; dec: Decoration }> = [];
 
     for (const parentNode of parents) {
       const oneBased = parentNode.lineNumber + 1;
-      if (oneBased < 1 || oneBased > view.state.doc.lines) continue;
-      const line = view.state.doc.line(oneBased);
+      if (oneBased < 1 || oneBased > state.doc.lines) continue;
+      const line = state.doc.line(oneBased);
       const key = KanbanBoardStateStore.keyFor(path, parentNode);
       const st = deps.stateStore.get(key);
       const mirrors = deps.getResolvedMirrors?.(parentNode) ?? [];
@@ -667,25 +679,50 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
     return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
   };
 
-  return ViewPlugin.fromClass(
+  const decorationField = StateField.define<DecorationSet>({
+    create(state) {
+      return buildDecorations(state);
+    },
+    update(decorations, tr) {
+      const shouldRefresh =
+        tr.docChanged
+        || tr.effects.some(
+          (effect) =>
+            effect.is(refreshFractalKanbanEffect)
+            || effect.is(refreshJournalWidgetsEffect)
+            || effect.is(setJournalPathEffect),
+        );
+      return shouldRefresh ? buildDecorations(tr.state) : decorations;
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
+
+  const storeBridge = ViewPlugin.fromClass(
     class {
-      decorations: DecorationSet;
       readonly #unsub: () => void;
+      #destroyed = false;
       constructor(view: EditorView) {
-        this.decorations = buildDecorations(view);
         this.#unsub = deps.stateStore.subscribe(() => {
-          view.dispatch({});
+          if (this.#destroyed) return;
+          try {
+            view.dispatch({ effects: refreshFractalKanbanEffect.of(undefined) });
+          } catch {
+            queueMicrotask(() => {
+              if (!this.#destroyed) {
+                view.dispatch({ effects: refreshFractalKanbanEffect.of(undefined) });
+              }
+            });
+          }
         });
       }
-      update(update: ViewUpdate): void {
-        this.decorations = buildDecorations(update.view);
-      }
       destroy(): void {
+        this.#destroyed = true;
         this.#unsub();
       }
     },
-    { decorations: (value) => value.decorations },
   );
+
+  return [...(ownDocField ? [ownDocField] : []), decorationField, storeBridge];
 }
 
 /**

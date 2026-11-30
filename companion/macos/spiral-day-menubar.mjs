@@ -35,6 +35,21 @@ function formatTokens(tok) {
   return String(Math.round(tok));
 }
 
+function sanitizeSwiftBarText(raw) {
+  return String(raw ?? "")
+    .replace(/[\r\n|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function safeDeepLink(raw, fallback) {
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("obsidian://spiral-day?")) return fallback;
+  if (/[\r\n\s|]/.test(trimmed)) return fallback;
+  return trimmed;
+}
+
 export function renderSwiftBarOutput(state) {
   if (!state) {
     return [
@@ -49,7 +64,8 @@ export function renderSwiftBarOutput(state) {
   const tok = formatTokens(state.todayTokens);
   const doing = state.doingCount ?? 0;
   const waiting = state.waitingCount ?? 0;
-  const vaultParam = state.vaultName ? `vault=${encodeURIComponent(state.vaultName)}&` : "";
+  const vaultParam = state.vaultName ? `vault=${encodeURIComponent(sanitizeSwiftBarText(state.vaultName))}&` : "";
+  const fallbackHref = `obsidian://spiral-day?${vaultParam}action=open-deck`;
 
   const lines = [
     `🤖 ${dur} · ${tok} · ${doing}跑 ${waiting}等`,
@@ -61,8 +77,9 @@ export function renderSwiftBarOutput(state) {
 
   if (Array.isArray(state.agentPills) && state.agentPills.length > 0) {
     for (const pill of state.agentPills) {
+      const safeProvider = sanitizeSwiftBarText(pill.provider);
       lines.push(
-        `${pill.provider}: ${formatDuration(pill.activeMinutes)} (${pill.doingCount} 跑 / ${pill.waitingCount} 等)`,
+        `${safeProvider}: ${formatDuration(pill.activeMinutes)} (${pill.doingCount} 跑 / ${pill.waitingCount} 等)`,
       );
     }
     lines.push("---");
@@ -71,10 +88,11 @@ export function renderSwiftBarOutput(state) {
   if (Array.isArray(state.sessions) && state.sessions.length > 0) {
     for (const s of state.sessions.slice(0, 10)) {
       const icon = s.status === "waiting-reply" ? "✋" : s.status === "running" ? "●" : "✓";
-      const safeTitle = String(s.title ?? "").replace(/\|/g, " ");
-      const safeProj = String(s.project ?? "").replace(/\|/g, " ");
-      const href = s.deepLink || `obsidian://spiral-day?${vaultParam}action=open-deck`;
-      lines.push(`${icon} [${s.provider}] ${safeTitle} (${safeProj}) | href=${href}`);
+      const safeProvider = sanitizeSwiftBarText(s.provider);
+      const safeTitle = sanitizeSwiftBarText(s.title);
+      const safeProj = sanitizeSwiftBarText(s.project);
+      const href = safeDeepLink(s.deepLink, fallbackHref);
+      lines.push(`${icon} [${safeProvider}] ${safeTitle} (${safeProj}) | href=${href}`);
     }
   } else {
     lines.push("今日暂无活跃会话 | color=#888888");

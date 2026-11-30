@@ -374,7 +374,14 @@ export function extractInnerTrackSpansFromJournal(
 
     if (task.timingBlocks.length > 0) {
       task.timingBlocks.forEach((timing, index) => {
-        if (timing.endMinutes <= timing.startMinutes) return;
+        let effectiveEnd = timing.endMinutes;
+        if (effectiveEnd <= timing.startMinutes) {
+          if (timing.durationMinutes > 0) {
+            effectiveEnd = 1440;
+          } else {
+            return;
+          }
+        }
         const includeTokens = !tokensAssigned && task.tokens !== undefined;
         if (includeTokens) tokensAssigned = true;
         spans.push(
@@ -384,7 +391,7 @@ export function extractInnerTrackSpansFromJournal(
             provider,
             title: task.title,
             startMinutes: timing.startMinutes,
-            endMinutes: timing.endMinutes,
+            endMinutes: effectiveEnd,
             status: task.status,
             ...(includeTokens && task.tokens !== undefined ? { tokens: task.tokens } : {}),
             ...(task.blockId !== undefined ? { blockId: task.blockId } : {}),
@@ -396,22 +403,30 @@ export function extractInnerTrackSpansFromJournal(
       return;
     }
 
-    if (task.timeRange && task.timeRange.endMinutes > task.timeRange.startMinutes) {
-      spans.push(
-        Object.freeze({
-          id: `${task.id}-range`,
-          sessionId,
-          provider,
-          title: task.title,
-          startMinutes: task.timeRange.startMinutes,
-          endMinutes: task.timeRange.endMinutes,
-          status: task.status,
-          ...(task.tokens !== undefined ? { tokens: task.tokens } : {}),
-          ...(task.blockId !== undefined ? { blockId: task.blockId } : {}),
-          sourcePath: doc.path,
-          lineNumber: task.lineNumber,
-        }),
-      );
+    if (task.timeRange) {
+      const effectiveEnd =
+        task.timeRange.endMinutes > task.timeRange.startMinutes
+          ? task.timeRange.endMinutes
+          : task.timeRange.endMinutes < task.timeRange.startMinutes
+            ? 1440
+            : task.timeRange.endMinutes;
+      if (effectiveEnd > task.timeRange.startMinutes) {
+        spans.push(
+          Object.freeze({
+            id: `${task.id}-range`,
+            sessionId,
+            provider,
+            title: task.title,
+            startMinutes: task.timeRange.startMinutes,
+            endMinutes: effectiveEnd,
+            status: task.status,
+            ...(task.tokens !== undefined ? { tokens: task.tokens } : {}),
+            ...(task.blockId !== undefined ? { blockId: task.blockId } : {}),
+            sourcePath: doc.path,
+            lineNumber: task.lineNumber,
+          }),
+        );
+      }
     }
   });
   return Object.freeze(spans);

@@ -14,6 +14,7 @@ import {
   type JournalTextPort,
 } from "../../workspace/block-write-queue";
 import type { LocalHostPort } from "../host/host-port";
+import { buildSshInvocation } from "../host/ssh-command";
 
 export interface GuardrailEvaluation {
   readonly allowed: boolean;
@@ -48,6 +49,8 @@ export interface DispatchRequest {
   readonly destination: DispatchDestination;
   readonly prompt: string;
   readonly draftPath?: string;
+  /** When true (e.g. user edited the prompt inside DispatchModal), prefer `request.prompt` over disk read. */
+  readonly preferRequestPrompt?: boolean;
   readonly cwd?: string;
   readonly title: string;
   readonly sourcePath?: string;
@@ -92,9 +95,10 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
     if (effort) baseArgs.push("--effort", effort);
     baseArgs.push("--prompt", prompt);
     if (customAcp.sshHost) {
+      const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, baseArgs);
       return Object.freeze({
-        command: "ssh",
-        args: Object.freeze([customAcp.sshHost, customAcp.command, ...baseArgs]),
+        command: sshInv.command,
+        args: sshInv.args,
         ...(cwd ? { cwd } : {}),
       });
     }
@@ -260,15 +264,24 @@ export class AcpDispatcher {
       });
     }
 
-    // If a draftPath exists and was edited by user, honor "发送时以草稿文件为准"
+    // If a draftPath exists and user did not override in-modal, honor "发送时以草稿文件为准"
     let effectivePrompt = request.prompt;
-    if (request.draftPath) {
+    if (request.draftPath && !request.preferRequestPrompt) {
       const liveDraft = await this.#deps.textPort.read(request.draftPath);
       if (liveDraft && liveDraft.trim().length > 0) effectivePrompt = liveDraft;
     }
 
     const effectiveReq: DispatchRequest = Object.freeze({ ...request, prompt: effectivePrompt });
-    const invocation = buildAgentCliInvocation(effectiveReq);
+    let invocation: DispatchInvocationSpec;
+    try {
+      invocation = buildAgentCliInvocation(effectiveReq);
+    } catch (error) {
+      return Object.freeze({
+        ok: false,
+        code: "guardrail-blocked",
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
 
     if (this.#deps.guardrails) {
       const check = await this.#deps.guardrails.evaluateDispatch({
