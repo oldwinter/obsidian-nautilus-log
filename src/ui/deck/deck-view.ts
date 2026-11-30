@@ -1,9 +1,22 @@
+import {
+  decodeTaskDragPayload,
+  encodeSessionDragPayload,
+  SPIRAL_SESSION_DRAG_MIME,
+  SPIRAL_TASK_DRAG_MIME,
+  type TaskDragPayload,
+} from "../../adapters/drag-drop-bridge";
 import { validateCustomAcpConfig } from "../../agent-deck/collectors/acp-collector";
 import { MAX_PRIMARY_AGENTS } from "../../agent-deck/collectors/builtin-registry";
+import {
+  collectPendingReplies,
+  type PendingReplyItem,
+  type ReplyActionMode,
+} from "../../agent-deck/dispatch/reply-router";
 import type {
   AgentDeckRuntime,
   AgentDeckRuntimeSnapshot,
 } from "../../agent-deck/runtime/agent-deck-runtime";
+import { renderReplyInboxSection } from "./reply-inbox";
 import type { DeduplicatedSession } from "../../core/dedup";
 import { formatMetricTokens } from "../../core/metrics";
 import { formatDurationCompact } from "../../core/pomo-rail";
@@ -44,6 +57,18 @@ export interface AgentDeckSurfaceOptions {
   readonly onAddCustomAcp?: (config: CustomAcpProviderEntry) => void | Promise<void>;
   readonly onTogglePassiveAutoLog?: (enabled: boolean) => void | Promise<void>;
   readonly onSelectHistoryDate?: (dateKey: string) => void | Promise<void>;
+  readonly getPendingReplies?: () => readonly PendingReplyItem[];
+  readonly onJumpToSource?: (path: string, lineNumber: number) => void | Promise<void>;
+  readonly onSubmitReply?: (
+    item: PendingReplyItem,
+    answerText: string,
+    mode: ReplyActionMode,
+  ) => void | Promise<void>;
+  readonly onTaskDroppedOnAgent?: (
+    payload: TaskDragPayload,
+    provider: AgentProviderId,
+    shiftKey: boolean,
+  ) => void | Promise<void>;
 }
 
 export interface AgentDeckSurface {
@@ -187,6 +212,20 @@ export function mountAgentDeckSurface(
     statusBadge.textContent = messages.t("agentDeck", statusLabelKey(session.status) as "status.running");
 
     row.append(dot, main, statusBadge);
+    row.draggable = true;
+    bind(row, "dragstart", (event) => {
+      const dt = (event as unknown as { dataTransfer?: DataTransfer }).dataTransfer;
+      dt?.setData(
+        SPIRAL_SESSION_DRAG_MIME,
+        encodeSessionDragPayload({
+          sessionId: session.sessionId,
+          provider: session.provider,
+          title: session.title,
+          ...(session.workspacePath ? { workspacePath: session.workspacePath } : {}),
+        }),
+      );
+      dt?.setData("text/plain", session.title);
+    });
     bind(row, "click", () => void options.onSelectSession?.(session));
     return row;
   };
@@ -318,6 +357,18 @@ export function mountAgentDeckSurface(
     trackWrap.append(trackTitle, trackBar);
     hero.append(trackWrap);
     root.append(hero);
+
+    // 3b. Sidebar Reply Inbox (`NEEDOK?` waiting items with quick-choice pills & `[原文]` jump)
+    const pendingReplies = options.getPendingReplies
+      ? options.getPendingReplies()
+      : collectPendingReplies(snap.allSessions);
+    const replyInboxEl = renderReplyInboxSection(doc, {
+      items: pendingReplies,
+      locale: messages.locale,
+      ...(options.onJumpToSource ? { onJumpToSource: options.onJumpToSource } : {}),
+      ...(options.onSubmitReply ? { onSubmitReply: options.onSubmitReply } : {}),
+    });
+    if (replyInboxEl) root.append(replyInboxEl);
 
     // 4. Active Sessions Header + 3 View Tabs (`按项目` | `按状态` | `列表`)
     const filteredSessions = options.runtime.searchSessions(searchQuery, recentWindow);
@@ -595,6 +646,25 @@ export function mountAgentDeckSurface(
         body.textContent = parts.join(" · ");
       }
       card.append(head, body);
+      if (options.onTaskDroppedOnAgent) {
+        bind(card, "dragover", (event) => {
+          event.preventDefault();
+          card.dataset.dropHover = "true";
+        });
+        bind(card, "dragleave", () => {
+          delete card.dataset.dropHover;
+        });
+        bind(card, "drop", (event) => {
+          event.preventDefault();
+          delete card.dataset.dropHover;
+          const dragEvt = event as unknown as { dataTransfer?: DataTransfer; shiftKey?: boolean };
+          const raw = dragEvt.dataTransfer?.getData(SPIRAL_TASK_DRAG_MIME);
+          if (!raw) return;
+          const payload = decodeTaskDragPayload(raw);
+          if (!payload) return;
+          void options.onTaskDroppedOnAgent?.(payload, entry.catalog.id, Boolean(dragEvt.shiftKey));
+        });
+      }
       matrixGrid.append(card);
     }
     matrixSection.append(matrixGrid);

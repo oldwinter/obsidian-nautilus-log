@@ -734,6 +734,29 @@ async function createLifecycleBundle() {
           loader: "js",
         };
       });
+      build.onResolve({ filter: /^@codemirror\/(state|view)$/ }, (args) => ({
+        path: args.path,
+        namespace: "foundation-cm6-stub",
+      }));
+      build.onLoad({ filter: /.*/, namespace: "foundation-cm6-stub" }, () => ({
+        contents: `
+          export const StateEffect = { define() { return { of(value) { return { value, is() { return false; } }; } }; } };
+          export const StateField = { define(spec) { return { spec }; } };
+          export const Decoration = {
+            none: { map() { return this; } },
+            line() { return { range() { return {}; } }; },
+            widget() { return { range() { return {}; } }; },
+            set() { return { map() { return this; } }; },
+          };
+          export class WidgetType { eq() { return false; } toDOM() { return {}; } }
+          export const ViewPlugin = { fromClass(cls, spec) { return { cls, spec }; } };
+          export const EditorView = {
+            decorations: { from(field) { return field; } },
+            domEventHandlers(handlers) { return { handlers }; },
+          };
+        `,
+        loader: "js",
+      }));
       build.onResolve({ filter: /^obsidian$/ }, () => ({ path: "obsidian", namespace: "foundation" }));
       build.onLoad({ filter: /.*/, namespace: "foundation" }, () => ({
         contents: `
@@ -741,6 +764,19 @@ async function createLifecycleBundle() {
           export class TFile {}
           export class MarkdownView {}
           export class ItemView {}
+          export class Modal {
+            constructor(app) {
+              this.app = app;
+              this.contentEl = { classList: classList(), replaceChildren() {}, ownerDocument: { createElement() { return {}; } } };
+            }
+            open() {}
+            close() {}
+          }
+          export class EditorSuggest {
+            constructor(app) {
+              this.app = app;
+            }
+          }
           export class Notice {
             constructor() { this.noticeEl = { dataset: {}, classList: classList() }; }
           }
@@ -804,6 +840,18 @@ async function createLifecycleBundle() {
             }
             registerInterval(handle) { this.track(() => globalThis.clearInterval(handle)); }
             registerView() {
+              globalThis.__foundationState.registrations += 1;
+              this.track(() => { globalThis.__foundationState.registrations -= 1; });
+            }
+            registerEditorExtension() {
+              globalThis.__foundationState.registrations += 1;
+              this.track(() => { globalThis.__foundationState.registrations -= 1; });
+            }
+            registerEditorSuggest() {
+              globalThis.__foundationState.registrations += 1;
+              this.track(() => { globalThis.__foundationState.registrations -= 1; });
+            }
+            registerMarkdownPostProcessor() {
               globalThis.__foundationState.registrations += 1;
               this.track(() => { globalThis.__foundationState.registrations -= 1; });
             }

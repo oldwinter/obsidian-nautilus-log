@@ -82,6 +82,9 @@ export interface V2JournalCommandTitles {
   readonly openAgentDeck?: string;
   readonly scanAgentSessions?: string;
   readonly togglePassiveAutoLog?: string;
+  readonly openWorkbench?: string;
+  readonly dispatchActiveTask?: string;
+  readonly toggleFractalKanban?: string;
 }
 
 export interface V2JournalCommandDependencies {
@@ -94,6 +97,9 @@ export interface V2JournalCommandDependencies {
   readonly openAgentDeck?: () => void | Promise<void>;
   readonly scanAgentSessions?: () => void | Promise<void>;
   readonly togglePassiveAutoLog?: () => void | Promise<void>;
+  readonly openWorkbench?: () => void | Promise<void>;
+  readonly dispatchActiveTask?: () => void | Promise<void>;
+  readonly toggleFractalKanban?: () => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -166,6 +172,33 @@ export class V2JournalCommandRegistry {
         id: "v2-toggle-passive-auto-log",
         name: titles.togglePassiveAutoLog,
         icon: "sparkles",
+        callback: () => this.#run(action),
+      });
+    }
+    if (this.#dependencies.openWorkbench && titles.openWorkbench) {
+      const action = this.#dependencies.openWorkbench;
+      entries.push({
+        id: "v2-open-workbench",
+        name: titles.openWorkbench,
+        icon: "layout-grid",
+        callback: () => this.#run(action),
+      });
+    }
+    if (this.#dependencies.dispatchActiveTask && titles.dispatchActiveTask) {
+      const action = this.#dependencies.dispatchActiveTask;
+      entries.push({
+        id: "v2-dispatch-active-task",
+        name: titles.dispatchActiveTask,
+        icon: "send",
+        callback: () => this.#run(action),
+      });
+    }
+    if (this.#dependencies.toggleFractalKanban && titles.toggleFractalKanban) {
+      const action = this.#dependencies.toggleFractalKanban;
+      entries.push({
+        id: "v2-toggle-fractal-kanban",
+        name: titles.toggleFractalKanban,
+        icon: "columns",
         callback: () => this.#run(action),
       });
     }

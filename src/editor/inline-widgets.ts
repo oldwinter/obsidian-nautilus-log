@@ -1,0 +1,553 @@
+import type { Extension } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import type { MarkdownPostProcessor } from "obsidian";
+import {
+  decodeSessionDragPayload,
+  encodeTaskDragPayload,
+  SPIRAL_SESSION_DRAG_MIME,
+  SPIRAL_TASK_DRAG_MIME,
+  type SessionDragPayload,
+  type TaskDragPayload,
+} from "../adapters/drag-drop-bridge";
+import type { DispatchJobRecord } from "../agent-deck/dispatch/acp-dispatcher";
+import type { DeduplicatedSession } from "../core/dedup";
+import { parseV2ListLine } from "../core/grammar-v2";
+import { computeTokenCylinders, formatMetricTokens } from "../core/metrics";
+import { V2_STATUS_META } from "../core/task-state";
+import type { JournalTaskNode, TaskPriority, V2TaskStatus } from "../core/v2-types";
+import { parseJournalDocument } from "../workspace/journal-parser";
+
+export interface InlineProgressStripModel {
+  readonly lineNumber: number;
+  readonly text: string;
+  readonly status: "running" | "waiting-reply" | "review" | "failed";
+  readonly step: string;
+  readonly tokens?: number;
+  readonly cylinders: number;
+  readonly hoverBreakdown: string;
+  readonly jobId?: string;
+  readonly canCancel: boolean;
+  readonly canRetry: boolean;
+}
+
+export interface InlineLineDecorationModel {
+  readonly lineNumber: number;
+  readonly status?: V2TaskStatus;
+  readonly statusTone?: string;
+  readonly statusIcon?: string;
+  readonly priority?: TaskPriority;
+  readonly title: string;
+  readonly blockId?: string;
+  readonly showDispatchHandle: boolean;
+  readonly isWritebackLine: boolean;
+  readonly progressStrip?: InlineProgressStripModel;
+}
+
+/**
+ * Formats the live single-line ASCII progress strip rendered beneath active/delegated tasks (`M01`):
+ * e.g. `[  ###  ] 在跑 · 扫描 JSONL 游标   1.4M 🛢🛢`
+ */
+export function formatAsciiProgressStrip(
+  status: "running" | "waiting-reply" | "review" | "failed",
+  step: string,
+  tokens?: number,
+  cylinders = 0,
+): string {
+  const cleanStep = step.trim() || "执行中";
+  const bar =
+    status === "running"
+      ? "[  ###  ] 在跑"
+      : status === "waiting-reply"
+        ? "[  ?!   ] 等你回复"
+        : status === "review"
+          ? "[  ✓✓✓  ] 待验收"
+          : "[  xxx  ] 执行失败";
+  const tokenPart = tokens !== undefined && tokens > 0
+    ? `   ${formatMetricTokens(tokens)}${cylinders > 0 ? ` ${"🛢".repeat(Math.min(5, cylinders))}` : ""}`
+    : "";
+  return `${bar} · ${cleanStep}${tokenPart}`;
+}
+
+function walkTasks(
+  tasks: readonly JournalTaskNode[],
+  visitor: (task: JournalTaskNode) => void,
+): void {
+  for (const task of tasks) {
+    visitor(task);
+    if (task.children.length > 0) walkTasks(task.children, visitor);
+  }
+}
+
+export interface CollectInlineDecorationsOptions {
+  readonly activeSessions?: readonly DeduplicatedSession[];
+  readonly dispatchJobs?: readonly DispatchJobRecord[];
+  readonly activeCursorLine?: number;
+}
+
+/**
+ * Pure model extractor for CM6 Live Preview and Reading View inline widgets (`M01`, `M18`):
+ * - 10-state colored badges & A/B/C priority squares
+ * - Row-end `➤` dispatch/drag handle on task lines, `💬` write-back lines, and active cursor paragraph
+ * - Live ASCII progress strip beneath active/delegated/review/failed tasks with hover token breakdown
+ */
+export function collectInlineDecorationsModel(
+  path: string,
+  markdown: string,
+  options: CollectInlineDecorationsOptions = {},
+): readonly InlineLineDecorationModel[] {
+  const doc = parseJournalDocument(path, markdown);
+  const lines = markdown.split(/\r?\n/);
+  const sessions = options.activeSessions ?? [];
+  const jobs = options.dispatchJobs ?? [];
+
+  const sessionById = new Map(sessions.map((s) => [s.sessionId, s]));
+  const sessionByBlock = new Map<string, DeduplicatedSession>();
+  for (const s of sessions) {
+    if (s.boundBlockId) sessionByBlock.set(s.boundBlockId, s);
+  }
+  const jobByBlock = new Map<string, DispatchJobRecord>();
+  for (const j of jobs) {
+    if (j.blockId && !jobByBlock.has(j.blockId)) jobByBlock.set(j.blockId, j);
+  }
+
+  const modelsByLine = new Map<number, InlineLineDecorationModel>();
+
+  walkTasks(doc.tasks, (task) => {
+    const meta = V2_STATUS_META[task.status];
+    const linkedSessionId = task.sessionLinks[0]?.sessionId;
+    const matchedSession =
+      (linkedSessionId ? sessionById.get(linkedSessionId) : undefined)
+      ?? (task.blockId ? sessionByBlock.get(task.blockId) : undefined);
+    const matchedJob = task.blockId ? jobByBlock.get(task.blockId) : undefined;
+
+    let progressStrip: InlineProgressStripModel | undefined;
+    if (
+      matchedJob
+      && (matchedJob.state === "running"
+        || matchedJob.state === "queued"
+        || matchedJob.state === "failed"
+        || matchedJob.state === "cancelled")
+    ) {
+      const stripStatus = matchedJob.state === "failed" || matchedJob.state === "cancelled" ? "failed" : "running";
+      const step = matchedJob.state === "failed"
+        ? (matchedJob.errorReason ?? "调用失败")
+        : matchedJob.state === "cancelled"
+          ? "已取消"
+          : `${matchedJob.provider} 后台运行中`;
+      const tokens = matchedSession?.usage.totalTokens ?? task.tokens;
+      const cylinders = computeTokenCylinders(tokens ?? null);
+      const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens);
+      progressStrip = Object.freeze({
+        lineNumber: task.lineNumber,
+        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders),
+        status: stripStatus,
+        step,
+        ...(tokens !== undefined ? { tokens } : {}),
+        cylinders,
+        hoverBreakdown,
+        jobId: matchedJob.jobId,
+        canCancel: matchedJob.state === "running" || matchedJob.state === "queued",
+        canRetry: matchedJob.state === "failed" || matchedJob.state === "cancelled",
+      });
+    } else if (
+      matchedSession
+      && (matchedSession.status === "running" || matchedSession.status === "waiting-reply" || task.status === "DELEGATED")
+    ) {
+      const stripStatus = matchedSession.status === "waiting-reply" ? "waiting-reply" : "running";
+      const lastRound = matchedSession.rounds[matchedSession.rounds.length - 1];
+      const step = lastRound?.taskSummary ?? matchedSession.title;
+      const tokens = matchedSession.usage.totalTokens ?? task.tokens;
+      const cylinders = computeTokenCylinders(tokens ?? null);
+      const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens);
+      progressStrip = Object.freeze({
+        lineNumber: task.lineNumber,
+        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders),
+        status: stripStatus,
+        step,
+        ...(tokens !== undefined ? { tokens } : {}),
+        cylinders,
+        hoverBreakdown,
+        canCancel: false,
+        canRetry: false,
+      });
+    } else if (task.status === "TOREVIEW" || task.status === "NEEDOK?") {
+      const stripStatus = task.status === "NEEDOK?" ? "waiting-reply" : "review";
+      const step =
+        task.status === "NEEDOK?"
+          ? (task.questions[task.questions.length - 1]?.question ?? "等待确认")
+          : (task.rounds[task.rounds.length - 1]?.conclusion || "等待验收确认");
+      const tokens = task.tokens;
+      const cylinders = computeTokenCylinders(tokens ?? null);
+      progressStrip = Object.freeze({
+        lineNumber: task.lineNumber,
+        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders),
+        status: stripStatus,
+        step,
+        ...(tokens !== undefined ? { tokens } : {}),
+        cylinders,
+        hoverBreakdown: buildHoverBreakdown(matchedSession, tokens),
+        canCancel: false,
+        canRetry: false,
+      });
+    }
+
+    modelsByLine.set(
+      task.lineNumber,
+      Object.freeze({
+        lineNumber: task.lineNumber,
+        status: task.status,
+        statusTone: meta.cssTone,
+        statusIcon: meta.icon,
+        ...(task.priority ? { priority: task.priority } : {}),
+        title: task.title,
+        ...(task.blockId ? { blockId: task.blockId } : {}),
+        showDispatchHandle: true,
+        isWritebackLine: false,
+        ...(progressStrip ? { progressStrip } : {}),
+      }),
+    );
+  });
+
+  // Also add row-end `➤` dispatch handle on `💬` write-back lines and active cursor paragraph
+  for (let i = 0; i < lines.length; i += 1) {
+    if (modelsByLine.has(i)) continue;
+    const raw = lines[i]!;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const isWriteback = /^[-+*]\s+💬/.test(trimmed) || trimmed.startsWith("💬");
+    const isActiveParagraph = options.activeCursorLine === i && !/^#{1,6}\s/.test(trimmed) && !/^---$/.test(trimmed);
+    if (!isWriteback && !isActiveParagraph) continue;
+    modelsByLine.set(
+      i,
+      Object.freeze({
+        lineNumber: i,
+        title: trimmed.replace(/^[-+*]\s+/, "").replace(/^💬\s*/, "").trim(),
+        showDispatchHandle: true,
+        isWritebackLine: isWriteback,
+      }),
+    );
+  }
+
+  return Object.freeze(
+    [...modelsByLine.values()].sort((a, b) => a.lineNumber - b.lineNumber),
+  );
+}
+
+function buildHoverBreakdown(session: DeduplicatedSession | undefined, totalTokens?: number): string {
+  const parts: string[] = [];
+  if (session?.usage.inputTokens !== undefined) {
+    parts.push(`输入 ${formatMetricTokens(session.usage.inputTokens)}`);
+  }
+  if (session?.usage.outputTokens !== undefined) {
+    parts.push(`输出 ${formatMetricTokens(session.usage.outputTokens)}`);
+  }
+  if (session?.usage.cacheReadTokens !== undefined) {
+    parts.push(`缓存读 ${formatMetricTokens(session.usage.cacheReadTokens)}`);
+  }
+  if (parts.length === 0 && totalTokens !== undefined) {
+    parts.push(`总计 ${formatMetricTokens(totalTokens)}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "用量未提供";
+}
+
+export interface InlineWidgetsExtensionDependencies {
+  readonly getActiveFilePath: () => string | undefined;
+  readonly getActiveSessions: () => readonly DeduplicatedSession[];
+  readonly getDispatchJobs: () => readonly DispatchJobRecord[];
+  readonly onDispatchLine: (payload: TaskDragPayload) => void | Promise<void>;
+  readonly onCancelJob?: (jobId: string) => void;
+  readonly onRetryJob?: (jobId: string) => void | Promise<void>;
+  readonly onSessionDroppedOnLine?: (
+    path: string,
+    lineNumber: number,
+    session: SessionDragPayload,
+    altKey: boolean,
+  ) => void | Promise<void>;
+}
+
+class StatusBadgeWidget extends WidgetType {
+  readonly #status: V2TaskStatus;
+  readonly #tone: string;
+  readonly #icon: string;
+  readonly #priority: TaskPriority | undefined;
+
+  constructor(status: V2TaskStatus, tone: string, icon: string, priority?: TaskPriority) {
+    super();
+    this.#status = status;
+    this.#tone = tone;
+    this.#icon = icon;
+    this.#priority = priority;
+  }
+
+  override eq(other: StatusBadgeWidget): boolean {
+    return (
+      other.#status === this.#status
+      && other.#tone === this.#tone
+      && other.#priority === this.#priority
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const doc = view.dom.ownerDocument;
+    const wrap = doc.createElement("span");
+    wrap.className = "spiral-day-cm-badges";
+
+    const statusBadge = doc.createElement("span");
+    statusBadge.className = "spiral-day-cm-status-badge";
+    statusBadge.dataset.tone = this.#tone;
+    statusBadge.textContent = `${this.#icon} ${this.#status}`;
+    wrap.append(statusBadge);
+
+    if (this.#priority) {
+      const prio = doc.createElement("span");
+      prio.className = "spiral-day-cm-priority-badge";
+      prio.dataset.priority = this.#priority;
+      prio.textContent = this.#priority;
+      wrap.append(prio);
+    }
+
+    return wrap;
+  }
+}
+
+class DispatchHandleWidget extends WidgetType {
+  readonly #payload: TaskDragPayload;
+  readonly #onDispatch: (payload: TaskDragPayload) => void | Promise<void>;
+
+  constructor(payload: TaskDragPayload, onDispatch: (payload: TaskDragPayload) => void | Promise<void>) {
+    super();
+    this.#payload = payload;
+    this.#onDispatch = onDispatch;
+  }
+
+  override eq(other: DispatchHandleWidget): boolean {
+    return (
+      other.#payload.path === this.#payload.path
+      && other.#payload.lineNumber === this.#payload.lineNumber
+      && other.#payload.title === this.#payload.title
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const doc = view.dom.ownerDocument;
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "spiral-day-cm-dispatch-handle";
+    btn.textContent = "➤";
+    btn.title = "派发给 Agent（或拖拽到右侧 Agent 卡片）";
+    btn.setAttribute("aria-label", "派发给 Agent");
+    btn.draggable = true;
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void this.#onDispatch(this.#payload);
+    });
+    btn.addEventListener("dragstart", (event) => {
+      event.dataTransfer?.setData(SPIRAL_TASK_DRAG_MIME, encodeTaskDragPayload(this.#payload));
+      event.dataTransfer?.setData("text/plain", this.#payload.title);
+    });
+    return btn;
+  }
+}
+
+class ProgressStripWidget extends WidgetType {
+  readonly #strip: InlineProgressStripModel;
+  readonly #onCancel: ((jobId: string) => void) | undefined;
+  readonly #onRetry: ((jobId: string) => void | Promise<void>) | undefined;
+
+  constructor(
+    strip: InlineProgressStripModel,
+    onCancel?: (jobId: string) => void,
+    onRetry?: (jobId: string) => void | Promise<void>,
+  ) {
+    super();
+    this.#strip = strip;
+    this.#onCancel = onCancel;
+    this.#onRetry = onRetry;
+  }
+
+  override eq(other: ProgressStripWidget): boolean {
+    return (
+      other.#strip.text === this.#strip.text
+      && other.#strip.status === this.#strip.status
+      && other.#strip.jobId === this.#strip.jobId
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const doc = view.dom.ownerDocument;
+    const bar = doc.createElement("div");
+    bar.className = "spiral-day-cm-progress-strip";
+    bar.dataset.status = this.#strip.status;
+    bar.title = this.#strip.hoverBreakdown;
+
+    const code = doc.createElement("code");
+    code.className = "spiral-day-cm-progress-text";
+    code.textContent = this.#strip.text;
+    bar.append(code);
+
+    if (this.#strip.jobId && this.#strip.canCancel && this.#onCancel) {
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "spiral-day-cm-strip-action";
+      cancelBtn.textContent = "取消";
+      cancelBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.#onCancel?.(this.#strip.jobId!);
+      });
+      bar.append(cancelBtn);
+    }
+    if (this.#strip.jobId && this.#strip.canRetry && this.#onRetry) {
+      const retryBtn = doc.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "spiral-day-cm-strip-action";
+      retryBtn.textContent = "重试";
+      retryBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.#onRetry?.(this.#strip.jobId!);
+      });
+      bar.append(retryBtn);
+    }
+
+    return bar;
+  }
+}
+
+/**
+ * Creates the CodeMirror 6 Live Preview extension for inline status/priority badges,
+ * draggable `➤` dispatch handles, live ASCII progress strips, and Deck-to-Editor session drops.
+ */
+export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDependencies): Extension {
+  const buildDecorations = (view: EditorView): DecorationSet => {
+    const path = deps.getActiveFilePath() ?? "";
+    const text = view.state.doc.toString();
+    const cursorPos = view.state.selection.main.head;
+    const activeCursorLine = view.state.doc.lineAt(cursorPos).number - 1;
+    const models = collectInlineDecorationsModel(path, text, {
+      activeSessions: deps.getActiveSessions(),
+      dispatchJobs: deps.getDispatchJobs(),
+      activeCursorLine,
+    });
+
+    const widgets: Array<{ from: number; dec: Decoration }> = [];
+    for (const item of models) {
+      const oneBased = item.lineNumber + 1;
+      if (oneBased < 1 || oneBased > view.state.doc.lines) continue;
+      const line = view.state.doc.line(oneBased);
+
+      if (item.status && item.statusTone && item.statusIcon) {
+        widgets.push({
+          from: line.from,
+          dec: Decoration.widget({
+            widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
+            side: -1,
+          }),
+        });
+      }
+
+      if (item.showDispatchHandle) {
+        const payload: TaskDragPayload = Object.freeze({
+          path,
+          lineNumber: item.lineNumber,
+          title: item.title,
+          ...(item.blockId ? { blockId: item.blockId } : {}),
+        });
+        widgets.push({
+          from: line.to,
+          dec: Decoration.widget({
+            widget: new DispatchHandleWidget(payload, deps.onDispatchLine),
+            side: 1,
+          }),
+        });
+      }
+
+      if (item.progressStrip) {
+        widgets.push({
+          from: line.to,
+          dec: Decoration.widget({
+            widget: new ProgressStripWidget(item.progressStrip, deps.onCancelJob, deps.onRetryJob),
+            side: 2,
+            block: true,
+          }),
+        });
+      }
+    }
+
+    widgets.sort((a, b) => a.from - b.from);
+    return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
+  };
+
+  const plugin = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = buildDecorations(view);
+      }
+      update(update: ViewUpdate): void {
+        if (update.docChanged || update.selectionSet || update.viewportChanged) {
+          this.decorations = buildDecorations(update.view);
+        }
+      }
+    },
+    { decorations: (value) => value.decorations },
+  );
+
+  const dropHandler = EditorView.domEventHandlers({
+    dragover(event) {
+      const types = event.dataTransfer?.types;
+      if (types && Array.from(types).includes(SPIRAL_SESSION_DRAG_MIME)) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    },
+    drop(event, view) {
+      const raw = event.dataTransfer?.getData(SPIRAL_SESSION_DRAG_MIME);
+      if (!raw) return false;
+      const session = decodeSessionDragPayload(raw);
+      const path = deps.getActiveFilePath();
+      if (!session || !path || !deps.onSessionDroppedOnLine) return false;
+      event.preventDefault();
+      const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;
+      const lineNumber = view.state.doc.lineAt(pos).number - 1;
+      void deps.onSessionDroppedOnLine(path, lineNumber, session, event.altKey);
+      return true;
+    },
+  });
+
+  return [plugin, dropHandler];
+}
+
+/**
+ * Reading View MarkdownPostProcessor rendering status badges & priority squares read-only.
+ */
+export function createInlineWidgetsPostProcessor(): MarkdownPostProcessor {
+  return (element) => {
+    const doc = element.ownerDocument;
+    const listItems = element.querySelectorAll("li");
+    for (const li of Array.from(listItems)) {
+      const text = li.textContent ?? "";
+      const parsed = parseV2ListLine(`- ${text.trim()}`);
+      if (!parsed?.status) continue;
+      if (li.querySelector(".spiral-day-cm-badges")) continue;
+      const meta = V2_STATUS_META[parsed.status];
+      const wrap = doc.createElement("span");
+      wrap.className = "spiral-day-cm-badges";
+      const badge = doc.createElement("span");
+      badge.className = "spiral-day-cm-status-badge";
+      badge.dataset.tone = meta.cssTone;
+      badge.textContent = `${meta.icon} ${parsed.status}`;
+      wrap.append(badge);
+      if (parsed.priority) {
+        const prio = doc.createElement("span");
+        prio.className = "spiral-day-cm-priority-badge";
+        prio.dataset.priority = parsed.priority;
+        prio.textContent = parsed.priority;
+        wrap.append(prio);
+      }
+      li.prepend(wrap);
+    }
+  };
+}

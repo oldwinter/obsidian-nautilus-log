@@ -150,9 +150,12 @@ export type PlannerCatalog = Readonly<{
   "warning.plan": string;
   "v2.cmdArchiveCompletedAi": string;
   "v2.cmdConfirmReviewTask": string;
+  "v2.cmdDispatchActiveTask": string;
   "v2.cmdOpenAgentDeck": string;
+  "v2.cmdOpenWorkbench": string;
   "v2.cmdOrganizeLayout": string;
   "v2.cmdScanAgentSessions": string;
+  "v2.cmdToggleFractalKanban": string;
   "v2.cmdTogglePassiveAutoLog": string;
   "v2.cmdTogglePomodoro": string;
   "v2.collabSummary": MessageFunction<{ duration: string; tokens: string }>;

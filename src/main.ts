@@ -48,14 +48,35 @@ import {
   type SourceTaskReference,
 } from "./adapters/source-navigation";
 import { copyTaskMarkdownLink } from "./adapters/task-link";
+import {
+  handleSessionDroppedOnEditorLine,
+  handleTaskDroppedOnAgent,
+  type SessionDragPayload,
+  type TaskDragPayload,
+} from "./adapters/drag-drop-bridge";
 import { MAX_PRIMARY_AGENTS, normalizePrimaryAgents } from "./agent-deck/collectors/builtin-registry";
+import { AcpDispatcher } from "./agent-deck/dispatch/acp-dispatcher";
+import {
+  composeDispatchContext,
+  type VaultNoteLookupPort,
+} from "./agent-deck/dispatch/context-composer";
+import { materializePromptDraft } from "./agent-deck/dispatch/prompt-draft";
+import {
+  collectPendingReplies,
+  sendReplyAndResume,
+  type PendingReplyItem,
+  type ReplyActionMode,
+} from "./agent-deck/dispatch/reply-router";
+import { SquadOrchestrator } from "./agent-deck/dispatch/squad-orchestrator";
 import { createDesktopHostPort } from "./agent-deck/host/desktop-bridge";
 import type { LocalHostPort } from "./agent-deck/host/host-port";
 import { createMobileNoopHostPort } from "./agent-deck/host/mobile-noop-host";
 import { AgentDeckRuntime } from "./agent-deck/runtime/agent-deck-runtime";
 import { syncSessionToJournal } from "./agent-deck/runtime/auto-logger";
+import { TriPaneCoordinator } from "./agent-deck/runtime/tri-pane-coordinator";
 import { calendarDayBounds, type LogicalDate } from "./core/day";
 import type { DeduplicatedSession } from "./core/dedup";
+import { parseV2ListLine } from "./core/grammar-v2";
 import type { EpochInterval } from "./core/history";
 import {
   createIdlePomodoroState,
@@ -77,9 +98,35 @@ import type {
   PomodoroReservationState,
   V2TaskStatus,
 } from "./core/v2-types";
+import { AgentAtEditorSuggest } from "./editor/at-suggest";
+import {
+  appendKanbanChild,
+  createFractalKanbanExtension,
+  createFractalKanbanPostProcessor,
+  extractKanbanParentNodes,
+  KanbanBoardStateStore,
+  type KanbanCardModel,
+} from "./editor/fractal-kanban";
+import {
+  createInlineWidgetsExtension,
+  createInlineWidgetsPostProcessor,
+} from "./editor/inline-widgets";
+import {
+  createLineHighlighterExtension,
+  pulseHighlightEditorLine,
+} from "./editor/line-highlighter";
+import {
+  createRecordViewsExtension,
+  createRecordViewsPostProcessor,
+  RecordViewStateStore,
+  toggleRoundPin,
+} from "./editor/record-views";
+import { ManualReplyWatcher } from "./editor/reply-watcher";
 import { enExecution } from "./i18n/locales/en/execution";
 import { zhCNExecution } from "./i18n/locales/zh-CN/execution";
 import { createMessages, defineLocaleNamespace } from "./i18n/resolver";
+import { DispatchModal } from "./ui/deck/dispatch-modal";
+import { WorkbenchModal } from "./ui/deck/workbench-modal";
 import {
   executionClockOutContext,
   type ExecutionMessages,
@@ -132,6 +179,7 @@ import {
   updateTaskStatus,
   writePomodoroTiming,
 } from "./workspace/journal-writer";
+import { syncMirrorCardStatus } from "./workspace/mirror-sync";
 import type {
   SourceChange,
   SourceChangeListener,
@@ -356,6 +404,14 @@ export default class SpiralDayPlugin extends Plugin {
   #agentDeckRuntime: AgentDeckRuntime | undefined;
   #agentDeckUnsubscribe: Unsubscribe | undefined;
   #agentDeckRibbon: HTMLElement | undefined;
+  #acpDispatcher: AcpDispatcher | undefined;
+  #squadOrchestrator: SquadOrchestrator | undefined;
+  #triPane: TriPaneCoordinator | undefined;
+  #triPaneUnsubs: Array<() => void> = [];
+  #kanbanStateStore: KanbanBoardStateStore | undefined;
+  #recordViewStateStore: RecordViewStateStore | undefined;
+  #replyWatcher: ManualReplyWatcher | undefined;
+  #activeHighlightDispose: (() => void) | undefined;
   #pomodoroState: PomodoroReservationState = createIdlePomodoroState();
   #pomodoroTimer: ReturnType<typeof setInterval> | undefined;
   readonly #v2Listeners = new Set<() => void>();
@@ -485,8 +541,156 @@ export default class SpiralDayPlugin extends Plugin {
         return parts.hour * 60 + parts.minute;
       },
     });
+    this.#acpDispatcher = new AcpDispatcher({
+      host: this.#hostPort,
+      queue: this.#v2Queue,
+      textPort: this.#v2TextPort,
+      now: () => this.#requireClock().now(),
+    });
+    this.#squadOrchestrator = new SquadOrchestrator({
+      dispatcher: this.#acpDispatcher,
+      queue: this.#v2Queue,
+      textPort: this.#v2TextPort,
+      now: () => this.#requireClock().now(),
+    });
+    this.#kanbanStateStore = new KanbanBoardStateStore();
+    this.#recordViewStateStore = new RecordViewStateStore(this.#v2Settings.settings.defaultRecordView);
+    this.#triPane = new TriPaneCoordinator({
+      debounceMs: 50,
+      onOpenLine: async (path, lineNumber) => {
+        await this.#requireNavigator().openLine(path, lineNumber);
+      },
+      now: () => this.#requireClock().now(),
+    });
+    this.#triPaneUnsubs.push(
+      this.#triPane.subscribePlanner(() => {
+        if (!this.#stopping) this.#emitV2();
+      }),
+      this.#triPane.subscribeHighlight((event) => {
+        if (this.#stopping) return;
+        const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const cmView = (activeView?.editor as unknown as { cm?: { dispatch(tr: unknown): void } } | undefined)?.cm;
+        if (cmView && activeView?.file?.path === event.path) {
+          this.#activeHighlightDispose?.();
+          this.#activeHighlightDispose = pulseHighlightEditorLine(cmView, event.lineNumber);
+        }
+      }),
+    );
+    this.#replyWatcher = new ManualReplyWatcher({
+      onNewManualReply: async (reply) => {
+        if (this.#stopping || !this.#hostPort || !this.#v2Queue || !this.#v2TextPort) return;
+        const item: PendingReplyItem = Object.freeze({
+          id: reply.key,
+          sessionId: reply.sessionId ?? reply.parentBlockId ?? `line-${reply.parentTaskLineNumber}`,
+          provider: reply.provider,
+          title: reply.parentTaskTitle,
+          question: reply.question,
+          quickOptions: Object.freeze([]),
+          sourcePath: reply.path,
+          lineNumber: reply.parentTaskLineNumber,
+          ...(reply.parentBlockId ? { blockId: reply.parentBlockId } : {}),
+          questionLineNumber: reply.questionLineNumber,
+        });
+        await sendReplyAndResume(
+          {
+            host: this.#hostPort,
+            queue: this.#v2Queue,
+            textPort: this.#v2TextPort,
+            customAcpByProvider: (provider) =>
+              this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
+          },
+          item,
+          reply.answer,
+          "send-and-resume",
+        );
+      },
+    });
+    this.registerEvent(
+      this.app.workspace.on("editor-change", (editor, info) => {
+        if (this.#stopping || !info.file) return;
+        const path = info.file.path;
+        const text = editor.getValue();
+        void this.#replyWatcher?.onDocumentChanged(path, text).catch(() => undefined);
+        this.#triPane?.notifyJournalMutated(path);
+      }),
+    );
+    this.registerEditorSuggest(
+      new AgentAtEditorSuggest({
+        app: this.app,
+        getInstalledProviders: () => this.#agentDeckRuntime?.snapshot.installedProviders ?? [],
+        getCustomAcpProviders: () => this.#v2Settings?.settings.customAcpProviders ?? [],
+      }),
+    );
+    this.registerEditorExtension([
+      createLineHighlighterExtension(),
+      createInlineWidgetsExtension({
+        getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+        getActiveSessions: () => this.#agentDeckRuntime?.snapshot.todaySessions ?? [],
+        getDispatchJobs: () => this.#acpDispatcher?.jobs ?? [],
+        onDispatchLine: (payload) => this.#openDispatchModalForTask(payload),
+        onCancelJob: (jobId) => {
+          this.#acpDispatcher?.cancel(jobId);
+        },
+        onRetryJob: async (jobId) => {
+          await this.#acpDispatcher?.retry(jobId);
+        },
+        onSessionDroppedOnLine: (path, lineNumber, session, altKey) =>
+          this.#handleSessionDroppedOnLine(path, lineNumber, session, altKey),
+      }),
+      createFractalKanbanExtension({
+        stateStore: this.#kanbanStateStore,
+        getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+        getLocale: () => this.#requireMessages().locale,
+        getAvailableProviders: () =>
+          (this.#agentDeckRuntime?.snapshot.installedProviders ?? [])
+            .filter((p) => p.installed)
+            .map((p) => p.catalog.id),
+        onMoveCardStatus: (card, nextStatus) => this.#moveKanbanCardStatus(card, nextStatus),
+        onQuickAddChild: (parentNode, title, provider) =>
+          this.#quickAddKanbanChild(parentNode, title, provider),
+        onBulkUpdateStatus: (cards, nextStatus) => this.#bulkUpdateKanbanCards(cards, nextStatus),
+        onOpenWorkbench: (parentNode) => this.#openSquadWorkbenchModal(parentNode.title),
+        onJumpToCard: async (card) => {
+          if (card.lineNumber !== undefined) {
+            await this.#triPane?.navigateToJournalLine(card.sourcePath, card.lineNumber);
+          }
+        },
+      }),
+      createRecordViewsExtension({
+        stateStore: this.#recordViewStateStore,
+        getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+        getLocale: () => this.#requireMessages().locale,
+        onTogglePin: async (path, round) => {
+          if (!this.#v2Queue || !this.#v2TextPort) return;
+          await toggleRoundPin(this.#v2Queue, this.#v2TextPort, path, round.lineNumber);
+          this.#triPane?.notifyJournalMutated(path, round.lineNumber);
+        },
+        onDelegateRound: (task) =>
+          this.#openDispatchModalForTask({
+            path: task.path,
+            lineNumber: task.lineNumber,
+            title: task.title,
+            ...(task.blockId ? { blockId: task.blockId } : {}),
+          }),
+        onOpenSession: async (task) => {
+          const link = task.sessionLinks[0];
+          const found = this.#agentDeckRuntime?.snapshot.allSessions.find(
+            (s) => s.sessionId === link?.sessionId,
+          );
+          if (found) await this.#openSessionTarget(found);
+        },
+      }),
+    ]);
+    this.registerMarkdownPostProcessor(createInlineWidgetsPostProcessor());
+    this.registerMarkdownPostProcessor(
+      createFractalKanbanPostProcessor(this.#kanbanStateStore, () => this.#requireMessages().locale),
+    );
+    this.registerMarkdownPostProcessor(
+      createRecordViewsPostProcessor(this.#recordViewStateStore, () => this.#requireMessages().locale),
+    );
     this.#agentDeckUnsubscribe = this.#agentDeckRuntime.subscribe((snap) => {
       if (this.#stopping) return;
+      this.#triPane?.notifySessionsUpdated();
       this.#emitV2();
       if (this.#v2Settings?.settings.passiveAutoLogEnabled && snap.todaySessions.length > 0) {
         void this.#syncPassiveSessionsToDaily(snap.todaySessions).catch((error) =>
@@ -506,10 +710,20 @@ export default class SpiralDayPlugin extends Plugin {
       onOpenWorkspaceFolder: async (workspacePath) => {
         await this.#hostPort?.openExternalPath(workspacePath);
       },
+      onOpenWorkbench: () => this.#openSquadWorkbenchModal(),
       onTogglePrimaryAgent: (provider) => this.#togglePrimaryAgent(provider),
       onAddCustomAcp: (config) => this.#addCustomAcpProvider(config),
       onTogglePassiveAutoLog: (enabled) => this.#setPassiveAutoLog(enabled),
       onSelectHistoryDate: (dateKey) => this.#openPlannerForDateKey(dateKey),
+      getPendingReplies: () =>
+        collectPendingReplies(
+          this.#agentDeckRuntime?.snapshot.allSessions ?? [],
+          this.#v2JournalDoc,
+        ),
+      onJumpToSource: (path, lineNumber) => this.#triPane?.navigateToJournalLine(path, lineNumber),
+      onSubmitReply: (item, answerText, mode) => this.#submitInboxReply(item, answerText, mode),
+      onTaskDroppedOnAgent: (payload, provider, shiftKey) =>
+        this.#onTaskDroppedOnAgent(payload, provider, shiftKey),
     }));
     this.registerView(PLANNER_VIEW_TYPE, createPlannerViewFactory({
       runtime: this.#projectionRuntime,
@@ -529,7 +743,11 @@ export default class SpiralDayPlugin extends Plugin {
           this.#startV2Pomodoro(preset, customMinutes, boundTask),
         onStopPomodoro: () => this.#stopV2Pomodoro(false),
         onJumpToLine: async (path, lineNumber) => {
-          await this.#requireNavigator().openLine(path, lineNumber);
+          if (this.#triPane) {
+            await this.#triPane.navigateToJournalLine(path, lineNumber);
+          } else {
+            await this.#requireNavigator().openLine(path, lineNumber);
+          }
         },
         onCycleStatus: (task, nextStatus) => this.#applyTaskStatus(task, nextStatus),
         onTaskAction: (action) => this.#handleV2TaskAction(action),
@@ -649,6 +867,9 @@ export default class SpiralDayPlugin extends Plugin {
       },
       scanAgentSessions: () => this.#scanAgentSessionsCommand(),
       togglePassiveAutoLog: () => this.#setPassiveAutoLog(!(this.#v2Settings?.settings.passiveAutoLogEnabled ?? false)),
+      openWorkbench: () => this.#openSquadWorkbenchModal(),
+      dispatchActiveTask: () => this.#dispatchActiveCursorTaskCommand(),
+      toggleFractalKanban: () => this.#toggleActiveBlockKanbanCommand(),
       onError: (error) => this.#reportError(error),
     });
     this.#v2Commands.start();
@@ -672,6 +893,15 @@ export default class SpiralDayPlugin extends Plugin {
     if (this.#stopping) return;
     this.#stopping = true;
     this.#clearPomodoroTimer();
+    this.#activeHighlightDispose?.();
+    this.#activeHighlightDispose = undefined;
+    for (const unsub of this.#triPaneUnsubs.splice(0)) unsub();
+    this.#triPane?.dispose();
+    this.#replyWatcher?.dispose();
+    this.#squadOrchestrator?.dispose();
+    this.#acpDispatcher?.dispose();
+    this.#kanbanStateStore?.clear();
+    this.#recordViewStateStore?.clear();
     this.#agentDeckUnsubscribe?.();
     this.#agentDeckUnsubscribe = undefined;
     this.#agentDeckRuntime?.dispose();
@@ -1226,6 +1456,9 @@ export default class SpiralDayPlugin extends Plugin {
     readonly openAgentDeck: string;
     readonly scanAgentSessions: string;
     readonly togglePassiveAutoLog: string;
+    readonly openWorkbench: string;
+    readonly dispatchActiveTask: string;
+    readonly toggleFractalKanban: string;
   } {
     const messages = this.#requireMessages();
     return {
@@ -1236,6 +1469,9 @@ export default class SpiralDayPlugin extends Plugin {
       openAgentDeck: messages.t("planner", "v2.cmdOpenAgentDeck"),
       scanAgentSessions: messages.t("planner", "v2.cmdScanAgentSessions"),
       togglePassiveAutoLog: messages.t("planner", "v2.cmdTogglePassiveAutoLog"),
+      openWorkbench: messages.t("planner", "v2.cmdOpenWorkbench"),
+      dispatchActiveTask: messages.t("planner", "v2.cmdDispatchActiveTask"),
+      toggleFractalKanban: messages.t("planner", "v2.cmdToggleFractalKanban"),
     };
   }
 
@@ -1717,8 +1953,348 @@ export default class SpiralDayPlugin extends Plugin {
     await this.#refreshV2Journal();
   }
 
+  #vaultNoteLookup(): VaultNoteLookupPort {
+    return Object.freeze({
+      readNoteByLink: async (linkTarget: string) => {
+        const cleaned = linkTarget.trim();
+        const candidatePaths = cleaned.toLowerCase().endsWith(".md")
+          ? [cleaned]
+          : [`${cleaned}.md`, cleaned];
+        for (const candidate of candidatePaths) {
+          const abstract = this.app.vault.getAbstractFileByPath(candidate);
+          if (abstract instanceof TFile) {
+            const content = await this.app.vault.cachedRead(abstract);
+            return Object.freeze({ path: abstract.path, content });
+          }
+        }
+        const match = this.app.vault
+          .getMarkdownFiles()
+          .find((f) => f.basename.toLowerCase() === cleaned.toLowerCase() || f.path.toLowerCase().endsWith(`/${cleaned.toLowerCase()}.md`));
+        if (!match) return undefined;
+        const content = await this.app.vault.cachedRead(match);
+        return Object.freeze({ path: match.path, content });
+      },
+      listNotesInFolder: async (folder: string) => {
+        const prefix = `${folder.replace(/\/+$/, "")}/`;
+        const files = this.app.vault.getMarkdownFiles().filter((f) => f.path.startsWith(prefix));
+        const loaded = await Promise.all(
+          files.map(async (f) => Object.freeze({ path: f.path, content: await this.app.vault.cachedRead(f) })),
+        );
+        return Object.freeze(loaded);
+      },
+    });
+  }
+
+  async #openDispatchModalForTask(
+    payload: TaskDragPayload,
+    explicitProvider?: AgentProviderId,
+  ): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort || !this.#acpDispatcher || !this.#v2Settings) return;
+    const markdown = await this.#v2TextPort.read(payload.path);
+    if (markdown === undefined) return;
+    const lines = markdown.split(/\r?\n/);
+    const parsedLine = parseV2ListLine(lines[payload.lineNumber] ?? "");
+    const provider = explicitProvider
+      ?? parsedLine?.mention?.provider
+      ?? this.#v2Settings.settings.primaryAgents[0]
+      ?? "claude";
+    const recentFolders = [
+      ...new Set(
+        (this.#agentDeckRuntime?.snapshot.allSessions ?? [])
+          .map((s) => s.workspacePath)
+          .filter((w): w is string => typeof w === "string" && w.length > 0),
+      ),
+    ];
+
+    const context = await composeDispatchContext(payload.path, markdown, payload.lineNumber, {
+      vault: this.#vaultNoteLookup(),
+      recentProjectPaths: recentFolders,
+      memoryFolder: this.#v2Settings.settings.memoryFolder,
+    });
+    const draft = await materializePromptDraft(this.#v2Queue, this.#v2TextPort, {
+      context,
+      provider,
+      ...(parsedLine?.mention?.model ? { model: parsedLine.mention.model } : {}),
+      ...(parsedLine?.mention?.effort ? { effort: parsedLine.mention.effort } : {}),
+      permissionMode: "plan",
+      destination: "background",
+      ...(context.resolvedCwd ? { cwd: context.resolvedCwd } : {}),
+      nowEpochMs: this.#requireClock().now(),
+    });
+
+    const modal = new DispatchModal(this.app, {
+      provider,
+      ...(parsedLine?.mention?.model ? { model: parsedLine.mention.model } : {}),
+      ...(parsedLine?.mention?.effort ? { effort: parsedLine.mention.effort } : {}),
+      context,
+      initialPrompt: draft.content,
+      draftPath: draft.draftPath,
+      recentFolders,
+      locale: this.#requireMessages().locale,
+      onConfirm: async (confirmed) => {
+        if (!this.#acpDispatcher) return;
+        const customAcp = this.#v2Settings?.settings.customAcpProviders.find(
+          (c) => c.id === confirmed.provider,
+        );
+        const outcome = await this.#acpDispatcher.dispatch({
+          provider: confirmed.provider,
+          ...(confirmed.model ? { model: confirmed.model } : {}),
+          ...(confirmed.effort ? { effort: confirmed.effort } : {}),
+          permissionMode: confirmed.permissionMode,
+          destination: confirmed.destination,
+          prompt: confirmed.prompt,
+          ...(confirmed.draftPath ? { draftPath: confirmed.draftPath } : {}),
+          ...(confirmed.cwd ? { cwd: confirmed.cwd } : {}),
+          title: context.taskTitle,
+          sourcePath: payload.path,
+          sourceAnchor: {
+            ...(payload.blockId ? { blockId: payload.blockId } : {}),
+            lineNumber: payload.lineNumber,
+          },
+          ...(customAcp ? { customAcp } : {}),
+        });
+        if (!outcome.ok) {
+          new Notice(outcome.reason, 5_000);
+        }
+        this.#triPane?.notifyJournalMutated(payload.path, payload.lineNumber);
+        await this.#refreshV2Journal();
+      },
+    });
+    modal.open();
+  }
+
+  async #onTaskDroppedOnAgent(
+    payload: TaskDragPayload,
+    provider: AgentProviderId,
+    shiftKey: boolean,
+  ): Promise<void> {
+    await handleTaskDroppedOnAgent(
+      payload,
+      provider,
+      { shiftKey },
+      {
+        openDispatchModal: (taskPayload, targetProvider) =>
+          this.#openDispatchModalForTask(taskPayload, targetProvider),
+        dispatchImmediate: async (taskPayload, targetProvider) => {
+          if (!this.#v2Queue || !this.#v2TextPort || !this.#acpDispatcher || !this.#v2Settings) return;
+          const markdown = await this.#v2TextPort.read(taskPayload.path);
+          if (markdown === undefined) return;
+          const context = await composeDispatchContext(taskPayload.path, markdown, taskPayload.lineNumber, {
+            vault: this.#vaultNoteLookup(),
+            memoryFolder: this.#v2Settings.settings.memoryFolder,
+          });
+          const customAcp = this.#v2Settings.settings.customAcpProviders.find(
+            (c) => c.id === targetProvider,
+          );
+          const outcome = await this.#acpDispatcher.dispatch({
+            provider: targetProvider,
+            permissionMode: "plan",
+            destination: "background",
+            prompt: `${context.taskTitle}${context.inlineProgressHint ? `\n\n${context.inlineProgressHint}` : ""}`,
+            ...(context.resolvedCwd ? { cwd: context.resolvedCwd } : {}),
+            title: context.taskTitle,
+            sourcePath: taskPayload.path,
+            sourceAnchor: {
+              ...(taskPayload.blockId ? { blockId: taskPayload.blockId } : {}),
+              lineNumber: taskPayload.lineNumber,
+            },
+            ...(customAcp ? { customAcp } : {}),
+          });
+          if (!outcome.ok) new Notice(outcome.reason, 5_000);
+          this.#triPane?.notifyJournalMutated(taskPayload.path, taskPayload.lineNumber);
+          await this.#refreshV2Journal();
+        },
+      },
+    );
+  }
+
+  async #handleSessionDroppedOnLine(
+    path: string,
+    lineNumber: number,
+    session: SessionDragPayload,
+    altKey: boolean,
+  ): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await handleSessionDroppedOnEditorLine(
+      this.#v2Queue,
+      this.#v2TextPort,
+      path,
+      lineNumber,
+      session,
+      { altKey },
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    this.#triPane?.notifyJournalMutated(path, lineNumber);
+    await this.#refreshV2Journal();
+  }
+
+  async #openSquadWorkbenchModal(initialGoal?: string): Promise<void> {
+    if (!this.#squadOrchestrator) return;
+    const targetPath =
+      this.#primaryPath()
+      ?? this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path
+      ?? "Today.md";
+    const readiness = (this.#agentDeckRuntime?.snapshot.installedProviders ?? []).map((p) =>
+      Object.freeze({ provider: p.catalog.id, installed: p.installed }),
+    );
+    const modal = new WorkbenchModal(this.app, {
+      initialTargetNotePath: targetPath,
+      ...(initialGoal ? { initialGoal } : {}),
+      readiness,
+      locale: this.#requireMessages().locale,
+      onDispatchSquad: async (submission) => {
+        if (!this.#squadOrchestrator) return;
+        await this.#squadOrchestrator.runSquad({
+          projectName: submission.projectName,
+          ...(submission.cwd ? { cwd: submission.cwd } : {}),
+          targetNotePath: submission.targetNotePath,
+          goal: submission.goal,
+          subtasks: submission.subtasks,
+          permissionMode: submission.permissionMode,
+          stewardEnabled: submission.stewardEnabled,
+          stewardProvider: submission.stewardProvider,
+          autoFollowUp: submission.autoFollowUp,
+          readiness,
+        });
+        this.#triPane?.notifyJournalMutated(submission.targetNotePath);
+        await this.#refreshV2Journal();
+      },
+    });
+    modal.open();
+  }
+
+  async #submitInboxReply(
+    item: PendingReplyItem,
+    answerText: string,
+    mode: ReplyActionMode,
+  ): Promise<void> {
+    if (!this.#hostPort || !this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await sendReplyAndResume(
+      {
+        host: this.#hostPort,
+        queue: this.#v2Queue,
+        textPort: this.#v2TextPort,
+        customAcpByProvider: (provider) =>
+          this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
+      },
+      item,
+      answerText,
+      mode,
+    );
+    if (!outcome.ok && outcome.error) {
+      new Notice(outcome.error, 5_000);
+    }
+    if (item.sourcePath) {
+      this.#triPane?.notifyJournalMutated(item.sourcePath, item.lineNumber);
+    }
+    await this.#refreshV2Journal();
+  }
+
+  async #moveKanbanCardStatus(card: KanbanCardModel, nextStatus: V2TaskStatus): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = card.isMirror && card.mirrorCard
+      ? await syncMirrorCardStatus(this.#v2Queue, this.#v2TextPort, card.mirrorCard, nextStatus)
+      : await updateTaskStatus(
+          this.#v2Queue,
+          this.#v2TextPort,
+          card.sourcePath,
+          {
+            ...(card.blockId ? { blockId: card.blockId } : {}),
+            ...(card.lineNumber !== undefined ? { lineNumber: card.lineNumber } : {}),
+          },
+          nextStatus,
+        );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    this.#triPane?.notifyJournalMutated(card.sourcePath, card.lineNumber);
+    await this.#refreshV2Journal();
+  }
+
+  async #quickAddKanbanChild(
+    parentNode: JournalTaskNode,
+    title: string,
+    provider?: AgentProviderId,
+  ): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await appendKanbanChild(
+      this.#v2Queue,
+      this.#v2TextPort,
+      parentNode.path,
+      {
+        ...(parentNode.blockId ? { blockId: parentNode.blockId } : {}),
+        lineNumber: parentNode.lineNumber,
+      },
+      title,
+      provider,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    this.#triPane?.notifyJournalMutated(parentNode.path, parentNode.lineNumber);
+    await this.#refreshV2Journal();
+  }
+
+  async #bulkUpdateKanbanCards(
+    cards: readonly KanbanCardModel[],
+    nextStatus: V2TaskStatus,
+  ): Promise<void> {
+    for (const card of cards) {
+      await this.#moveKanbanCardStatus(card, nextStatus);
+    }
+  }
+
+  async #dispatchActiveCursorTaskCommand(): Promise<void> {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.file) return;
+    const lineNumber = view.editor.getCursor().line;
+    const lineText = view.editor.getLine(lineNumber);
+    const parsed = parseV2ListLine(lineText);
+    await this.#openDispatchModalForTask({
+      path: view.file.path,
+      lineNumber,
+      title: parsed?.title ?? lineText.trim(),
+      ...(parsed?.blockId ? { blockId: parsed.blockId } : {}),
+    });
+  }
+
+  async #toggleActiveBlockKanbanCommand(): Promise<void> {
+    if (!this.#kanbanStateStore) return;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.file) return;
+    const cursorLine = view.editor.getCursor().line;
+    const doc = parseJournalDocument(view.file.path, view.editor.getValue());
+    const parents = extractKanbanParentNodes(doc);
+    const match =
+      parents.find((p) => cursorLine >= p.lineNumber && cursorLine <= p.endLineNumber)
+      ?? parents[0];
+    if (!match) return;
+    const key = KanbanBoardStateStore.keyFor(view.file.path, match);
+    this.#kanbanStateStore.toggleExpanded(key);
+  }
+
   async #shutdown(): Promise<void> {
     this.#clearPomodoroTimer();
+    this.#activeHighlightDispose?.();
+    this.#activeHighlightDispose = undefined;
+    for (const unsub of this.#triPaneUnsubs.splice(0)) unsub();
+    this.#triPane?.dispose();
+    this.#triPane = undefined;
+    this.#replyWatcher?.dispose();
+    this.#replyWatcher = undefined;
+    this.#squadOrchestrator?.dispose();
+    this.#squadOrchestrator = undefined;
+    this.#acpDispatcher?.dispose();
+    this.#acpDispatcher = undefined;
+    this.#kanbanStateStore?.clear();
+    this.#kanbanStateStore = undefined;
+    this.#recordViewStateStore?.clear();
+    this.#recordViewStateStore = undefined;
     this.#agentDeckUnsubscribe?.();
     this.#agentDeckUnsubscribe = undefined;
     this.#agentDeckRuntime?.dispose();
