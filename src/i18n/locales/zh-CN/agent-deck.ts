@@ -88,4 +88,12 @@ export const zhCNAgentDeck = Object.freeze({
   "settings.longReplyFolderDesc": "超过字数阈值的长回复自动拆分为独立笔记并在日记中回链。",
   "settings.dispatchTimeout": "ACP 派发超时时间（分钟）",
   "settings.dispatchTimeoutDesc": "后台 CLI 派发允许的最长运行时间，超时后将终止子进程（默认 15 分钟）。",
+  "settings.schedulePreset": "螺旋作息预设",
+  "settings.schedulePresetDesc": "选择内置作息时间窗预设，或选择“自定义”沿用上方图表起止小时。",
+  "settings.scheduleEarlyBird": "早起型（06:00–21:00，切日 03:00）",
+  "settings.scheduleStandard": "标准型（08:00–23:00，切日 04:00）",
+  "settings.scheduleNightOwl": "夜猫型（10:00–次日 02:00，切日 05:00）",
+  "settings.scheduleCustom": "自定义（沿用上方图表起止小时）",
+  "settings.dayCutoffHour": "深夜逻辑切日小时",
+  "settings.dayCutoffHourDesc": "午夜后仍归属昨日工作日的小时数（0–6，0 表示按零点切日）。",
 } satisfies AgentDeckCatalog);

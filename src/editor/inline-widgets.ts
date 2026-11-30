@@ -282,7 +282,7 @@ export interface InlineWidgetsExtensionDependencies {
   readonly getActiveSessions: () => readonly DeduplicatedSession[];
   readonly getDispatchJobs: () => readonly DispatchJobRecord[];
   readonly getLocale?: () => string;
-  readonly onDispatchLine: (payload: TaskDragPayload) => void | Promise<void>;
+  readonly onDispatchLine: (payload: TaskDragPayload, shiftKey?: boolean) => void | Promise<void>;
   readonly onCancelJob?: (jobId: string) => void;
   readonly onRetryJob?: (jobId: string) => void | Promise<void>;
   readonly onSessionDroppedOnLine?: (
@@ -342,13 +342,13 @@ class StatusBadgeWidget extends WidgetType {
 
 class DispatchHandleWidget extends WidgetType {
   readonly #payload: TaskDragPayload;
-  readonly #onDispatch: (payload: TaskDragPayload) => void | Promise<void>;
+  readonly #onDispatch: (payload: TaskDragPayload, shiftKey?: boolean) => void | Promise<void>;
   readonly #title: string;
   readonly #ariaLabel: string;
 
   constructor(
     payload: TaskDragPayload,
-    onDispatch: (payload: TaskDragPayload) => void | Promise<void>,
+    onDispatch: (payload: TaskDragPayload, shiftKey?: boolean) => void | Promise<void>,
     title: string,
     ariaLabel: string,
   ) {
@@ -380,7 +380,7 @@ class DispatchHandleWidget extends WidgetType {
     btn.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      void this.#onDispatch(this.#payload);
+      void this.#onDispatch(this.#payload, event.shiftKey);
     });
     btn.addEventListener("dragstart", (event) => {
       event.dataTransfer?.setData(SPIRAL_TASK_DRAG_MIME, encodeTaskDragPayload(this.#payload));

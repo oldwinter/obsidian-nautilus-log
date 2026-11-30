@@ -161,6 +161,7 @@ export const enPlanner = Object.freeze({
   "v2.playbackStop": "Exit",
   "v2.pomoCustom": "Custom",
   "v2.pomoCustomMinutes": "Custom Pomodoro minutes",
+  "v2.pomoOverlapDetail": ({ titles }) => `⚠ Overlaps fixed event: ${titles}`,
   "v2.pomoOverlapWarning": ({ count }) => `⚠ Overlaps ${count} fixed event(s)`,
   "v2.pomoStart": "Start Pomodoro",
   "v2.pomoStop": "Stop",

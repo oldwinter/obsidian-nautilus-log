@@ -27,14 +27,40 @@ const PRIVATE_TAG_RE = /(?:^|[\s,(（])#private(?:\/[^\s,.)），。；;]+)?(?=$
 const MIN_FUZZY_TRIGRAM_OVERLAP_RATIO = 0.25;
 
 /**
- * In-memory per-(vaultDir, memoryFolder) corpus cache keyed by relative path with `{ mtimeMs, size }`.
- * Long-lived `--mcp` stdio sessions only re-read files whose mtime or size changed.
+ * In-memory per-(vaultDir, memoryFolder) corpus cache keyed by relative path with `{ mtimeMs, size }`,
+ * paired with a persistent incremental `:memory:` SQLite FTS5 trigram index and precomputed JS trigrams.
+ * Long-lived `--mcp` stdio sessions only re-read and incrementally re-index changed files.
  */
 const corpusCacheByKey = new Map();
+let cachedSqliteModulePromise;
+
+function closeCacheStateDb(state) {
+  if (state?.ftsDb) {
+    try {
+      state.ftsDb.close();
+    } catch {
+      // ignore close errors during teardown
+    }
+    state.ftsDb = null;
+    state.ftsStmtDelete = null;
+    state.ftsStmtInsert = null;
+    state.ftsStmtQueryAll = null;
+    state.ftsStmtQueryKind = null;
+    state.ftsInitialized = false;
+    state.ftsIndexedPaths.clear();
+  }
+}
 
 export function clearContextLayerCache() {
+  for (const state of corpusCacheByKey.values()) {
+    closeCacheStateDb(state);
+  }
   corpusCacheByKey.clear();
 }
+
+process.once("beforeExit", () => {
+  clearContextLayerCache();
+});
 
 function isExcludedAutoArtifact(relPath) {
   const normalized = relPath.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
@@ -111,7 +137,7 @@ function isPrivateMarkdown(relPath, content) {
             return true;
           }
         }
-      } else if (/^[ \t]+-[ \t]+/.test(line)) {
+      } else if (/^[ \t]*-[ \t]+/.test(line)) {
         const item = trimmed
           .replace(/^-[ \t]+/, "")
           .replace(/[ \t]+#.*$/, "")
@@ -215,17 +241,39 @@ function walkVaultMarkdownStats(vaultDir, currentDir = vaultDir, results = []) {
   return results;
 }
 
-function loadCachedVaultEntries(vaultDir, memoryFolder) {
+function getOrCreateCacheState(vaultDir, memoryFolder) {
   const cacheKey = `${path.resolve(vaultDir)}::${memoryFolder}`;
-  let entryMap = corpusCacheByKey.get(cacheKey);
-  if (!entryMap) {
-    entryMap = new Map();
-    corpusCacheByKey.set(cacheKey, entryMap);
+  let state = corpusCacheByKey.get(cacheKey);
+  if (!state) {
+    state = {
+      entries: new Map(),
+      ftsDb: null,
+      ftsAvailable: null,
+      ftsInitialized: false,
+      ftsStmtDelete: null,
+      ftsStmtInsert: null,
+      ftsStmtQueryAll: null,
+      ftsStmtQueryKind: null,
+      ftsIndexedPaths: new Set(),
+    };
+    corpusCacheByKey.set(cacheKey, state);
   }
+  return state;
+}
+
+function isIndexableEntry(entry) {
+  return Boolean(entry && !entry.isPrivate && (!entry.isMemory || entry.validMemory) && entry.doc);
+}
+
+function loadCachedVaultEntries(vaultDir, memoryFolder) {
+  const state = getOrCreateCacheState(vaultDir, memoryFolder);
+  const entryMap = state.entries;
 
   const cleanMemFolder = `${memoryFolder.replace(/\/+$/, "")}/`;
   const scanned = walkVaultMarkdownStats(vaultDir);
   const activePaths = new Set();
+  const addedOrModifiedPaths = [];
+  const removedPaths = [];
   let diskReads = 0;
   let cacheHits = 0;
 
@@ -245,6 +293,7 @@ function loadCachedVaultEntries(vaultDir, memoryFolder) {
       continue;
     }
 
+    addedOrModifiedPaths.push(item.relPath);
     const isPrivate = isPrivateMarkdown(item.relPath, content);
     const isMemory = item.relPath.startsWith(cleanMemFolder);
     if (isPrivate) {
@@ -262,11 +311,14 @@ function loadCachedVaultEntries(vaultDir, memoryFolder) {
     const fm = parseFrontmatterFields(content);
     let validMemory = true;
     if (isMemory) {
-      const state = (fm.get("state") ?? fm.get("status") ?? "").toLowerCase();
-      validMemory = state === "有效" || state === "valid" || state === "approved";
+      const stateVal = (fm.get("state") ?? fm.get("status") ?? "").toLowerCase();
+      validMemory = stateVal === "有效" || stateVal === "valid" || stateVal === "approved";
     }
     const title = fm.get("title") || path.basename(item.relPath, ".md");
     const body = stripFrontmatterAndAiSubtrees(content);
+    const titleLower = title.toLowerCase();
+    const hayLower = `${titleLower}\n${body.toLowerCase()}`;
+    const trigrams = buildTrigrams(hayLower.slice(0, 8000));
     entryMap.set(item.relPath, {
       mtimeMs: item.mtimeMs,
       size: item.size,
@@ -277,6 +329,9 @@ function loadCachedVaultEntries(vaultDir, memoryFolder) {
         path: item.relPath,
         kind: isMemory ? "memory" : "note",
         title,
+        titleLower,
+        hayLower,
+        trigrams,
         type: fm.get("type") || undefined,
         project: fm.get("project") || undefined,
         source: fm.get("source") || undefined,
@@ -288,10 +343,20 @@ function loadCachedVaultEntries(vaultDir, memoryFolder) {
 
   // Prune deleted files from cache
   for (const key of [...entryMap.keys()]) {
-    if (!activePaths.has(key)) entryMap.delete(key);
+    if (!activePaths.has(key)) {
+      entryMap.delete(key);
+      removedPaths.push(key);
+    }
   }
 
-  return { entries: [...entryMap.values()], diskReads, cacheHits };
+  return {
+    state,
+    entries: [...entryMap.values()],
+    addedOrModifiedPaths,
+    removedPaths,
+    diskReads,
+    cacheHits,
+  };
 }
 
 function buildTrigrams(text) {
@@ -307,11 +372,20 @@ function buildTrigrams(text) {
   return grams;
 }
 
-function scorePureTrigram(query, title, body) {
+function prepareQueryFeatures(query) {
   const qLower = query.toLowerCase().trim();
+  const tokens = qLower
+    ? qLower.split(/[\s,.;:!?/\\()[\]{}，。；：！？]+/).filter((t) => t.length >= 2)
+    : [];
+  const qGrams = qLower ? buildTrigrams(qLower) : new Set();
+  return { qLower, tokens, qGrams };
+}
+
+function scorePureTrigram(queryFeatures, doc) {
+  const { qLower, tokens, qGrams } = queryFeatures;
   if (!qLower) return 1;
-  const titleLower = title.toLowerCase();
-  const hay = `${titleLower}\n${body.toLowerCase()}`;
+  const titleLower = doc.titleLower;
+  const hay = doc.hayLower;
 
   let score = 0;
   let hasDirectHit = false;
@@ -324,7 +398,6 @@ function scorePureTrigram(query, title, body) {
     hasDirectHit = true;
   }
 
-  const tokens = qLower.split(/[\s,.;:!?/\\()[\]{}，。；：！？]+/).filter((t) => t.length >= 2);
   for (const tok of tokens) {
     if (titleLower.includes(tok)) {
       score += 4;
@@ -335,9 +408,8 @@ function scorePureTrigram(query, title, body) {
     }
   }
 
-  const qGrams = buildTrigrams(qLower);
   if (qGrams.size > 0) {
-    const hayGrams = buildTrigrams(hay.slice(0, 8000));
+    const hayGrams = doc.trigrams;
     let overlap = 0;
     for (const g of qGrams) {
       if (hayGrams.has(g)) overlap += 1;
@@ -351,31 +423,96 @@ function scorePureTrigram(query, title, body) {
   return Number(score.toFixed(3));
 }
 
-async function scoreWithOptionalSqliteFts5(docs, query) {
-  if (!query.trim() || docs.length === 0) return null;
+async function loadOptionalSqliteModule() {
+  if (!cachedSqliteModulePromise) {
+    cachedSqliteModulePromise = import("node:sqlite").catch(() => null);
+  }
+  return cachedSqliteModulePromise;
+}
+
+async function syncAndQuerySqliteFts5(state, addedOrModifiedPaths, removedPaths, mode, query) {
+  let ftsInserts = 0;
+  let ftsDeletes = 0;
+  let ftsRebuilds = 0;
+
+  if (state.ftsAvailable === false) {
+    return { boostByPath: null, ftsInserts, ftsDeletes, ftsRebuilds };
+  }
+
   try {
-    const sqliteMod = await import("node:sqlite");
-    if (!sqliteMod?.DatabaseSync) return null;
-    const db = new sqliteMod.DatabaseSync(":memory:");
-    try {
-      db.exec("CREATE VIRTUAL TABLE docs USING fts5(path UNINDEXED, title, body, tokenize='trigram');");
-      const insert = db.prepare("INSERT INTO docs (path, title, body) VALUES (?, ?, ?)");
-      for (const doc of docs) insert.run(doc.path, doc.title, doc.body);
-      const q = `"${query.replaceAll('"', '""')}"`;
-      const rows = db
-        .prepare("SELECT path, bm25(docs) AS rank FROM docs WHERE docs MATCH ? ORDER BY rank LIMIT 50")
-        .all(q);
-      const boostByPath = new Map();
-      for (const row of rows) {
-        const rank = typeof row.rank === "number" ? Math.abs(row.rank) : 1;
-        boostByPath.set(String(row.path), 10 + 1 / (1 + rank));
+    if (!state.ftsInitialized) {
+      const sqliteMod = await loadOptionalSqliteModule();
+      if (!sqliteMod?.DatabaseSync) {
+        state.ftsAvailable = false;
+        return { boostByPath: null, ftsInserts, ftsDeletes, ftsRebuilds };
       }
-      return boostByPath;
-    } finally {
-      db.close();
+      const db = new sqliteMod.DatabaseSync(":memory:");
+      db.exec(
+        "CREATE VIRTUAL TABLE docs USING fts5(path UNINDEXED, kind UNINDEXED, title, body, tokenize='trigram');",
+      );
+      state.ftsDb = db;
+      state.ftsAvailable = true;
+      state.ftsStmtDelete = db.prepare("DELETE FROM docs WHERE path = ?");
+      state.ftsStmtInsert = db.prepare("INSERT INTO docs (path, kind, title, body) VALUES (?, ?, ?, ?)");
+      state.ftsStmtQueryAll = db.prepare(
+        "SELECT path, bm25(docs) AS rank FROM docs WHERE docs MATCH ? ORDER BY rank LIMIT 50",
+      );
+      state.ftsStmtQueryKind = db.prepare(
+        "SELECT path, bm25(docs) AS rank FROM docs WHERE docs MATCH ? AND kind = ? ORDER BY rank LIMIT 50",
+      );
+      for (const [relPath, entry] of state.entries.entries()) {
+        if (!isIndexableEntry(entry)) continue;
+        state.ftsStmtInsert.run(entry.doc.path, entry.doc.kind, entry.doc.title, entry.doc.body);
+        state.ftsIndexedPaths.add(relPath);
+        ftsInserts += 1;
+      }
+      state.ftsInitialized = true;
+      ftsRebuilds = 1;
+    } else {
+      for (const relPath of removedPaths) {
+        if (state.ftsIndexedPaths.has(relPath)) {
+          state.ftsStmtDelete.run(relPath);
+          state.ftsIndexedPaths.delete(relPath);
+          ftsDeletes += 1;
+        }
+      }
+      for (const relPath of addedOrModifiedPaths) {
+        if (state.ftsIndexedPaths.has(relPath)) {
+          state.ftsStmtDelete.run(relPath);
+          state.ftsIndexedPaths.delete(relPath);
+          ftsDeletes += 1;
+        }
+        const entry = state.entries.get(relPath);
+        if (isIndexableEntry(entry)) {
+          state.ftsStmtInsert.run(entry.doc.path, entry.doc.kind, entry.doc.title, entry.doc.body);
+          state.ftsIndexedPaths.add(relPath);
+          ftsInserts += 1;
+        }
+      }
     }
+
+    if (!query.trim() || state.ftsIndexedPaths.size === 0) {
+      return { boostByPath: new Map(), ftsInserts, ftsDeletes, ftsRebuilds };
+    }
+
+    const q = `"${query.replaceAll('"', '""')}"`;
+    const rows =
+      mode === "memories"
+        ? state.ftsStmtQueryKind.all(q, "memory")
+        : mode === "notes"
+          ? state.ftsStmtQueryKind.all(q, "note")
+          : state.ftsStmtQueryAll.all(q);
+
+    const boostByPath = new Map();
+    for (const row of rows) {
+      const rank = typeof row.rank === "number" ? Math.abs(row.rank) : 1;
+      boostByPath.set(String(row.path), 10 + 1 / (1 + rank));
+    }
+    return { boostByPath, ftsInserts, ftsDeletes, ftsRebuilds };
   } catch {
-    return null;
+    closeCacheStateDb(state);
+    state.ftsAvailable = false;
+    return { boostByPath: null, ftsInserts: 0, ftsDeletes: 0, ftsRebuilds: 0 };
   }
 }
 
@@ -386,7 +523,8 @@ export async function queryVaultContext({
   mode = "all",
   memoryFolder = "记忆",
 }) {
-  const { entries, diskReads, cacheHits } = loadCachedVaultEntries(vaultDir, memoryFolder);
+  const { state, entries, addedOrModifiedPaths, removedPaths, diskReads, cacheHits } =
+    loadCachedVaultEntries(vaultDir, memoryFolder);
   const docs = [];
   let skippedPrivateCount = 0;
 
@@ -401,11 +539,12 @@ export async function queryVaultContext({
     if (entry.doc) docs.push(entry.doc);
   }
 
-  const ftsBoost = await scoreWithOptionalSqliteFts5(docs, query);
+  const fts = await syncAndQuerySqliteFts5(state, addedOrModifiedPaths, removedPaths, mode, query);
+  const queryFeatures = prepareQueryFeatures(query);
   const ranked = docs
     .map((doc) => {
-      const base = scorePureTrigram(query, doc.title, doc.body);
-      const boost = ftsBoost?.get(doc.path) ?? 0;
+      const base = scorePureTrigram(queryFeatures, doc);
+      const boost = fts.boostByPath?.get(doc.path) ?? 0;
       const score = Number((base + boost).toFixed(3));
       return {
         path: doc.path,
@@ -431,7 +570,14 @@ export async function queryVaultContext({
     skippedPrivateCount,
     diskReads,
     cacheHits,
-    engine: ftsBoost ? "sqlite-fts5-trigram" : "js-trigram",
+    stats: {
+      diskReads,
+      cacheHits,
+      ftsInserts: fts.ftsInserts,
+      ftsDeletes: fts.ftsDeletes,
+      ftsRebuilds: fts.ftsRebuilds,
+    },
+    engine: fts.boostByPath ? "sqlite-fts5-trigram" : "js-trigram",
     results: ranked,
   };
 }
@@ -461,6 +607,14 @@ function parseCliArgs(argv) {
 
 function runMcpStdioServer(vaultDir, memoryFolder) {
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  const shutdown = (exitCode) => {
+    clearContextLayerCache();
+    rl.close();
+    if (typeof exitCode === "number") process.exit(exitCode);
+  };
+  process.once("SIGINT", () => shutdown(0));
+  process.once("SIGTERM", () => shutdown(0));
+  rl.on("close", () => clearContextLayerCache());
   const writeMsg = (obj) => {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
   };
@@ -575,6 +729,7 @@ async function main() {
     mode: args.mode,
     memoryFolder: args.memoryFolder,
   });
+  clearContextLayerCache();
   if (args.json) {
     process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
     return;

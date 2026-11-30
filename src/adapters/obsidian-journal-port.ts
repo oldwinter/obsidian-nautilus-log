@@ -1,6 +1,6 @@
 import type { JournalPortWriteOutcome, JournalTextPort } from "../workspace/block-write-queue";
 
-const SUPPORTED_TEXT_EXTENSIONS = new Set(["md", "base"]);
+const SUPPORTED_TEXT_EXTENSIONS = new Set(["md", "base", "html", "json", "csv"]);
 
 export interface VaultFileLike {
   readonly path: string;

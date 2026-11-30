@@ -19,7 +19,7 @@ export const refreshJournalWidgetsEffect = StateEffect.define<void>();
  * or viewport-only transactions.
  */
 export function createJournalDocField(
-  getActiveFilePath: () => string | undefined,
+  getActiveFilePath: (state?: EditorState) => string | undefined,
   onParse?: (path: string) => void,
 ): StateField<JournalDocument> {
   const parse = (path: string, state: EditorState): JournalDocument => {
@@ -29,11 +29,11 @@ export function createJournalDocField(
 
   return StateField.define<JournalDocument>({
     create(state) {
-      return parse(getActiveFilePath() ?? "", state);
+      return parse(getActiveFilePath(state) ?? "", state);
     },
     update(value, tr) {
       const pathEffect = tr.effects.find((effect) => effect.is(setJournalPathEffect));
-      const nextPath = pathEffect ? pathEffect.value : (getActiveFilePath() ?? value.path);
+      const nextPath = pathEffect ? pathEffect.value : (getActiveFilePath(tr.state) ?? value.path);
       if (tr.docChanged || pathEffect !== undefined || nextPath !== value.path) {
         return parse(nextPath, tr.state);
       }

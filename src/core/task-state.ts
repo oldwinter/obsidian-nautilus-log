@@ -107,7 +107,7 @@ export const V2_STATUS_META: Readonly<Record<V2TaskStatus, V2TaskStatusMeta>> = 
     organizerSection: "todo",
     isActive: false,
     isTerminal: false,
-    isSchedulable: true,
+    isSchedulable: false,
     isHumanSettable: true,
   }),
   WAITING: Object.freeze({

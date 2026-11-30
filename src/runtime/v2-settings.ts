@@ -13,7 +13,7 @@ import type {
 export const DEFAULT_V2_SETTINGS: Readonly<V2Settings> = Object.freeze({
   schemaVersion: 1,
   journalModeEnabled: true,
-  schedulePreset: "standard",
+  schedulePreset: "custom",
   customStartHour: 8,
   customEndHour: 23,
   dayCutoffHour: 4,

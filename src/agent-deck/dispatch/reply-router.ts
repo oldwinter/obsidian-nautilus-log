@@ -42,6 +42,7 @@ export interface ReplyRouterDependencies {
   readonly textPort: JournalTextPort;
   readonly guardrails?: GuardrailCheckPort;
   readonly customAcpByProvider?: (provider: AgentProviderId) => CustomAcpProviderEntry | undefined;
+  readonly getTimeoutMs?: () => number;
 }
 
 export interface ReplyRouteOutcome {
@@ -492,9 +493,10 @@ export async function sendReplyAndResume(
     }
   }
 
+  const timeoutMs = Math.max(5_000, deps.getTimeoutMs?.() ?? 60_000);
   const spawn = await deps.host.spawnLocal(inv.command, inv.args, {
     ...(inv.cwd ? { cwd: inv.cwd } : {}),
-    timeoutMs: 60_000,
+    timeoutMs,
   });
 
   if (!spawn.ok) {

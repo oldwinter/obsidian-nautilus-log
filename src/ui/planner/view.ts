@@ -212,8 +212,9 @@ function snapshotFollows(
 }
 
 export function validatePlannerViewContext(context: PlannerViewContext): PlannerViewContext {
-  if (context.bounds.startMinutes < 0 || context.bounds.endMinutes > 24 * 60
-    || context.bounds.endMinutes <= context.bounds.startMinutes) {
+  if (context.bounds.startMinutes < 0 || context.bounds.endMinutes > 28 * 60
+    || context.bounds.endMinutes <= context.bounds.startMinutes
+    || context.bounds.endMinutes - context.bounds.startMinutes > 24 * 60) {
     throw new RangeError("Planner view requires valid same-day chart bounds");
   }
   return Object.freeze({
@@ -1188,6 +1189,9 @@ class PlannerSurfaceController implements PlannerSurface {
   #buildV2SyntheticProjection(v2Snap: PlannerV2Snapshot): RuntimePlanProjection {
     const items: PlanItem<RuntimePlanItemSource>[] = [];
     for (const fixed of v2Snap.journal.fixedEvents) {
+      if (fixed.status === "CANCELLED") continue;
+      const isDone = fixed.status === "DONE";
+      const durationMinutes = Math.max(1, fixed.endMinutes - fixed.startMinutes);
       items.push(
         Object.freeze({
           kind: "fixed-event" as const,
@@ -1197,13 +1201,13 @@ class PlannerSurfaceController implements PlannerSurface {
             sourceOrder: fixed.lineNumber,
           }),
           sourceOrder: fixed.lineNumber,
-          status: "plain" as const,
+          status: isDone ? ("done" as const) : ("plain" as const),
           label: fixed.title,
           startMinutes: fixed.startMinutes,
           endMinutes: fixed.endMinutes,
-          durationMinutes: Math.max(1, fixed.endMinutes - fixed.startMinutes),
-          progressPercent: 0,
-          remainingDurationMinutes: Math.max(1, fixed.endMinutes - fixed.startMinutes),
+          durationMinutes,
+          progressPercent: isDone ? 100 : 0,
+          remainingDurationMinutes: isDone ? 0 : durationMinutes,
           urgent: false,
           executionEligible: false,
           tokens: Object.freeze({}),
@@ -1212,15 +1216,17 @@ class PlannerSurfaceController implements PlannerSurface {
     }
     for (const task of v2Snap.journal.tasks) {
       if (task.status === "CANCELLED") continue;
-      const durationMinutes = Math.max(1, task.estimateMinutes ?? v2Snap.defaultDurationMinutes);
+      if (task.timeRange) continue;
       const isDone = task.status === "DONE";
+      if (!isDone && !V2_STATUS_META[task.status].isSchedulable) continue;
+      const durationMinutes = Math.max(1, task.estimateMinutes ?? v2Snap.defaultDurationMinutes);
       const progressPercent = isDone ? 100 : Math.max(0, Math.min(100, task.progressPercent));
       const remainingDurationMinutes = isDone
         ? 0
         : Math.max(1, Math.round(durationMinutes * (1 - progressPercent / 100)));
       const lastTiming = task.timingBlocks[task.timingBlocks.length - 1];
       const completionAnchorMinutes = isDone
-        ? (task.timeRange?.endMinutes ?? lastTiming?.endMinutes)
+        ? lastTiming?.endMinutes
         : undefined;
       items.push(
         Object.freeze({
@@ -1912,6 +1918,8 @@ class PlannerSurfaceController implements PlannerSurface {
           projection: pomoProjection,
           completedArcs: v2Snapshot.pomodoroState.completedArcs,
           ...(playbackMinute !== undefined ? { playbackMinute } : {}),
+          formatOverlapNote: (titles) =>
+            this.#messages.t("planner", "v2.pomoOverlapDetail", { titles }),
         }),
       );
       const packedTracks = packInnerAgentTracks(v2Snapshot.innerTracks, model.geometry.bounds);

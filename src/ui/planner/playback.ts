@@ -56,8 +56,9 @@ function browserScheduler(): PlannerAnimationScheduler {
 
 function validateBounds(bounds: PlannerPlaybackBounds): PlannerPlaybackBounds {
   if (!Number.isFinite(bounds.startMinutes) || !Number.isFinite(bounds.endMinutes)
-    || bounds.startMinutes < 0 || bounds.endMinutes > 24 * 60
-    || bounds.endMinutes <= bounds.startMinutes) {
+    || bounds.startMinutes < 0 || bounds.endMinutes > 28 * 60
+    || bounds.endMinutes <= bounds.startMinutes
+    || bounds.endMinutes - bounds.startMinutes > 24 * 60) {
     throw new RangeError("Planner playback requires valid same-day bounds");
   }
   return Object.freeze({ ...bounds });

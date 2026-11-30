@@ -21,7 +21,8 @@ import {
   settingsOnboardingKind,
   type SettingsOnboardingKind,
 } from "./settings-onboarding";
-import type { TimingWriteStyle, V2Settings } from "../core/v2-types";
+import { SCHEDULE_PRESETS } from "../core/spiral-v2";
+import type { SchedulePresetId, TimingWriteStyle, V2Settings } from "../core/v2-types";
 import { createMessages } from "../i18n/resolver";
 import { agentDeckNamespace, type AgentDeckMessages } from "../ui/deck/deck-view";
 import { insightsNamespace, type InsightsMessages } from "../ui/dreaming/memory-review-modal";
@@ -187,9 +188,33 @@ export class SpiralDaySettingTab extends PluginSettingTab {
         })));
 
     this.#select(containerEl, "settings.chartStart", current.chartStartHour, CHART_START,
-      (value) => ({ chartStartHour: value }));
+      (value) => ({ chartStartHour: value }),
+      async (value) => {
+        const v2 = this.#dependencies.v2;
+        if (!v2) return;
+        const latest = this.#dependencies.settings();
+        const prevPreset = v2.settings().schedulePreset;
+        await v2.update({
+          schedulePreset: "custom",
+          customStartHour: value,
+          customEndHour: latest.chartEndHour,
+        });
+        if (prevPreset !== "custom") this.display();
+      });
     this.#select(containerEl, "settings.chartEnd", current.chartEndHour, CHART_END,
-      (value) => ({ chartEndHour: value }));
+      (value) => ({ chartEndHour: value }),
+      async (value) => {
+        const v2 = this.#dependencies.v2;
+        if (!v2) return;
+        const latest = this.#dependencies.settings();
+        const prevPreset = v2.settings().schedulePreset;
+        await v2.update({
+          schedulePreset: "custom",
+          customStartHour: latest.chartStartHour,
+          customEndHour: value,
+        });
+        if (prevPreset !== "custom") this.display();
+      });
     this.#text(containerEl, "settings.componentPrefix", current.componentPrefix,
       (value) => ({ componentPrefix: value }), "settings.componentPrefixDesc");
     this.#select(containerEl, "settings.legendLength", current.legendMaxLength, LEGEND_LENGTH,
@@ -256,6 +281,71 @@ export class SpiralDaySettingTab extends PluginSettingTab {
     const sectionHeading = containerEl.ownerDocument.createElement("h3");
     sectionHeading.textContent = deckMessages.t("agentDeck", "settings.sectionTitle");
     containerEl.append(sectionHeading);
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.schedulePreset"))
+      .setDesc(deckMessages.t("agentDeck", "settings.schedulePresetDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          custom: deckMessages.t("agentDeck", "settings.scheduleCustom"),
+          "early-bird": deckMessages.t("agentDeck", "settings.scheduleEarlyBird"),
+          standard: deckMessages.t("agentDeck", "settings.scheduleStandard"),
+          "night-owl": deckMessages.t("agentDeck", "settings.scheduleNightOwl"),
+        })
+        .setValue(current.schedulePreset)
+        .onChange((value) => this.#run(generation, async () => {
+          const nextPreset: SchedulePresetId =
+            value === "early-bird" || value === "standard" || value === "night-owl" || value === "custom"
+              ? value
+              : "custom";
+          if (nextPreset === "custom") {
+            const base = this.#dependencies.settings();
+            await v2.update({
+              schedulePreset: "custom",
+              customStartHour: base.chartStartHour,
+              customEndHour: base.chartEndHour,
+            });
+          } else {
+            const presetCfg = SCHEDULE_PRESETS[nextPreset];
+            await v2.update({
+              schedulePreset: nextPreset,
+              dayCutoffHour: presetCfg.cutoffHour,
+            });
+          }
+          this.display();
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.dayCutoffHour"))
+      .setDesc(deckMessages.t("agentDeck", "settings.dayCutoffHourDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          "0": "00:00",
+          "1": "01:00",
+          "2": "02:00",
+          "3": "03:00",
+          "4": "04:00",
+          "5": "05:00",
+          "6": "06:00",
+        })
+        .setValue(String(Math.max(0, Math.min(6, current.dayCutoffHour))))
+        .onChange((value) => this.#run(generation, async () => {
+          const nextCutoff = Number.parseInt(value, 10);
+          if (!Number.isInteger(nextCutoff) || nextCutoff < 0 || nextCutoff > 6) return;
+          const active = v2.settings();
+          if (active.schedulePreset !== "custom" && nextCutoff !== SCHEDULE_PRESETS[active.schedulePreset].cutoffHour) {
+            const presetCfg = SCHEDULE_PRESETS[active.schedulePreset];
+            await v2.update({
+              schedulePreset: "custom",
+              customStartHour: presetCfg.startHour,
+              customEndHour: presetCfg.endHour,
+              dayCutoffHour: nextCutoff,
+            });
+            this.display();
+          } else {
+            await v2.update({ dayCutoffHour: nextCutoff });
+          }
+        })));
 
     new Setting(containerEl)
       .setName(deckMessages.t("agentDeck", "settings.agentDeckEnabled"))
@@ -481,6 +571,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
     current: Value,
     values: readonly Value[],
     patch: (value: Value) => Pick<PluginSettings, Key>,
+    afterUpdate?: (value: Value) => void | Promise<void>,
   ): void {
     const generation = this.#displayGeneration;
     new Setting(container)
@@ -488,8 +579,11 @@ export class SpiralDaySettingTab extends PluginSettingTab {
       .addDropdown((dropdown) => dropdown
         .addOptions(choices(values))
         .setValue(String(current))
-        .onChange((value) => this.#run(generation, () =>
-          this.#dependencies.update(patch(Number(value) as Value)))));
+        .onChange((value) => this.#run(generation, async () => {
+          const numeric = Number(value) as Value;
+          await this.#dependencies.update(patch(numeric));
+          if (afterUpdate) await afterUpdate(numeric);
+        })));
   }
 
   #text<Key extends keyof PluginSettings>(

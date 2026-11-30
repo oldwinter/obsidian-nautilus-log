@@ -161,6 +161,7 @@ export const zhCNPlanner = Object.freeze({
   "v2.playbackStop": "退出",
   "v2.pomoCustom": "自定义",
   "v2.pomoCustomMinutes": "自定义番茄钟分钟数",
+  "v2.pomoOverlapDetail": ({ titles }) => `⚠ 覆盖固定日程: ${titles}`,
   "v2.pomoOverlapWarning": ({ count }) => `⚠ 与 ${count} 个固定日程重叠`,
   "v2.pomoStart": "开始番茄钟",
   "v2.pomoStop": "结束",

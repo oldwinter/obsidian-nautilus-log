@@ -1,6 +1,6 @@
 import {
   classifyToolInvocationRisk,
-  matchesAllowlist,
+  isSecurityMatchAllowlisted,
   parseAllowlistFromMarkdown,
 } from "../../core/security-rules";
 import type { AllowlistRule } from "../../core/v2-types";
@@ -82,15 +82,14 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
       return Object.freeze({ allowed: true });
     }
 
-    const cmdPermitted =
-      cmdHighRisks.length === 0
-      || matchesAllowlist(this.#cachedRules, commandOnly, cmdClassified.riskyPaths, request.cwd);
+    const blockedCmdRisks = cmdHighRisks.filter(
+      (match) => !isSecurityMatchAllowlisted(this.#cachedRules, commandOnly, match, request.cwd),
+    );
+    const blockedPromptRisks = promptHighRisks.filter(
+      (match) => !isSecurityMatchAllowlisted(this.#cachedRules, promptOnly, match, request.cwd),
+    );
 
-    const promptPermitted =
-      promptHighRisks.length === 0
-      || matchesAllowlist(this.#cachedRules, promptOnly, promptClassified.riskyPaths, request.cwd);
-
-    if (cmdPermitted && promptPermitted) {
+    if (blockedCmdRisks.length === 0 && blockedPromptRisks.length === 0) {
       return Object.freeze({ allowed: true });
     }
 
@@ -102,10 +101,9 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
       "高危网络与远程执行": "High-risk network / remote execution",
       "越界目录写入": "Out-of-workspace directory write",
     };
-    const blockedCategories = [
-      ...(!cmdPermitted ? cmdHighRisks : []),
-      ...(!promptPermitted ? promptHighRisks : []),
-    ].map((r) => (isZh ? r.category : (enCategoryMap[r.category] ?? r.ruleId)));
+    const blockedCategories = [...blockedCmdRisks, ...blockedPromptRisks].map((r) =>
+      isZh ? r.category : (enCategoryMap[r.category] ?? r.ruleId),
+    );
     const categories = [...new Set(blockedCategories)].join(" / ");
     return Object.freeze({
       allowed: false,

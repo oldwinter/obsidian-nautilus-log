@@ -88,8 +88,9 @@ function finite(value: number, name: string): number {
 export function validatePlannerTimeBounds(bounds: PlannerTimeBounds): PlannerTimeBounds {
   finite(bounds.startMinutes, "startMinutes");
   finite(bounds.endMinutes, "endMinutes");
-  if (bounds.startMinutes < 0 || bounds.endMinutes > 24 * 60
-    || bounds.endMinutes <= bounds.startMinutes) {
+  if (bounds.startMinutes < 0 || bounds.endMinutes > 28 * 60
+    || bounds.endMinutes <= bounds.startMinutes
+    || bounds.endMinutes - bounds.startMinutes > 24 * 60) {
     throw new RangeError("Planner bounds must be inside one day with end after start");
   }
   return Object.freeze({ ...bounds });

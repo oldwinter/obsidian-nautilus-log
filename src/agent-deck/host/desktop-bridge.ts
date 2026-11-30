@@ -412,7 +412,16 @@ export function createDesktopHostPort(): LocalHostPort {
           return;
         }
 
+        let childExited = false;
+        const clearSigkillTimer = (): void => {
+          if (sigkillTimer !== undefined) {
+            clearTimeout(sigkillTimer);
+            sigkillTimer = undefined;
+          }
+        };
+
         const terminateChild = (): void => {
+          if (childExited) return;
           try {
             child.kill("SIGTERM");
           } catch {
@@ -420,8 +429,10 @@ export function createDesktopHostPort(): LocalHostPort {
           }
           if (sigkillTimer === undefined) {
             sigkillTimer = setTimeout(() => {
+              sigkillTimer = undefined;
+              if (childExited) return;
               try {
-                if (child.exitCode === null && !child.killed) {
+                if (child.exitCode === null && child.signalCode === null) {
                   child.kill("SIGKILL");
                 }
               } catch {
@@ -444,10 +455,7 @@ export function createDesktopHostPort(): LocalHostPort {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          if (sigkillTimer !== undefined) {
-            clearTimeout(sigkillTimer);
-            sigkillTimer = undefined;
-          }
+          if (childExited) clearSigkillTimer();
           signal?.removeEventListener("abort", onAbort);
           resolve(
             Object.freeze({
@@ -487,10 +495,19 @@ export function createDesktopHostPort(): LocalHostPort {
         });
 
         child.on("error", (err: NodeJS.ErrnoException) => {
+          childExited = true;
+          clearSigkillTimer();
           finish(null, err.code ?? "spawn-error");
         });
 
+        child.on("exit", () => {
+          childExited = true;
+          clearSigkillTimer();
+        });
+
         child.on("close", (code) => {
+          childExited = true;
+          clearSigkillTimer();
           finish(code);
         });
       });

@@ -1,5 +1,7 @@
+import type { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
+  editorInfoField,
   MarkdownView,
   Notice,
   Plugin,
@@ -123,6 +125,7 @@ import { splitGoalBySquadTemplate } from "./core/squad-planner";
 import type {
   AgentProviderId,
   CustomAcpProviderEntry,
+  DayCutoffConfig,
   InnerTrackSpan,
   JournalDocument,
   JournalTaskNode,
@@ -312,11 +315,6 @@ class ObsidianVaultTextAccess implements TextAccess {
   }
 }
 
-function logicalDateAt(clock: RealSystemClock): LogicalDate {
-  const parts = zonedTimeParts(clock.now(), clock.timeZone());
-  return Object.freeze({ year: parts.year, month: parts.month, day: parts.day });
-}
-
 function sameDate(left: LogicalDate, right: LogicalDate): boolean {
   return left.year === right.year && left.month === right.month && left.day === right.day;
 }
@@ -486,7 +484,7 @@ export default class SpiralDayPlugin extends Plugin {
         label,
       }),
       notify: (message, timeoutMs) => new Notice(message, timeoutMs),
-      today: () => logicalDateAt(this.#requireClock()),
+      today: () => this.#effectiveTodayDate(),
       selectDate: async (date) => {
         this.#reviewDate = date ? Object.freeze({ ...date }) : undefined;
         await this.#refreshReview();
@@ -497,8 +495,7 @@ export default class SpiralDayPlugin extends Plugin {
         const clock = this.#requireClock();
         const execution = this.#requireExecution().snapshot;
         const sample = clock.sample();
-        const local = zonedTimeParts(sample.wallEpochMs, sample.timeZone);
-        const today = Object.freeze({ year: local.year, month: local.month, day: local.day });
+        const today = this.#effectiveTodayDate();
         if (!execution.writeBlocked && !this.#reviewDate && coordinator.snapshot.state === "ready"
           && !sameDate(coordinator.snapshot.displayedDate, today)) {
           this.#requestReviewRefresh();
@@ -645,6 +642,7 @@ export default class SpiralDayPlugin extends Plugin {
             ...(this.#guardrailEnforcer ? { guardrails: this.#guardrailEnforcer } : {}),
             customAcpByProvider: (provider) =>
               this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
+            getTimeoutMs: () => this.#v2Settings?.settings.dispatchTimeoutMs ?? 900_000,
           },
           item,
           reply.answer,
@@ -667,6 +665,22 @@ export default class SpiralDayPlugin extends Plugin {
       }),
     );
     this.registerEvent(
+      this.app.workspace.on("file-open", (file) => {
+        if (this.#stopping || !file || !(file instanceof TFile) || file.extension !== "md") return;
+        const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const editorText = activeView?.file?.path === file.path ? activeView.editor?.getValue() : undefined;
+        if (typeof editorText === "string") {
+          this.#replyWatcher?.seedDocument(file.path, editorText);
+          return;
+        }
+        void this.app.vault.cachedRead(file)
+          .then((content) => {
+            if (!this.#stopping) this.#replyWatcher?.seedDocument(file.path, content);
+          })
+          .catch(() => undefined);
+      }),
+    );
+    this.registerEvent(
       this.app.workspace.on("active-leaf-change", () => {
         if (this.#stopping) return;
         const currentPath = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
@@ -684,28 +698,30 @@ export default class SpiralDayPlugin extends Plugin {
         getCustomAcpProviders: () => this.#v2Settings?.settings.customAcpProviders ?? [],
       }),
     );
-    const sharedJournalDocField = createJournalDocField(
-      () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
-    );
+    const resolveEditorFilePath = (state?: EditorState): string | undefined => {
+      if (state && editorInfoField) {
+        try {
+          const info = state.field(editorInfoField, false);
+          if (info?.file?.path) return info.file.path;
+        } catch {
+          // Fall back to active view below when editorInfoField is absent
+        }
+      }
+      return this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+    };
+    const sharedJournalDocField = createJournalDocField(resolveEditorFilePath);
     const replyCursorListener = EditorView.updateListener.of((update) => {
       if (this.#stopping) return;
-      const path = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+      const path = resolveEditorFilePath(update.state);
       if (!path) return;
       const cursorLine = update.state.doc.lineAt(update.state.selection.main.head).number - 1;
-      if (update.docChanged) {
-        this.#lastEditedCursorLine = Object.freeze({ path, lineNumber: cursorLine });
-        return;
-      }
-      if (!update.selectionSet) return;
-      if (
-        this.#lastEditedCursorLine
-        && this.#lastEditedCursorLine.path === path
-        && this.#lastEditedCursorLine.lineNumber !== cursorLine
-        && this.#v2Queue
-        && this.#v2TextPort
-      ) {
-        const left = this.#lastEditedCursorLine;
-        this.#lastEditedCursorLine = undefined;
+      const prev = this.#lastEditedCursorLine;
+      const leftPreviousLine = Boolean(prev && prev.path === path && prev.lineNumber !== cursorLine);
+      if (leftPreviousLine && prev && this.#v2Queue && this.#v2TextPort) {
+        const left = prev;
+        this.#lastEditedCursorLine = update.docChanged
+          ? Object.freeze({ path, lineNumber: cursorLine })
+          : undefined;
         const parsedDoc = update.state.field(sharedJournalDocField, false);
         const section = parsedDoc?.sections.find(
           (s) => left.lineNumber >= s.startLine && left.lineNumber <= s.endLine,
@@ -718,8 +734,12 @@ export default class SpiralDayPlugin extends Plugin {
           left.lineNumber,
           underTodos,
         ).catch(() => undefined);
+      } else if (update.docChanged) {
+        this.#lastEditedCursorLine = Object.freeze({ path, lineNumber: cursorLine });
       }
-      void this.#replyWatcher?.onCursorMoved(path, cursorLine).catch(() => undefined);
+      if ((!update.docChanged && update.selectionSet) || (update.docChanged && leftPreviousLine)) {
+        void this.#replyWatcher?.onCursorMoved(path, cursorLine).catch(() => undefined);
+      }
     });
     this.registerEditorExtension([
       sharedJournalDocField,
@@ -738,7 +758,11 @@ export default class SpiralDayPlugin extends Plugin {
             unsubDisp?.();
           };
         },
-        onDispatchLine: (payload) => this.#openDispatchModalForTask(payload),
+        onDispatchLine: (payload, shiftKey) => {
+          if (shiftKey) return this.#openDispatchModalForTask(payload);
+          const defaultProvider = this.#v2Settings?.settings.primaryAgents[0] ?? "claude";
+          return this.#onTaskDroppedOnAgent(payload, defaultProvider, false);
+        },
         onCancelJob: (jobId) => {
           this.#acpDispatcher?.cancel(jobId);
         },
@@ -942,20 +966,12 @@ export default class SpiralDayPlugin extends Plugin {
         },
       },
       resolveContext: (logicalDate, leaf) => {
-        const v2 = this.#v2Settings?.settings;
-        const baseSettings = this.#requirePluginData().data.settings;
-        const cutoff = v2
-          ? resolveDayCutoffConfig(v2.schedulePreset, {
-              startHour: baseSettings.chartStartHour,
-              endHour: baseSettings.chartEndHour,
-              cutoffHour: v2.dayCutoffHour,
-            })
-          : undefined;
+        const cutoff = this.#resolveEffectiveScheduleConfig();
         return {
           logicalDate,
           bounds: {
-            startMinutes: (cutoff ? cutoff.startHour : baseSettings.chartStartHour) * 60,
-            endMinutes: (cutoff ? cutoff.endHour : baseSettings.chartEndHour) * 60,
+            startMinutes: cutoff.startHour * 60,
+            endMinutes: cutoff.endHour * 60,
           },
           hostContext: hostContextFor(leaf, this.app.workspace.rightSplit),
         };
@@ -987,7 +1003,7 @@ export default class SpiralDayPlugin extends Plugin {
       "shell",
       this.#requireMessages().t("planner", "ribbon.openPlanner"),
       () => {
-        void openPlannerView(this.app, logicalDateAt(this.#requireClock()))
+        void openPlannerView(this.app, this.#effectiveTodayDate())
           .then(() => {
             if (this.#planSnapshot?.state === "missing") {
               new Notice(
@@ -1081,7 +1097,7 @@ export default class SpiralDayPlugin extends Plugin {
             ...(parsed?.blockId ? { blockId: parsed.blockId } : {}),
           },
           defaultProvider,
-          true,
+          false,
         );
       },
       onDelegateChooseModel: async (editor, info) => {
@@ -1426,6 +1442,9 @@ export default class SpiralDayPlugin extends Plugin {
   async #updateSettings(patch: Partial<PluginSettings>): Promise<void> {
     await this.#requireProjectionRuntime().updateSettings(patch);
     if (patch.language) this.#requireMessages().setLocale(patch.language);
+    if (patch.chartStartHour !== undefined || patch.chartEndHour !== undefined) {
+      this.#refreshOpenPlannerContexts();
+    }
     await this.#execution?.refresh();
     this.#requestReviewRefresh();
   }
@@ -1461,15 +1480,15 @@ export default class SpiralDayPlugin extends Plugin {
 
   #connectTodayPlan(): void {
     this.#planConnection = this.#requireProjectionRuntime().connect(
-      { logicalDate: logicalDateAt(this.#requireClock()) },
+      { logicalDate: this.#effectiveTodayDate() },
       (snapshot) => {
         this.#planSnapshot = snapshot;
-        const today = logicalDateAt(this.#requireClock());
+        const today = this.#effectiveTodayDate();
         if (!sameDate(snapshot.revision.logicalDate, today)) {
           queueMicrotask(() => {
             if (this.#stopping) return;
             const current = this.#planSnapshot;
-            const currentToday = logicalDateAt(this.#requireClock());
+            const currentToday = this.#effectiveTodayDate();
             if (current && !sameDate(current.revision.logicalDate, currentToday)) {
               this.#planConnection?.setContext({ logicalDate: currentToday });
             }
@@ -1487,7 +1506,7 @@ export default class SpiralDayPlugin extends Plugin {
   #subscribePlan(listener: (snapshot: RuntimeSnapshot<RuntimePlanProjection>) => void): Unsubscribe {
     this.#planListeners.add(listener);
     const snapshot = this.#planSnapshot;
-    if (snapshot && sameDate(snapshot.revision.logicalDate, logicalDateAt(this.#requireClock()))) {
+    if (snapshot && sameDate(snapshot.revision.logicalDate, this.#effectiveTodayDate())) {
       listener(snapshot);
     }
     return () => this.#planListeners.delete(listener);
@@ -1669,7 +1688,7 @@ export default class SpiralDayPlugin extends Plugin {
       const outcome = await insertPrimaryPlan({
         app: this.app,
         locale: () => messages.locale,
-        today: () => logicalDateAt(clock),
+        today: () => this.#effectiveTodayDate(),
         configuration: () => ({
           folder: pluginData.data.settings.dailyNoteFolder,
           format: pluginData.data.settings.dailyNoteFormat,
@@ -1694,7 +1713,7 @@ export default class SpiralDayPlugin extends Plugin {
     const clock = this.#clock;
     const pluginData = this.#pluginData;
     if (!clock || !pluginData) return null;
-    const resolved = resolveDailyNotePath(logicalDateAt(clock), {
+    const resolved = resolveDailyNotePath(this.#effectiveTodayDate(), {
       folder: pluginData.data.settings.dailyNoteFolder,
       format: pluginData.data.settings.dailyNoteFormat,
     });
@@ -1785,18 +1804,36 @@ export default class SpiralDayPlugin extends Plugin {
     }) as unknown as InsightsMessages;
   }
 
+  #resolveEffectiveScheduleConfig(): DayCutoffConfig {
+    const baseSettings = this.#pluginData?.data.settings;
+    const baseStart = baseSettings?.chartStartHour ?? 5;
+    const baseEnd = baseSettings?.chartEndHour ?? 21;
+    const v2 = this.#v2Settings?.settings;
+    if (!v2) {
+      return Object.freeze({ preset: "custom", startHour: baseStart, endHour: baseEnd, cutoffHour: 0 });
+    }
+    return resolveDayCutoffConfig(v2.schedulePreset, {
+      startHour: baseStart,
+      endHour: v2.customEndHour > 24 ? v2.customEndHour : baseEnd,
+      cutoffHour: v2.dayCutoffHour,
+    });
+  }
+
   #effectiveTodayDate(): LogicalDate {
     const clock = this.#requireClock();
     const parts = zonedTimeParts(clock.now(), clock.timeZone());
     const raw: LogicalDate = Object.freeze({ year: parts.year, month: parts.month, day: parts.day });
     const v2 = this.#v2Settings?.settings;
-    if (!v2) return raw;
-    const cutoff = resolveDayCutoffConfig(v2.schedulePreset, {
-      startHour: this.#pluginData?.data.settings.chartStartHour ?? 8,
-      endHour: this.#pluginData?.data.settings.chartEndHour ?? 23,
-      cutoffHour: v2.dayCutoffHour,
-    });
+    if (!v2 || !v2.journalModeEnabled) return raw;
+    const cutoff = this.#resolveEffectiveScheduleConfig();
     return resolveEffectiveLogicalDate(raw, parts.hour, cutoff.cutoffHour);
+  }
+
+  #refreshOpenPlannerContexts(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(PLANNER_VIEW_TYPE)) {
+      const view = leaf.view as { onResize?: () => void } | undefined;
+      view?.onResize?.();
+    }
   }
 
   #onV2SettingsChanged(next: V2Settings): void {
@@ -1817,6 +1854,10 @@ export default class SpiralDayPlugin extends Plugin {
         this.#menubarBridge?.stop();
       }
     }
+    if (this.#clock) {
+      this.#planConnection?.setContext({ logicalDate: this.#effectiveTodayDate() });
+    }
+    this.#refreshOpenPlannerContexts();
     this.#emitV2();
   }
 
@@ -2084,12 +2125,7 @@ export default class SpiralDayPlugin extends Plugin {
     const rawMinutes = parts.hour * 60 + parts.minute + ((nowMs % 60_000) + 60_000) % 60_000 / 60_000;
     const v2 = this.#v2Settings?.settings;
     if (!v2) return rawMinutes;
-    const cutoff = resolveDayCutoffConfig(v2.schedulePreset, {
-      startHour: this.#pluginData?.data.settings.chartStartHour ?? 8,
-      endHour: this.#pluginData?.data.settings.chartEndHour ?? 23,
-      cutoffHour: v2.dayCutoffHour,
-    });
-    return mapToExtendedDayMinute(rawMinutes, cutoff);
+    return mapToExtendedDayMinute(rawMinutes, this.#resolveEffectiveScheduleConfig());
   }
 
   #clearPomodoroTimer(): void {
@@ -2345,7 +2381,7 @@ export default class SpiralDayPlugin extends Plugin {
       new Notice(this.#requireMessages().t("planner", "v2.noticeArchiveNone"), 4_000);
       return;
     }
-    const today = logicalDateAt(this.#clock);
+    const today = this.#effectiveTodayDate();
     const dateKey = `${String(today.year).padStart(4, "0")}-${String(today.month).padStart(2, "0")}-${String(today.day).padStart(2, "0")}`;
     const outcome = await applyArchiveCompletedAiTasks(
       this.#v2Queue,
@@ -2847,6 +2883,7 @@ export default class SpiralDayPlugin extends Plugin {
         ...(this.#guardrailEnforcer ? { guardrails: this.#guardrailEnforcer } : {}),
         customAcpByProvider: (provider) =>
           this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
+        getTimeoutMs: () => this.#v2Settings?.settings.dispatchTimeoutMs ?? 900_000,
       },
       item,
       answerText,
@@ -2967,7 +3004,7 @@ export default class SpiralDayPlugin extends Plugin {
     if (todayPath) {
       const content = await this.#v2TextPort.read(todayPath);
       if (content !== undefined) {
-        const today = logicalDateAt(this.#clock);
+        const today = this.#effectiveTodayDate();
         const date = `${String(today.year).padStart(4, "0")}-${String(today.month).padStart(2, "0")}-${String(today.day).padStart(2, "0")}`;
         sourceNotes.push({ path: todayPath, date, content });
       }
@@ -3050,13 +3087,7 @@ export default class SpiralDayPlugin extends Plugin {
   async #copyCollaborationBriefCommand(): Promise<void> {
     const sessions = this.#agentDeckRuntime?.snapshot.allSessions ?? [];
     const settings = this.#v2Settings?.settings;
-    const cutoff = settings
-      ? resolveDayCutoffConfig(settings.schedulePreset, {
-          startHour: this.#pluginData?.data.settings.chartStartHour ?? 8,
-          endHour: this.#pluginData?.data.settings.chartEndHour ?? 23,
-          cutoffHour: settings.dayCutoffHour,
-        })
-      : undefined;
+    const cutoff = settings ? this.#resolveEffectiveScheduleConfig() : undefined;
     const locale = this.#requireMessages().locale;
     const report = buildCollaborationDashboard(sessions, {
       preset: "30d",

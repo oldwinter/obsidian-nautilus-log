@@ -75,7 +75,7 @@ function hasPrivateFrontmatterTag(frontmatter: string): boolean {
       }
       continue;
     }
-    if (/^[ \t]+-[ \t]+/.test(line)) {
+    if (/^[ \t]*-[ \t]+/.test(line)) {
       const item = trimmed
         .replace(/^-[ \t]+/, "")
         .replace(/[ \t]+#.*$/, "")

@@ -38,12 +38,12 @@
 
 .spiral-day-cm-status-badge[data-tone="toreview"] {
   background: rgba(15, 118, 110, 0.15);
-  color: #0f766e;
+  color: #115e59;
 }
 
 .spiral-day-cm-status-badge[data-tone="done"] {
   background: rgba(21, 128, 61, 0.14);
-  color: #15803d;
+  color: #166534;
 }
 
 .spiral-day-cm-status-badge[data-tone="paused"],

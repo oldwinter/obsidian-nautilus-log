@@ -791,6 +791,7 @@ async function createLifecycleBundle() {
       build.onLoad({ filter: /.*/, namespace: "foundation" }, () => ({
         contents: `
           const classList = () => ({ add() {}, remove() {} });
+          export const editorInfoField = { spec: {} };
           export class TFile {}
           export class MarkdownView {}
           export class ItemView {}

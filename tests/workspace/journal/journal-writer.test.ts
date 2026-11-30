@@ -149,7 +149,7 @@ test("validateV2Settings repairs invalid input safely and V2SettingsStore notifi
     archiveNotePath: "   ",
   });
   assert.equal(repaired.repaired, true);
-  assert.equal(repaired.settings.schedulePreset, "standard");
+  assert.equal(repaired.settings.schedulePreset, DEFAULT_V2_SETTINGS.schedulePreset);
   assert.equal(repaired.settings.customEndHour, 21);
   assert.equal(repaired.settings.dayCutoffHour, 4);
   assert.equal(repaired.settings.defaultPomodoroMinutes, 25);

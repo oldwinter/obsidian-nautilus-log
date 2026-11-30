@@ -656,13 +656,17 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
       const key = KanbanBoardStateStore.keyFor(path, parentNode);
       const st = deps.stateStore.get(key);
       const mirrors = deps.getResolvedMirrors?.(parentNode) ?? [];
-      const sig = `${key}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${mirrors.length}|${parentNode.children.map((c) => `${c.status}:${c.title}`).join(",")}`;
+      const locale = deps.getLocale();
+      const mirrorSig = mirrors
+        .map((m) => `${m.resolvedPath}:${m.ref.targetBlockId}:${m.status}:${m.title}:${m.available ? 1 : 0}:${m.priority ?? ""}:${m.provider ?? ""}`)
+        .join(",");
+      const sig = `${key}|${locale}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${mirrors.length}|${parentNode.children.map((c) => `${c.status}:${c.title}`).join(",")}|${mirrorSig}`;
       const renderOpts: RenderFractalKanbanOptions = {
         path,
         parentNode,
         resolvedMirrors: mirrors,
         stateStore: deps.stateStore,
-        locale: deps.getLocale(),
+        locale,
         ...(deps.getAvailableProviders ? { availableProviders: deps.getAvailableProviders() } : {}),
         onMoveCardStatus: deps.onMoveCardStatus,
         onQuickAddChild: deps.onQuickAddChild,

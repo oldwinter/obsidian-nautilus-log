@@ -56,6 +56,7 @@ export interface RenderPomodoroRailOptions {
   readonly projection: PomodoroProjection;
   readonly completedArcs: readonly CompletedPomodoroArc[];
   readonly playbackMinute?: number;
+  readonly formatOverlapNote?: (titles: string) => string;
 }
 
 /**
@@ -133,8 +134,9 @@ export function renderPomodoroRailLayer(
       dot.dataset.overlap = "true";
     }
     const title = svgEl(doc, "title");
+    const overlapTitles = projection.overlappingFixedEvents.map((e) => e.title).join(", ");
     const overlapNote = projection.overlappingFixedEvents.length > 0
-      ? ` ⚠ 覆盖固定日程: ${projection.overlappingFixedEvents.map((e) => e.title).join(", ")}`
+      ? ` ${options.formatOverlapNote ? options.formatOverlapNote(overlapTitles) : `⚠ Overlaps fixed event: ${overlapTitles}`}`
       : "";
     title.textContent = `🍅 ${projection.countdownLabel} → ${formatClockHHMM(projection.endDotMinute)}${overlapNote}`;
     dot.append(title);

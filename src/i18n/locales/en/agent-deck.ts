@@ -113,6 +113,14 @@ export const enAgentDeck = Object.freeze({
   "settings.longReplyFolderDesc": "Replies longer than the inline threshold are saved here and linked back cleanly.",
   "settings.dispatchTimeout": "ACP dispatch timeout (minutes)",
   "settings.dispatchTimeoutDesc": "Maximum runtime before a background CLI dispatch is aborted (default 15 min).",
+  "settings.schedulePreset": "Spiral schedule preset",
+  "settings.schedulePresetDesc": "Choose a built-in day window preset or Custom to use Chart start/end hours above.",
+  "settings.scheduleEarlyBird": "Early Bird (06:00–21:00, cutoff 03:00)",
+  "settings.scheduleStandard": "Standard (08:00–23:00, cutoff 04:00)",
+  "settings.scheduleNightOwl": "Night Owl (10:00–02:00 next day, cutoff 05:00)",
+  "settings.scheduleCustom": "Custom (uses Chart start/end hours)",
+  "settings.dayCutoffHour": "Late-night day cutoff hour",
+  "settings.dayCutoffHourDesc": "Hours after midnight (0–6) that still belong to yesterday's logical workday (0 = midnight).",
 });
 
 export type AgentDeckCatalog = Readonly<{

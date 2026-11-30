@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { LogicalDate } from "../../../src/core/day.ts";
-import { createIdlePomodoroState } from "../../../src/core/pomo-rail.ts";
+import { createIdlePomodoroState, startPomodoro } from "../../../src/core/pomo-rail.ts";
+import {
+  resolveDayCutoffConfig,
+  resolveEffectiveLogicalDate,
+} from "../../../src/core/spiral-v2.ts";
 import {
   createProjectionRevision,
   missingSnapshot,
 } from "../../../src/runtime/snapshots.ts";
+import { DEFAULT_V2_SETTINGS } from "../../../src/runtime/v2-settings.ts";
+import { formatClockMinute } from "../../../src/ui/planner/diagnostics.ts";
+import { validatePlannerTimeBounds } from "../../../src/ui/planner/geometry.ts";
+import { createPlannerPlayback } from "../../../src/ui/planner/playback.ts";
 import {
   mountPlannerSurface,
+  validatePlannerViewContext,
   type PlannerRuntimePort,
   type PlannerV2Snapshot,
 } from "../../../src/ui/planner/view.ts";
@@ -199,7 +208,7 @@ test("P1-8: Pure v2 Daily Note renders full Spiral V2 without legacy plan marker
     [
       "# 2026-12-01",
       "- DOING [#A] Review PR 30m ^blk-doing",
-      "- DELEGATED @claude Review PR 25m ^blk-del",
+      "- DELEGATED 11:00-11:30 @claude Review PR ^blk-del",
       "- DONE 09:00-09:30 Morning standup ^blk-done",
     ].join("\n"),
   );
@@ -330,7 +339,9 @@ test("P1-8: Pure v2 Daily Note renders full Spiral V2 without legacy plan marker
   assert.equal(root.findAll((n) => n.className.includes("spiral-day-v2__day-lists")).length, 1);
 
   // Duplicate-titled tasks ("Review PR") must match individually by blockId and receive distinct 5-color semantic fills!
-  const itemGroups = root.findAll((n) => n.className.includes("spiral-day-planner__item"));
+  const itemGroups = root.findAll((n) =>
+    n.className.split(/\s+/).includes("spiral-day-planner__item"),
+  );
   const doingArc = itemGroups.find((g) => g.dataset.v2Status === "DOING");
   const delegatedArc = itemGroups.find((g) => g.dataset.v2Status === "DELEGATED");
   assert.ok(doingArc, "Expected DOING outer arc matched by blockId");
@@ -350,6 +361,221 @@ test("P1-8: Pure v2 Daily Note renders full Spiral V2 without legacy plan marker
   const textAfterSwitch = root.findAll(() => true).map((n) => n.textContent).join(" ");
   assert.match(textAfterSwitch, /Historical yesterday task/);
   assert.doesNotMatch(textAfterSwitch, /Morning standup/);
+
+  surface.destroy();
+});
+
+test("NEW-P1-2: Pure-V2 synthetic projection never duplicates timed tasks, marks DONE fixed events done, and excludes non-schedulable tasks", () => {
+  const doc = new MiniDocument();
+  const root = doc.createElement("div");
+  const todayDate: LogicalDate = { year: 2026, month: 12, day: 1 };
+
+  const journal = parseJournalDocument(
+    "2026-12-01.md",
+    [
+      "# 2026-12-01",
+      "- TODO 09:00-09:30 Stand-up ^blk-standup",
+      "- DONE 10:00-11:00 Review ^blk-review",
+      "- WAITING Blocked on vendor ^blk-wait",
+      "- PAUSED Deferred idea ^blk-pause",
+      "- SUSPENDED Dropped exploration ^blk-susp",
+      "- CANCELLED 11:30-12:00 Cancelled sync ^blk-canc-meet",
+      "- CANCELLED Dropped task ^blk-canc",
+      "- TODO Write docs 30m ^blk-docs",
+    ].join("\n"),
+  );
+
+  const v2Snap: PlannerV2Snapshot = {
+    journal,
+    innerTracks: [],
+    pomodoroState: createIdlePomodoroState(),
+    nowEpochMs: new Date(2026, 11, 1, 8, 30, 0).getTime(),
+    defaultDurationMinutes: 25,
+    defaultCustomPomodoroMinutes: 25,
+    journalModeEnabled: true,
+    schedulePreset: "standard",
+    dayCutoffHour: 4,
+  };
+
+  const runtime: PlannerRuntimePort = {
+    state: "ready",
+    connect(ctx, listener) {
+      const rev = createProjectionRevision({
+        generation: 1,
+        path: "2026-12-01.md",
+        sourceFingerprint: "missing",
+        settingsVersion: 1,
+        logicalDate: ctx.logicalDate,
+        minuteBucket: 1,
+        timeZone: "UTC",
+        grammarVersion: "v1",
+      });
+      listener(missingSnapshot(rev));
+      return {
+        setContext() {},
+        setVisible() {},
+        refresh() {},
+        disconnect() {},
+      };
+    },
+  };
+
+  const surface = mountPlannerSurface(
+    root as unknown as HTMLElement,
+    runtime,
+    {
+      logicalDate: todayDate,
+      bounds: { startMinutes: 8 * 60, endMinutes: 23 * 60 },
+      hostContext: "main",
+    },
+    {
+      locale: "en",
+      v2: { getSnapshot: () => v2Snap },
+    },
+  );
+
+  const itemGroups = root.findAll((n) =>
+    n.className.split(/\s+/).includes("spiral-day-planner__item"),
+  );
+  // Exactly 3 items: Stand-up (fixed), Review (fixed DONE), Write docs (flexible TODO) — ZERO duplicates and ZERO WAITING/PAUSED/SUSPENDED/CANCELLED!
+  assert.equal(itemGroups.length, 3);
+
+  const names = itemGroups.map((g) => g.findAll((c) => c.tagName === "title")[0]?.textContent ?? "");
+  assert.equal(names.filter((label) => label.includes("Stand-up")).length, 1);
+  assert.equal(names.filter((label) => label.includes("Review")).length, 1);
+  assert.equal(names.filter((label) => label.includes("Write docs")).length, 1);
+  assert.equal(names.some((label) => label.includes("Blocked on vendor")), false);
+  assert.equal(names.some((label) => label.includes("Deferred idea")), false);
+  assert.equal(names.some((label) => label.includes("Dropped exploration")), false);
+  assert.equal(names.some((label) => label.includes("Cancelled sync")), false);
+  assert.equal(names.some((label) => label.includes("Dropped task")), false);
+
+  const reviewGroup = itemGroups.find((g) =>
+    (g.findAll((c) => c.tagName === "title")[0]?.textContent ?? "").includes("Review"),
+  );
+  assert.equal(reviewGroup?.dataset.v2Status, "DONE");
+  assert.equal(reviewGroup?.dataset.tone, "completed");
+
+  surface.destroy();
+});
+
+test("NEW-P1-1 & P2 #6: night-owl (10:00–26:00) renders without RangeError, custom preserves v1 bounds, 02:00 cutoff resolves consistently, and Pomodoro overlap tooltip is localized", () => {
+  // 1. Default V2 schedulePreset is "custom" so v1 chartStartHour/chartEndHour are preserved
+  assert.equal(DEFAULT_V2_SETTINGS.schedulePreset, "custom");
+  const v1Preserved = resolveDayCutoffConfig(DEFAULT_V2_SETTINGS.schedulePreset, {
+    startHour: 5,
+    endHour: 21,
+    cutoffHour: DEFAULT_V2_SETTINGS.dayCutoffHour,
+  });
+  assert.equal(v1Preserved.startHour, 5);
+  assert.equal(v1Preserved.endHour, 21);
+
+  // 2. night-owl (10:00..26:00) passes all bounds validators & formats extended clock minutes cleanly
+  const nightOwl = resolveDayCutoffConfig("night-owl");
+  assert.equal(nightOwl.startHour, 10);
+  assert.equal(nightOwl.endHour, 26);
+  assert.equal(nightOwl.cutoffHour, 5);
+  const nightBounds = { startMinutes: nightOwl.startHour * 60, endMinutes: nightOwl.endHour * 60 };
+  assert.doesNotThrow(() => validatePlannerTimeBounds(nightBounds));
+  assert.doesNotThrow(() =>
+    validatePlannerViewContext({
+      logicalDate: { year: 2026, month: 12, day: 1 },
+      bounds: nightBounds,
+      hostContext: "main",
+    }),
+  );
+  assert.equal(formatClockMinute(24 * 60), "24:00");
+  assert.equal(formatClockMinute(25 * 60 + 30), "01:30");
+  assert.equal(formatClockMinute(26 * 60), "02:00");
+
+  // Playback also accepts night-owl extended bounds cleanly
+  const playback = createPlannerPlayback({
+    onFrame() {},
+    scheduler: {
+      now: () => 0,
+      requestFrame: () => 1,
+      cancelFrame() {},
+    },
+  });
+  assert.equal(playback.start(nightBounds), true);
+  playback.destroy();
+
+  // 3. 02:00 with dayCutoffHour: 4 resolves to yesterday, whereas dayCutoffHour: 0 stays today
+  const rawDate: LogicalDate = { year: 2026, month: 12, day: 1 };
+  assert.deepEqual(resolveEffectiveLogicalDate(rawDate, 2, 4), { year: 2026, month: 11, day: 30 });
+  assert.deepEqual(resolveEffectiveLogicalDate(rawDate, 2, 0), { year: 2026, month: 12, day: 1 });
+
+  // 4. Mount full Planner surface with night-owl bounds + active overlapping Pomodoro in EN locale (P2 #6)
+  const doc = new MiniDocument();
+  const root = doc.createElement("div");
+  const nowMs = new Date(2026, 11, 1, 14, 0, 0).getTime();
+  const journal = parseJournalDocument(
+    "2026-12-01.md",
+    [
+      "# 2026-12-01",
+      "- TODO 14:10-14:40 Architecture sync ^blk-sync",
+      "- TODO Deep work 45m ^blk-deep",
+    ].join("\n"),
+  );
+  const activePomo = startPomodoro(createIdlePomodoroState(), {
+    preset: 25,
+    startedAtEpochMs: nowMs,
+    startMinutesOfDay: 14 * 60,
+  });
+  const v2Snap: PlannerV2Snapshot = {
+    journal,
+    innerTracks: [],
+    pomodoroState: activePomo,
+    nowEpochMs: nowMs + 5 * 60_000,
+    defaultDurationMinutes: 25,
+    defaultCustomPomodoroMinutes: 25,
+    journalModeEnabled: true,
+    schedulePreset: "night-owl",
+    dayCutoffHour: 5,
+  };
+  const runtime: PlannerRuntimePort = {
+    state: "ready",
+    connect(ctx, listener) {
+      const rev = createProjectionRevision({
+        generation: 1,
+        path: "2026-12-01.md",
+        sourceFingerprint: "missing",
+        settingsVersion: 1,
+        logicalDate: ctx.logicalDate,
+        minuteBucket: 1,
+        timeZone: "UTC",
+        grammarVersion: "v1",
+      });
+      listener(missingSnapshot(rev));
+      return {
+        setContext() {},
+        setVisible() {},
+        refresh() {},
+        disconnect() {},
+      };
+    },
+  };
+
+  const surface = mountPlannerSurface(
+    root as unknown as HTMLElement,
+    runtime,
+    {
+      logicalDate: rawDate,
+      bounds: nightBounds,
+      hostContext: "main",
+    },
+    {
+      locale: "en",
+      v2: { getSnapshot: () => v2Snap },
+    },
+  );
+
+  assert.equal(root.findAll((n) => n.tagName === "svg").length, 1);
+  const pomoEndDot = root.findAll((n) => n.className.includes("spiral-day-v2__pomo-end-dot"))[0];
+  assert.ok(pomoEndDot, "Expected active Pomodoro end dot");
+  const dotTooltip = pomoEndDot.findAll((n) => n.tagName === "title")[0]?.textContent ?? "";
+  assert.match(dotTooltip, /Overlaps fixed event: Architecture sync/);
+  assert.doesNotMatch(dotTooltip, /[\u4e00-\u9fff]/, "EN Pomodoro overlap tooltip must not leak Chinese text");
 
   surface.destroy();
 });
