@@ -42,7 +42,7 @@ export function discoverRelativeMarkdownLinks(source, markdown) {
   });
 }
 
-const files = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], {
+const files = execFileSync("git", ["-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard"], {
   cwd: root,
   encoding: "utf8",
 }).trim().split("\n").filter((path) => path.endsWith(".md")).sort();
