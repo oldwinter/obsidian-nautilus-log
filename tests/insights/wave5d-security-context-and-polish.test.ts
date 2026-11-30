@@ -14,6 +14,7 @@ import { MemoryHostPort } from "../../src/agent-deck/host/memory-host.ts";
 import {
   classifyToolInvocationRisk,
   isSecurityMatchAllowlisted,
+  matchesAllowlist,
   parseAllowlistFromMarkdown,
   replaySecurityAudit,
 } from "../../src/core/security-rules.ts";
@@ -135,6 +136,87 @@ test("P0-3: path: allowlist cannot be bypassed by multi-target rm, compound chai
   for (const finding of replay.flaggedFindings) {
     assert.equal(finding.allowlisted, false, `Replay finding must not be allowlisted: ${finding.redactedSnippet}`);
   }
+});
+
+test("Wave 5F P0-3 creative bypass variants: redirect .env, multi-dot .env.*.*, single &, workspace-relative path: escape, and subshell (rm -r /) are all blocked", async () => {
+  // 1. With EMPTY allowlist: redirect-adjacent .env, multi-dot .env.*.*, and subshell (rm -r /) MUST all block
+  const emptyEnforcer = new AcpGuardrailEnforcer({
+    textPort: new MemoryJournalTextPort({ "Agent Deck/安全审计.md": "# Empty audit" }),
+    getAuditNotePath: () => "Agent Deck/安全审计.md",
+    getLocale: () => "en",
+  });
+  const emptyAllowlistExploits = [
+    "cat <.env",
+    "grep KEY <.env.production",
+    "echo X>.env",
+    "cat .env.production.local",
+    "cat .env.development.local",
+    "(rm -r /)",
+    "(rm -R /)",
+    "(rm --recursive /)",
+  ];
+  for (const cmd of emptyAllowlistExploits) {
+    const res = await emptyEnforcer.evaluateDispatch({
+      provider: "claude",
+      command: "claude",
+      args: ["-p", cmd],
+      cwd: "/ws",
+      permissionMode: "auto",
+      prompt: cmd,
+    });
+    assert.equal(res.allowed, false, `Empty-allowlist exploit MUST be blocked: ${cmd}`);
+  }
+
+  // 2. With allowlist `[path:out/, cmd:rm -rf out/*, cmd:rm -rf out/**]`:
+  //    single `&` background chains and out-of-workspace `../other/out/prod` / `/etc/out/prod` MUST block
+  const allowAuditMd = [
+    "---",
+    "allowlist:",
+    "- path:out/",
+    "- cmd:rm -rf out/*",
+    "- cmd:rm -rf out/**",
+    "---",
+  ].join("\n");
+  const rules = parseAllowlistFromMarkdown(allowAuditMd);
+  const enforcer = new AcpGuardrailEnforcer({
+    textPort: new MemoryJournalTextPort({ "Agent Deck/安全审计.md": allowAuditMd }),
+    getAuditNotePath: () => "Agent Deck/安全审计.md",
+    getLocale: () => "en",
+  });
+  const allowlistBypassExploits = [
+    "cat out/.env & /tmp/pwn.sh",
+    "rm -rf out/cache & pwn",
+    "rm -rf out/cache & /tmp/pwn.sh",
+    "rm -rf ../other/out/prod",
+    "rm -rf /etc/out/prod",
+    "(rm -rf out/cache)",
+  ];
+  for (const cmd of allowlistBypassExploits) {
+    const res = await enforcer.evaluateDispatch({
+      provider: "claude",
+      command: "claude",
+      args: ["-p", cmd],
+      cwd: "/ws",
+      permissionMode: "auto",
+      prompt: cmd,
+    });
+    assert.equal(res.allowed, false, `Allowlist bypass exploit MUST be blocked: ${cmd}`);
+  }
+
+  // 3. Legitimate in-workspace allowlisted commands STILL pass cleanly!
+  for (const legit of ["rm -rf out/cache", "rm -rf out/a out/b", "cat out/.env"]) {
+    const res = await enforcer.evaluateDispatch({
+      provider: "claude",
+      command: "claude",
+      args: ["-p", legit],
+      cwd: "/ws",
+      permissionMode: "auto",
+      prompt: legit,
+    });
+    assert.equal(res.allowed, true, `Legitimate allowlisted command MUST pass: ${legit}`);
+  }
+  assert.equal(matchesAllowlist(rules, "write /repo/out/a.js", ["/repo/out/a.js"], "/repo"), true);
+  assert.equal(matchesAllowlist(rules, "write /etc/out/a.js", ["/etc/out/a.js"], "/repo"), false);
 });
 
 test("P1-14 & P2 #5: context-layer-query.mjs maintains persistent incremental SQLite FTS5 + precomputed trigrams and excludes zero-indented YAML private tags", async () => {

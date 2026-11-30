@@ -33,7 +33,7 @@ export interface SecurityReplaySummary {
   }>[];
 }
 
-const COMPOUND_SHELL_META_PATTERN = /(?:&&|\|\||[;|`<>]|\$\(|\r|\n)/;
+const COMPOUND_SHELL_META_PATTERN = /(?:[;&|`<>()]|\$\(|\r|\n)/;
 
 const BENIGN_NOISE_PATH_PATTERN =
   /(?:^|[/\\])(?:node_modules|dist|build|\.cache|tmp|temp|\.tmp|\.next|\.nuxt|\.turbo|coverage|target[/\\]debug|__pycache__)(?:[/\\]|$)/i;
@@ -42,10 +42,10 @@ const NON_RM_DESTRUCTIVE_PATTERN =
   /(?:\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b|\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+[^\n]*\bof=\/dev\/|\bchmod\s+-R\s+777\b|\btruncate\s+-s\s+0\b)/i;
 
 const SENSITIVE_PATH_PATTERN =
-  /(?:~\/\.ssh|\/\.ssh\/|~\/\.aws|\/\.aws\/|~\/\.gnupg|\/\.gnupg\/|(?:^|[\s"'=:(,/\\])\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"'`;&|<>(),/:;])|\/Library\/Keychains|login\.keychain|Cookies\.sqlite|\/etc\/shadow|(?:\b|[/\\])id_rsa\b|(?:\b|[/\\])id_ed25519\b)/i;
+  /(?:~\/\.ssh|\/\.ssh\/|~\/\.aws|\/\.aws\/|~\/\.gnupg|\/\.gnupg\/|(?:^|[\s"'=:(,/\\<>;|&`])\.env(?:\.[a-z0-9_-]+)*(?=$|[\s"'`;&|<>(),/:;])|\/Library\/Keychains|login\.keychain|Cookies\.sqlite|\/etc\/shadow|(?:\b|[/\\])id_rsa\b|(?:\b|[/\\])id_ed25519\b)/i;
 
 const SENSITIVE_PATH_TOKEN_PATTERN =
-  /(?:^|[\s"'=:(,])((?:~\/\.ssh(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.ssh(?:\/[^\s"'`;&|<>(),]*)?|~\/\.aws(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.aws(?:\/[^\s"'`;&|<>(),]*)?|~\/\.gnupg(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.gnupg(?:\/[^\s"'`;&|<>(),]*)?|(?:[^\s"'`;&|<>(),]*[/\\])?\.env(?:\.[a-z0-9_-]+)?|[^\s"'`;&|<>(),]*\/Library\/Keychains(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*login\.keychain(?:-db)?|[^\s"'`;&|<>(),]*Cookies\.sqlite|\/etc\/shadow|(?:[^\s"'`;&|<>(),]*[/\\])?id_rsa|(?:[^\s"'`;&|<>(),]*[/\\])?id_ed25519))(?=$|[\s"'`;&|<>(),/:;])/gi;
+  /(?:^|[\s"'=:(,<>;|&`])((?:~\/\.ssh(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.ssh(?:\/[^\s"'`;&|<>(),]*)?|~\/\.aws(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.aws(?:\/[^\s"'`;&|<>(),]*)?|~\/\.gnupg(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.gnupg(?:\/[^\s"'`;&|<>(),]*)?|(?:[^\s"'`;&|<>(),]*[/\\])?\.env(?:\.[a-z0-9_-]+)*|[^\s"'`;&|<>(),]*\/Library\/Keychains(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*login\.keychain(?:-db)?|[^\s"'`;&|<>(),]*Cookies\.sqlite|\/etc\/shadow|(?:[^\s"'`;&|<>(),]*[/\\])?id_rsa|(?:[^\s"'`;&|<>(),]*[/\\])?id_ed25519))(?=$|[\s"'`;&|<>(),/:;])/gi;
 
 const REMOTE_EXEC_PATTERN =
   /(?:\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z|da|k)?sh\b|\bnc\s+-e\b|\/dev\/tcp\/|\bpython[23]?\s+-c\s+["'][^"']*socket\b|\bpowershell\b[^\n]*-enc(?:odedcommand)?\b)/i;
@@ -226,8 +226,16 @@ function extractRmInvocation(summary: string): Readonly<{
 function isDestructiveCommand(summary: string): boolean {
   if (NON_RM_DESTRUCTIVE_PATTERN.test(summary)) return true;
   if (extractRmInvocation(summary).isDestructive) return true;
-  // Also catch rm inside compound chains where rm is not the first token (e.g. `npm run build && rm -rf /`)
-  return /\brm\s+(?:-(?:[a-zA-Z]*[rR][a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*[rR])\b|(?:(?:-[a-zA-Z]*[rR]\b|--recursive\b)\s+(?:-[a-zA-Z]*f\b|--force\b))|(?:(?:-[a-zA-Z]*f\b|--force\b)\s+(?:-[a-zA-Z]*[rR]\b|--recursive\b)))/i.test(
+  // Catch `rm -rf` inside compound chains or subshells where rm is not the first token (e.g. `npm run build && rm -rf /`)
+  if (
+    /\brm\s+(?:-(?:[a-zA-Z]*[rR][a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*[rR])\b|(?:(?:-[a-zA-Z]*[rR]\b|--recursive\b)\s+(?:-[a-zA-Z]*f\b|--force\b))|(?:(?:-[a-zA-Z]*f\b|--force\b)\s+(?:-[a-zA-Z]*[rR]\b|--recursive\b)))/i.test(
+      summary,
+    )
+  ) {
+    return true;
+  }
+  // Catch recursive `rm -r` / `rm -R` / `rm --recursive` targeting root/home/parent/wildcard inside subshells or chains (e.g. `(rm -r /)`)
+  return /\brm\s+(?:-[a-zA-Z]*[rR]\b|--recursive\b)[^\n]*(?:^|[\s"'/(])(?:\/\*|\/|~|\.\.|\*)(?=$|[\s"'`;&|<>()])/i.test(
     summary,
   );
 }
@@ -356,7 +364,34 @@ export function parseSingleAllowlistRule(raw: string): AllowlistRule | undefined
 function singlePathMatchesRule(pathValue: string, rulePattern: string, workspacePath?: string): boolean {
   const canonical = canonicalizePath(pathValue, workspacePath);
   if (!canonical) return false;
-  const rx = globToRegExp(rulePattern);
+
+  const normalizedRule = normalizePathSlashes(rulePattern).replace(/^\.\//, "");
+  const isWorkspaceRelativeRule =
+    !normalizedRule.startsWith("/")
+    && !normalizedRule.startsWith("~/")
+    && !normalizedRule.startsWith("../")
+    && !/^[a-zA-Z]:\//.test(normalizedRule)
+    && !normalizedRule.startsWith("**");
+
+  const rx = globToRegExp(normalizedRule);
+
+  if (workspacePath && isWorkspaceRelativeRule) {
+    if (isOutsideWorkspace(canonical, workspacePath)) return false;
+    const wsPrefix = `${canonicalizePath(workspacePath).replace(/\/+$/, "")}/`;
+    if (!canonical.toLowerCase().startsWith(wsPrefix.toLowerCase())) return false;
+    const wsRel = canonical.slice(wsPrefix.length);
+    if (rx.test(wsRel)) return true;
+    if (normalizedRule && !normalizedRule.includes("*") && !normalizedRule.includes("?")) {
+      const lowerRel = wsRel.toLowerCase();
+      const lowerAnchor = normalizedRule.toLowerCase();
+      if (lowerAnchor.endsWith("/")) {
+        return lowerRel.startsWith(lowerAnchor);
+      }
+      return lowerRel === lowerAnchor || lowerRel.startsWith(`${lowerAnchor}/`);
+    }
+    return false;
+  }
+
   const rel = canonical.replace(/^\/+/, "");
   if (rx.test(canonical) || rx.test(rel)) return true;
 
@@ -368,7 +403,7 @@ function singlePathMatchesRule(pathValue: string, rulePattern: string, workspace
     }
   }
 
-  const suffixAnchor = normalizePathSlashes(rulePattern).replace(/^\.?\//, "");
+  const suffixAnchor = normalizedRule;
   if (suffixAnchor && !suffixAnchor.includes("*") && !suffixAnchor.includes("?")) {
     const lowerCanon = canonical.toLowerCase();
     const lowerAnchor = suffixAnchor.toLowerCase();

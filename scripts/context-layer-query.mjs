@@ -607,19 +607,24 @@ function parseCliArgs(argv) {
 
 function runMcpStdioServer(vaultDir, memoryFolder) {
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
+  let pending = Promise.resolve();
   const shutdown = (exitCode) => {
-    clearContextLayerCache();
-    rl.close();
-    if (typeof exitCode === "number") process.exit(exitCode);
+    void pending.finally(() => {
+      clearContextLayerCache();
+      rl.close();
+      if (typeof exitCode === "number") process.exit(exitCode);
+    });
   };
   process.once("SIGINT", () => shutdown(0));
   process.once("SIGTERM", () => shutdown(0));
-  rl.on("close", () => clearContextLayerCache());
+  rl.on("close", () => {
+    void pending.finally(() => clearContextLayerCache());
+  });
   const writeMsg = (obj) => {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
   };
 
-  rl.on("line", async (line) => {
+  const handleLine = async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let req;
@@ -713,6 +718,10 @@ function runMcpStdioServer(vaultDir, memoryFolder) {
     if (id !== undefined) {
       writeMsg({ jsonrpc: "2.0", id, result: {} });
     }
+  };
+
+  rl.on("line", (line) => {
+    pending = pending.then(() => handleLine(line)).catch(() => undefined);
   });
 }
 
