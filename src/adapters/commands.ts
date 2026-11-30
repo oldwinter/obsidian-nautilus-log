@@ -73,3 +73,88 @@ export class ExecutionCommandRegistry {
     void Promise.resolve().then(action).catch(this.#dependencies.onError);
   }
 }
+
+export interface V2JournalCommandTitles {
+  readonly organizeLayout: string;
+  readonly archiveCompletedAi: string;
+  readonly togglePomodoro: string;
+  readonly confirmReviewTask: string;
+}
+
+export interface V2JournalCommandDependencies {
+  readonly plugin: Plugin;
+  readonly titles: () => V2JournalCommandTitles;
+  readonly organizeLayout: () => void | Promise<void>;
+  readonly archiveCompletedAi: () => void | Promise<void>;
+  readonly togglePomodoro: () => void | Promise<void>;
+  readonly confirmReviewTask: () => void | Promise<void>;
+  readonly onError?: (error: unknown) => void;
+}
+
+/**
+ * Separate command registry for Spiral Day v2 journal & Pomodoro commands,
+ * keeping `ExecutionCommandRegistry` strictly invariant for v1 contracts (`TC-UP-CMD-01`).
+ */
+export class V2JournalCommandRegistry {
+  readonly #dependencies: V2JournalCommandDependencies;
+  readonly #registered: string[] = [];
+
+  constructor(dependencies: V2JournalCommandDependencies) {
+    this.#dependencies = dependencies;
+  }
+
+  get active(): boolean {
+    return this.#registered.length > 0;
+  }
+
+  start(): void {
+    if (this.active) return;
+    const titles = this.#dependencies.titles();
+    const entries: readonly Command[] = [
+      {
+        id: "v2-organize-layout",
+        name: titles.organizeLayout,
+        icon: "list-ordered",
+        callback: () => this.#run(this.#dependencies.organizeLayout),
+      },
+      {
+        id: "v2-archive-completed-ai",
+        name: titles.archiveCompletedAi,
+        icon: "archive",
+        callback: () => this.#run(this.#dependencies.archiveCompletedAi),
+      },
+      {
+        id: "v2-toggle-pomodoro",
+        name: titles.togglePomodoro,
+        icon: "timer",
+        callback: () => this.#run(this.#dependencies.togglePomodoro),
+      },
+      {
+        id: "v2-confirm-review-task",
+        name: titles.confirmReviewTask,
+        icon: "check-circle",
+        callback: () => this.#run(this.#dependencies.confirmReviewTask),
+      },
+    ];
+    for (const command of entries) {
+      this.#dependencies.plugin.addCommand(command);
+      this.#registered.push(command.id);
+    }
+  }
+
+  refresh(): void {
+    if (!this.active) return;
+    this.stop();
+    this.start();
+  }
+
+  stop(): void {
+    for (const id of this.#registered.splice(0)) {
+      this.#dependencies.plugin.removeCommand(id);
+    }
+  }
+
+  #run(action: () => void | Promise<void>): void {
+    void Promise.resolve().then(action).catch(this.#dependencies.onError);
+  }
+}

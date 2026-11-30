@@ -183,6 +183,57 @@ export function spiralNeedlePath(minute: number, geometry: SpiralGeometry): stri
   return `M ${pathPoint(from)} L ${pathPoint(to)}`;
 }
 
+/**
+ * Open stroke SVG path along the spiral at an arbitrary `radialOffset` from the centerline.
+ * Used for the outer-rim Pomodoro reservation rail (positive offset) and concentric inner-ring
+ * AI collaboration tracks (negative offset).
+ */
+export function spiralArcLinePath(
+  startMinutes: number,
+  endMinutes: number,
+  geometry: SpiralGeometry,
+  radialOffset = 0,
+): string {
+  const start = Math.max(geometry.bounds.startMinutes, finite(startMinutes, "startMinutes"));
+  const end = Math.min(geometry.bounds.endMinutes, finite(endMinutes, "endMinutes"));
+  if (end <= start) return "";
+  const samples = Math.max(2, Math.ceil((end - start) / 10));
+  const points: Point[] = [];
+  for (let index = 0; index <= samples; index += 1) {
+    const minute = start + (end - start) * index / samples;
+    points.push(spiralPoint(minute, geometry, radialOffset));
+  }
+  return `M ${pathPoint(points[0]!)} ${points.slice(1).map((point) => `L ${pathPoint(point)}`).join(" ")}`;
+}
+
+export function pomodoroOuterRimOffset(geometry: SpiralGeometry): number {
+  return geometry.bandWidth / 2 + 4;
+}
+
+export function pomodoroEndDotPoint(
+  minute: number,
+  geometry: SpiralGeometry,
+  radialOffset = pomodoroOuterRimOffset(geometry),
+): Point {
+  return spiralPoint(minute, geometry, radialOffset);
+}
+
+/**
+ * Computes a negative radial offset placing concentric inner AI track lanes cleanly
+ * inside the main spiral band without collapsing into the center clock text.
+ */
+export function innerTrackRadialOffset(
+  lane: number,
+  laneCount: number,
+  geometry: SpiralGeometry,
+): number {
+  const safeLane = Math.max(0, Math.floor(lane));
+  const safeCount = Math.max(1, Math.floor(laneCount));
+  const maxInnerInset = Math.max(6, geometry.innerRadius * 0.42);
+  const step = Math.min(4.5, maxInnerInset / safeCount);
+  return -(geometry.bandWidth / 2 + 3.5 + safeLane * step);
+}
+
 export function formatHourLabel(minute: number): string {
   const hour = Math.floor(minute / 60) % 24;
   return String(hour === 24 ? 0 : hour);

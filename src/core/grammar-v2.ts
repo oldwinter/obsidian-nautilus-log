@@ -1,0 +1,493 @@
+import {
+  isV2TaskStatus,
+  parseInlineProgress,
+  parsePriorityToken,
+} from "./task-state";
+import type {
+  AgentMention,
+  AgentProviderId,
+  AnswerBlock,
+  EffortLevel,
+  InlineProgressInfo,
+  JournalRoundRecord,
+  MemoryBacklink,
+  MirrorRef,
+  QuestionBlock,
+  SessionLinkRef,
+  TaskPriority,
+  TimingBlock,
+  V2TaskStatus,
+} from "./v2-types";
+
+const PROVIDER_ALIASES: Readonly<Record<string, AgentProviderId>> = Object.freeze({
+  claude: "claude",
+  "claude-code": "claude",
+  claudecode: "claude",
+  codex: "codex",
+  agy: "antigravity",
+  antigravity: "antigravity",
+  cursor: "cursor",
+  gemini: "gemini-cli",
+  "gemini-cli": "gemini-cli",
+  opencode: "opencode",
+  hermes: "hermes",
+  grok: "grok-bot",
+  "grok-bot": "grok-bot",
+  t3: "t3-code",
+  "t3-code": "t3-code",
+  muse: "muse",
+  dsh: "deepseek-harness",
+  deepseek: "deepseek-harness",
+  "deepseek-harness": "deepseek-harness",
+  mcode: "minimax-code",
+  minimax: "minimax-code",
+  "minimax-code": "minimax-code",
+  qwen: "qwenwork",
+  qwenwork: "qwenwork",
+  qoder: "qoder",
+  workbuddy: "workbuddy",
+  kimi: "kimi-code",
+  "kimi-code": "kimi-code",
+  doubao: "doubao-work",
+  "doubao-work": "doubao-work",
+  teleagent: "teleagent",
+  cindy: "cindy",
+  orca: "orca",
+  trae: "trae",
+});
+
+const VALID_EFFORTS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh"]);
+
+const CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
+
+export function normalizeProviderId(raw: string): AgentProviderId {
+  const lower = raw.trim().toLowerCase();
+  if (lower.startsWith("acp:")) return lower as AgentProviderId;
+  return PROVIDER_ALIASES[lower] ?? (`acp:${lower}` as AgentProviderId);
+}
+
+export function parseClockMinutes(hourStr: string, minuteStr: string): number | undefined {
+  const hour = Number.parseInt(hourStr, 10);
+  const minute = Number.parseInt(minuteStr, 10);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+    return undefined;
+  }
+  if (hour === 24 && minute === 0) return 1440;
+  if (hour < 0 || hour > 23) return undefined;
+  return hour * 60 + minute;
+}
+
+export function parseV2TimeRange(text: string): Readonly<{
+  readonly startMinutes: number;
+  readonly endMinutes: number;
+  readonly rawText: string;
+}> | undefined {
+  const match = /(?:^|\s)(([0-9]{1,2}):([0-9]{2})\s*[-–]\s*([0-9]{1,2}):([0-9]{2}))(?=\s|$)/.exec(
+    text,
+  );
+  if (!match) return undefined;
+  const startMinutes = parseClockMinutes(match[2]!, match[3]!);
+  const endMinutes = parseClockMinutes(match[4]!, match[5]!);
+  if (startMinutes === undefined || endMinutes === undefined) return undefined;
+  return Object.freeze({
+    startMinutes,
+    endMinutes,
+    rawText: match[1]!,
+  });
+}
+
+export function parseV2DurationMinutes(text: string): Readonly<{
+  readonly minutes: number;
+  readonly rawText: string;
+}> | undefined {
+  // Supports `45m`, `30min`, `1.5h`, `2h`, `1h30m`
+  const match =
+    /(?:^|\s)([0-9]+(?:\.[0-9]+)?[hH](?:[0-9]+[mM](?:[iI][nN])?)?|[0-9]+[mM](?:[iI][nN])?)(?=\s|$)/.exec(
+      text,
+    );
+  if (!match?.[1]) return undefined;
+  const raw = match[1];
+  const hourMinMatch = /^([0-9]+(?:\.[0-9]+)?)[hH](?:([0-9]+)[mM](?:[iI][nN])?)?$/.exec(raw);
+  if (hourMinMatch) {
+    const hours = Number.parseFloat(hourMinMatch[1]!);
+    const extraMins = hourMinMatch[2] ? Number.parseInt(hourMinMatch[2], 10) : 0;
+    const total = Math.round(hours * 60) + extraMins;
+    if (!Number.isFinite(total) || total < 0) return undefined;
+    return Object.freeze({ minutes: total, rawText: raw });
+  }
+  const minMatch = /^([0-9]+)[mM](?:[iI][nN])?$/.exec(raw);
+  if (minMatch) {
+    return Object.freeze({ minutes: Number.parseInt(minMatch[1]!, 10), rawText: raw });
+  }
+  return undefined;
+}
+
+export function parseAgentMention(text: string): AgentMention | undefined {
+  // Strip inline code spans before scanning for @mentions
+  const cleaned = text.replace(/`[^`]*`/g, " ");
+  const match = /(?:^|\s)(@([a-zA-Z][a-zA-Z0-9_-]*)(?:\/([a-zA-Z0-9._-]+)(?:\/([a-zA-Z0-9_-]+))?)?)(?=\s|$|[.,，。；;])/.exec(
+    cleaned,
+  );
+  if (!match?.[1] || !match[2]) return undefined;
+  const rawProvider = match[2];
+  const provider = normalizeProviderId(rawProvider);
+  const model = match[3];
+  const rawEffort = match[4]?.toLowerCase();
+  const effort = rawEffort && VALID_EFFORTS.has(rawEffort)
+    ? (rawEffort as EffortLevel)
+    : undefined;
+  return Object.freeze({
+    provider,
+    rawProvider,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    rawText: match[1],
+  });
+}
+
+export function parseWikiLinks(text: string): Readonly<{
+  readonly projectLinks: readonly string[];
+  readonly skillLinks: readonly string[];
+}> {
+  const projectLinks: string[] = [];
+  const skillLinks: string[] = [];
+  const cleaned = text.replace(/`[^`]*`/g, " ");
+  const pattern = /(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(cleaned)) !== null) {
+    const target = match[1]!.trim();
+    if (!target) continue;
+    if (/^(?:技能|skills?)\//i.test(target)) {
+      if (!skillLinks.includes(target)) skillLinks.push(target);
+    } else if (!/^(?:记忆|memory)\//i.test(target)) {
+      if (!projectLinks.includes(target)) projectLinks.push(target);
+    }
+  }
+  return Object.freeze({
+    projectLinks: Object.freeze(projectLinks),
+    skillLinks: Object.freeze(skillLinks),
+  });
+}
+
+export function parseTerminalBlockId(line: string): Readonly<{
+  readonly blockId?: string;
+  readonly withoutBlockId: string;
+}> {
+  const trimmedRight = line.replace(/[ \t]+$/, "");
+  const match = /[ \t]+\^([A-Za-z0-9-]+)$/.exec(trimmedRight);
+  if (!match?.[1]) {
+    return Object.freeze({ withoutBlockId: trimmedRight });
+  }
+  return Object.freeze({
+    blockId: match[1],
+    withoutBlockId: trimmedRight.slice(0, match.index),
+  });
+}
+
+export function parseMirrorEmbed(line: string, lineNumber: number): MirrorRef | undefined {
+  const match = /^[ \t]*[-+*][ \t]+(!\[\[([^\]#|]+)#\^([A-Za-z0-9-]+)(?:\|[^\]]+)?\]\])[ \t]*$/.exec(
+    line,
+  );
+  if (!match) return undefined;
+  return Object.freeze({
+    rawEmbed: match[1]!,
+    targetNote: match[2]!.trim(),
+    targetBlockId: match[3]!,
+    lineNumber,
+  });
+}
+
+export function parseTimingChild(line: string, lineNumber: number): TimingBlock | undefined {
+  // `- ⏱ 19:45–20:38 · 共 53m` or `- ⏱ 19:45-20:38 · 共 1h15m` or `- ⏱ 19:45–20:38`
+  const match =
+    /^[ \t]*[-+*][ \t]+⏱[ \t]*([0-9]{1,2}):([0-9]{2})[ \t]*[-–][ \t]*([0-9]{1,2}):([0-9]{2})(?:[ \t]*·[ \t]*共[ \t]*(?:([0-9]+)h)?(?:([0-9]+)m)?)?[ \t]*$/.exec(
+      line,
+    );
+  if (!match) return undefined;
+  const startMinutes = parseClockMinutes(match[1]!, match[2]!);
+  const endMinutes = parseClockMinutes(match[3]!, match[4]!);
+  if (startMinutes === undefined || endMinutes === undefined) return undefined;
+  let durationMinutes: number;
+  if (match[5] || match[6]) {
+    durationMinutes = (match[5] ? Number.parseInt(match[5], 10) * 60 : 0)
+      + (match[6] ? Number.parseInt(match[6], 10) : 0);
+  } else {
+    durationMinutes = endMinutes >= startMinutes
+      ? endMinutes - startMinutes
+      : 1440 - startMinutes + endMinutes;
+  }
+  return Object.freeze({
+    startMinutes,
+    endMinutes,
+    durationMinutes,
+    lineNumber,
+    rawLine: line,
+  });
+}
+
+export function parseSessionLinkChild(line: string, lineNumber: number): SessionLinkRef | undefined {
+  // `- 🔗 [Claude: 给读书笔记 App 加全文搜索](agent-deck://session/claude/sess_xxx)`
+  // or `- 🔗 [Codex 会话](obsidian://spiral-day?session=ses_123)`
+  const linkMatch =
+    /^[ \t]*[-+*][ \t]+🔗[ \t]+\[([^\]]+)\]\(([^)]+)\)[ \t]*$/.exec(line);
+  if (linkMatch) {
+    const label = linkMatch[1]!.trim();
+    const uri = linkMatch[2]!.trim();
+    const uriSession = /^agent-deck:\/\/session\/([^/]+)\/([^/?#]+)/i.exec(uri);
+    const querySession = /[?&]session=([^&#]+)/i.exec(uri);
+    const queryProvider = /[?&]provider=([^&#]+)/i.exec(uri);
+    const labelPrefix = /^([^:：]+)[:：]/.exec(label);
+    const labelLeadingWord = /^([A-Za-z][A-Za-z0-9_-]*)\b/.exec(label);
+    const knownLabelWord = labelLeadingWord?.[1] && PROVIDER_ALIASES[labelLeadingWord[1].toLowerCase()]
+      ? labelLeadingWord[1]
+      : undefined;
+    const provider = normalizeProviderId(
+      uriSession?.[1] ?? queryProvider?.[1] ?? labelPrefix?.[1] ?? knownLabelWord ?? "acp:custom",
+    );
+    const sessionId = uriSession?.[2] ?? querySession?.[1];
+    return Object.freeze({
+      provider,
+      label,
+      uri,
+      ...(sessionId ? { sessionId } : {}),
+      lineNumber,
+      rawLine: line,
+    });
+  }
+  // Plain text fallback: `- 🔗 Claude: Title`
+  const plainMatch = /^[ \t]*[-+*][ \t]+🔗[ \t]+([^:：]+)[:：][ \t]*(.+?)[ \t]*$/.exec(line);
+  if (plainMatch) {
+    const provider = normalizeProviderId(plainMatch[1]!);
+    return Object.freeze({
+      provider,
+      label: `${plainMatch[1]!.trim()}: ${plainMatch[2]!.trim()}`,
+      uri: "",
+      lineNumber,
+      rawLine: line,
+    });
+  }
+  return undefined;
+}
+
+export function parseStructuredRoundChild(
+  line: string,
+  lineNumber: number,
+): JournalRoundRecord | undefined {
+  // `- ① **任务**：梳理 indexer；**结论**：定位 3 处边界 📌`
+  const match =
+    /^[ \t]*[-+*][ \t]+([①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]|#[0-9]{1,2})[ \t]+(.+)$/.exec(
+      line,
+    );
+  if (!match) return undefined;
+  const marker = match[1]!;
+  const roundNumber = marker.startsWith("#")
+    ? Number.parseInt(marker.slice(1), 10)
+    : CIRCLED_NUMBERS.indexOf(marker) + 1;
+  if (!Number.isInteger(roundNumber) || roundNumber <= 0) return undefined;
+
+  let body = match[2]!.trim();
+  const pinned = /(?:^|\s)📌(?:\s|$)/.test(body);
+  body = body.replace(/\s*📌\s*/g, " ").trim();
+
+  // Optional token suffix like `540k` or `1.2M`
+  let tokens: number | undefined;
+  const tokenMatch = /\s+([0-9]+(?:\.[0-9]+)?)([kKmM])(?:\s*tok(?:ens?)?)?$/.exec(body);
+  if (tokenMatch) {
+    const num = Number.parseFloat(tokenMatch[1]!);
+    const unit = tokenMatch[2]!.toLowerCase();
+    tokens = Math.round(num * (unit === "m" ? 1_000_000 : 1_000));
+    body = body.slice(0, tokenMatch.index).trim();
+  }
+
+  const structured =
+    /^\*\*(?:任务|Task)\*\*[：:]\s*(.+?)[；;]\s*\*\*(?:结论|Conclusion|Result)\*\*[：:]\s*(.+)$/i.exec(
+      body,
+    );
+  const taskSummary = structured ? structured[1]!.trim() : body;
+  const conclusion = structured ? structured[2]!.trim() : "";
+
+  return Object.freeze({
+    roundNumber,
+    taskSummary,
+    conclusion,
+    pinned,
+    ...(tokens !== undefined ? { tokens } : {}),
+    lineNumber,
+    rawLine: line,
+  });
+}
+
+export function extractQuickOptions(question: string): readonly string[] {
+  // Detect parenthesized slash-separated choices: "(A: 内存 / B: 落盘)" or "（方案A / 方案B）"
+  const parenMatch = /[（(]([^）)]+\/[^）)]+)[）)]/.exec(question);
+  if (parenMatch?.[1]) {
+    const parts = parenMatch[1]
+      .split(/\s*\/\s*/)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (parts.length >= 2) return Object.freeze(parts);
+  }
+  // Detect "选 A 还是 B？" / "A 还是 B?" / "A or B?"
+  const cnMatch = /(?:选|用|使用|优先|改为)?\s*([A-Za-z0-9\u4e00-\u9fff._+-]{1,24})\s*还是\s*([A-Za-z0-9\u4e00-\u9fff._+-]{1,24})/.exec(
+    question,
+  );
+  if (cnMatch?.[1] && cnMatch[2]) {
+    return Object.freeze([cnMatch[1].trim(), cnMatch[2].trim()]);
+  }
+  const enMatch = /\b([A-Za-z0-9._+-]{2,24})\s+or\s+([A-Za-z0-9._+-]{2,24})\s*\??/i.exec(
+    question,
+  );
+  if (enMatch?.[1] && enMatch[2]) {
+    return Object.freeze([enMatch[1].trim(), enMatch[2].trim()]);
+  }
+  return Object.freeze([]);
+}
+
+export function parseQuestionChild(line: string, lineNumber: number): QuestionBlock | undefined {
+  const match = /^[ \t]*[-+*][ \t]+❓[ \t]*(.+)$/.exec(line);
+  if (!match?.[1]) return undefined;
+  const { blockId, withoutBlockId } = parseTerminalBlockId(match[1]);
+  const question = withoutBlockId.trim();
+  if (!question) return undefined;
+  return Object.freeze({
+    ...(blockId ? { questionId: blockId } : {}),
+    question,
+    quickOptions: extractQuickOptions(question),
+    lineNumber,
+    rawLine: line,
+  });
+}
+
+export function parseAnswerChild(line: string, lineNumber: number): AnswerBlock | undefined {
+  const match = /^[ \t]*[-+*][ \t]+✍️[ \t]*(?:答[：:]|Answer[：:])?[ \t]*(.+?)[ \t]*$/i.exec(line);
+  if (!match?.[1]) return undefined;
+  return Object.freeze({
+    answer: match[1].trim(),
+    lineNumber,
+    rawLine: line,
+  });
+}
+
+export function parseMemoryBacklinkChild(
+  line: string,
+  lineNumber: number,
+): MemoryBacklink | undefined {
+  const match = /^[ \t]*[-+*][ \t]+⬆️[ \t]*\[\[([^\]|]+)(?:\|([^\]]+))?\]\][ \t]*$/.exec(line);
+  if (!match?.[1]) return undefined;
+  const target = match[1].trim();
+  const title = (match[2] ?? target.split("/").pop() ?? target).trim();
+  return Object.freeze({
+    target,
+    title,
+    lineNumber,
+    rawLine: line,
+  });
+}
+
+export interface ParsedV2TaskHeader {
+  readonly indent: number;
+  readonly bullet: "-" | "+" | "*";
+  readonly status?: V2TaskStatus;
+  readonly isCheckbox: boolean;
+  readonly priority?: TaskPriority;
+  readonly timeRange?: Readonly<{ startMinutes: number; endMinutes: number }>;
+  readonly estimateMinutes?: number;
+  readonly inlineProgress?: InlineProgressInfo;
+  readonly mention?: AgentMention;
+  readonly projectLinks: readonly string[];
+  readonly skillLinks: readonly string[];
+  readonly blockId?: string;
+  readonly title: string;
+}
+
+export function indentationWidth(prefix: string): number {
+  let width = 0;
+  for (const ch of prefix) {
+    width = ch === "\t" ? width + (4 - (width % 4)) : width + 1;
+  }
+  return width;
+}
+
+/**
+ * Parses a single Markdown unordered list line under Grammar v2 rules.
+ * Returns undefined for non-list lines or structured child metadata lines (⏱, 🔗, ①, ❓, ✍️, ⬆️, ![[...]]).
+ */
+export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
+  const listMatch = /^([ \t]*)([-+*])([ \t]+)(.+)$/.exec(line);
+  if (!listMatch) return undefined;
+  const indent = indentationWidth(listMatch[1]!);
+  const bullet = listMatch[2] as "-" | "+" | "*";
+  const rawRest = listMatch[4]!;
+
+  // Exclude structured child metadata lines & mirror embeds from task-node classification
+  if (/^(?:⏱|🔗|❓|✍️|⬆️|!\[\[|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]\s|LOGBOOK::|CLOCK:)/i.test(rawRest)) {
+    return undefined;
+  }
+
+  const { blockId, withoutBlockId } = parseTerminalBlockId(rawRest);
+  let cursor = withoutBlockId.trim();
+  let status: V2TaskStatus | undefined;
+  let isCheckbox = false;
+
+  // 1. Standard Markdown checkbox `[ ]`, `[x]`, `[X]`
+  const cbMatch = /^\[([ xX])\][ \t]+(.*)$/.exec(cursor);
+  if (cbMatch) {
+    isCheckbox = true;
+    status = cbMatch[1] === " " ? "TODO" : "DONE";
+    cursor = cbMatch[2]!.trim();
+  } else {
+    // 2. V2 keyword prefix (e.g. TODO, DOING, DELEGATED, NEEDOK?, TOREVIEW, PAUSED, WAITING, DONE, SUSPENDED, CANCELLED)
+    const kwMatch = /^([A-Z]+\??)(?:[ \t]+(.*)|$)/.exec(cursor);
+    if (kwMatch?.[1] && isV2TaskStatus(kwMatch[1])) {
+      status = kwMatch[1];
+      cursor = (kwMatch[2] ?? "").trim();
+    }
+  }
+
+  // Optional leading single timestamp like `19:52 · ...` (from external auto-logged sessions)
+  cursor = cursor.replace(/^[0-9]{1,2}:[0-9]{2}[ \t]*·[ \t]*/, "");
+
+  const priority = parsePriorityToken(cursor);
+  const timeRange = parseV2TimeRange(cursor);
+  const duration = parseV2DurationMinutes(
+    timeRange ? cursor.replace(timeRange.rawText, " ") : cursor,
+  );
+  const inlineProgress = parseInlineProgress(cursor);
+  const mention = parseAgentMention(cursor);
+  const { projectLinks, skillLinks } = parseWikiLinks(cursor);
+
+  // Build clean display title (preserving semantic text, removing owned prefix/range/duration/priority/mention)
+  let title = cursor;
+  if (priority) title = title.replace(/(?:^|\s)\[#[ABCabc]\](?=\s|$)/, " ");
+  if (timeRange) title = title.replace(timeRange.rawText, " ");
+  if (duration) title = title.replace(new RegExp(`(^|\\s)${duration.rawText.replace(".", "\\.")}(?=\\s|$)`), "$1");
+  if (mention) title = title.replace(mention.rawText, " ");
+  if (inlineProgress && !inlineProgress.manual) {
+    title = title.replace(inlineProgress.rawText, " ");
+  }
+  title = title
+    .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?\|([^\]]+)\]\]/g, "$2")
+    .replace(/\[\[([^\]|#]+)(?:#[^\]]+)?\]\]/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!title) return undefined;
+
+  return Object.freeze({
+    indent,
+    bullet,
+    ...(status ? { status } : {}),
+    isCheckbox,
+    ...(priority ? { priority } : {}),
+    ...(timeRange
+      ? { timeRange: Object.freeze({ startMinutes: timeRange.startMinutes, endMinutes: timeRange.endMinutes }) }
+      : {}),
+    ...(duration ? { estimateMinutes: duration.minutes } : {}),
+    ...(inlineProgress ? { inlineProgress } : {}),
+    ...(mention ? { mention } : {}),
+    projectLinks,
+    skillLinks,
+    ...(blockId ? { blockId } : {}),
+    title,
+  });
+}

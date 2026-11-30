@@ -14,7 +14,10 @@ import {
   createActiveTaskViewFactory,
   openActiveTaskView,
 } from "./adapters/active-task-view";
-import { ExecutionCommandRegistry } from "./adapters/commands";
+import {
+  ExecutionCommandRegistry,
+  V2JournalCommandRegistry,
+} from "./adapters/commands";
 import { createLoadedMarkdownEditorResolver } from "./adapters/editor-buffer";
 import { readHostDailyNoteConfiguration } from "./adapters/host-daily-note";
 import { readHostLanguage } from "./adapters/host-language";
@@ -42,7 +45,23 @@ import {
 import { copyTaskMarkdownLink } from "./adapters/task-link";
 import { calendarDayBounds, type LogicalDate } from "./core/day";
 import type { EpochInterval } from "./core/history";
+import {
+  createIdlePomodoroState,
+  formatDurationCompact,
+  projectPomodoro,
+  settlePomodoro,
+  startPomodoro,
+  switchPomodoroTask,
+} from "./core/pomo-rail";
 import type { ReviewClock } from "./core/review";
+import type {
+  JournalDocument,
+  JournalTaskNode,
+  PomodoroBoundTask,
+  PomodoroPreset,
+  PomodoroReservationState,
+  V2TaskStatus,
+} from "./core/v2-types";
 import { enExecution } from "./i18n/locales/en/execution";
 import { zhCNExecution } from "./i18n/locales/zh-CN/execution";
 import { createMessages, defineLocaleNamespace } from "./i18n/resolver";
@@ -53,6 +72,9 @@ import {
 } from "./ui/execution/shared-controls";
 import type { ExecutionRecentTask } from "./ui/execution/timing-view";
 import type { PlannerProgressIntent } from "./ui/planner/controls";
+import type { TaskContextMenuAction } from "./ui/planner/day-lists";
+import { playPomodoroChime } from "./ui/planner/pomo-bar";
+import type { PlannerV2Snapshot } from "./ui/planner/view";
 import {
   ExecutionApplication,
   type ExecutionApplicationIntent,
@@ -73,10 +95,28 @@ import {
   type ZonedLocalTimeResolver,
   zonedTimeParts,
 } from "./runtime/system-clock";
+import { V2SettingsStore } from "./runtime/v2-settings";
+import {
+  BlockWriteQueue,
+  type JournalPortWriteOutcome,
+  type JournalTextPort,
+} from "./workspace/block-write-queue";
 import { ObsidianAtomicTextAccess, type AtomicTextAccess } from "./workspace/commit";
 import { resolveDailyNotePath } from "./workspace/daily-notes";
 import { HistoryIndex, type HistoryIndexSnapshot } from "./workspace/history-index";
 import { WorkspaceIndex } from "./workspace/identity-index";
+import {
+  extractInnerTrackSpansFromJournal,
+  parseJournalDocument,
+} from "./workspace/journal-parser";
+import {
+  applyArchiveCompletedAiTasks,
+  applyOrganizeJournalLayout,
+  confirmTaskUnderReview,
+  updateTaskPriority,
+  updateTaskStatus,
+  writePomodoroTiming,
+} from "./workspace/journal-writer";
 import type {
   SourceChange,
   SourceChangeListener,
@@ -198,6 +238,80 @@ class ExecutionActivationRejected extends Error {
   override readonly name = "ExecutionActivationRejected";
 }
 
+class ObsidianJournalTextPort implements JournalTextPort {
+  readonly #plugin: Plugin;
+  readonly #editorForPath: (path: string) => { getValue(): string; setValue?(value: string): void } | undefined;
+
+  constructor(
+    plugin: Plugin,
+    editorForPath: (path: string) => { getValue(): string; setValue?(value: string): void } | undefined,
+  ) {
+    this.#plugin = plugin;
+    this.#editorForPath = editorForPath;
+  }
+
+  async read(path: string): Promise<string | undefined> {
+    const editor = this.#editorForPath(path);
+    if (editor) return editor.getValue();
+    const file = this.#plugin.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md") return undefined;
+    return this.#plugin.app.vault.read(file);
+  }
+
+  async write(
+    path: string,
+    expectedBefore: string,
+    nextContent: string,
+  ): Promise<JournalPortWriteOutcome> {
+    const editor = this.#editorForPath(path);
+    if (editor?.setValue) {
+      if (editor.getValue() !== expectedBefore) {
+        return Object.freeze({ ok: false, code: "source-changed" });
+      }
+      editor.setValue(nextContent);
+      return Object.freeze({ ok: true });
+    }
+    const file = this.#plugin.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md") {
+      return Object.freeze({ ok: false, code: "file-missing" });
+    }
+    let conflicted = false;
+    try {
+      await this.#plugin.app.vault.process(file, (live) => {
+        if (live !== expectedBefore) {
+          conflicted = true;
+          return live;
+        }
+        return nextContent;
+      });
+    } catch (error) {
+      return Object.freeze({
+        ok: false,
+        code: "write-failed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (conflicted) return Object.freeze({ ok: false, code: "source-changed" });
+    return Object.freeze({ ok: true });
+  }
+
+  async create(path: string, content: string): Promise<JournalPortWriteOutcome> {
+    if (this.#plugin.app.vault.getAbstractFileByPath(path)) {
+      return Object.freeze({ ok: false, code: "source-changed" });
+    }
+    try {
+      await this.#plugin.app.vault.create(path, content);
+      return Object.freeze({ ok: true });
+    } catch (error) {
+      return Object.freeze({
+        ok: false,
+        code: "write-failed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
+
 export default class SpiralDayPlugin extends Plugin {
   #textAccess: ObsidianVaultTextAccess | undefined;
   #atomicAccess: AtomicTextAccess | undefined;
@@ -218,6 +332,14 @@ export default class SpiralDayPlugin extends Plugin {
   #suspendedExecution: ExecutionApplication | undefined;
   #executionEntry: ExecutionEntryAdapter | undefined;
   #commands: ExecutionCommandRegistry | undefined;
+  #v2Commands: V2JournalCommandRegistry | undefined;
+  #v2Queue: BlockWriteQueue | undefined;
+  #v2Settings: V2SettingsStore | undefined;
+  #v2TextPort: ObsidianJournalTextPort | undefined;
+  #v2JournalDoc: JournalDocument | undefined;
+  #pomodoroState: PomodoroReservationState = createIdlePomodoroState();
+  #pomodoroTimer: ReturnType<typeof setInterval> | undefined;
+  readonly #v2Listeners = new Set<() => void>();
   #plannerRibbon: HTMLElement | undefined;
   #executionUnsubscribe: Unsubscribe | undefined;
   #editorForPath: ((path: string) => { getValue(): string; setValue?(value: string): void } | undefined) | undefined;
@@ -327,6 +449,10 @@ export default class SpiralDayPlugin extends Plugin {
       insertPrimaryPlan: () => this.#insertPrimaryPlan(),
     });
 
+    this.#v2Queue = new BlockWriteQueue();
+    this.#v2Settings = new V2SettingsStore();
+    this.#v2TextPort = new ObsidianJournalTextPort(this, editorResolver.editorForPath);
+    this.#pomodoroState = createIdlePomodoroState();
     this.registerView(PLANNER_VIEW_TYPE, createPlannerViewFactory({
       runtime: this.#projectionRuntime,
       defaultLogicalDate: () => logicalDateAt(this.#requireClock()),
@@ -338,6 +464,18 @@ export default class SpiralDayPlugin extends Plugin {
       dispatchPlannerProgress: (intent) => this.#dispatchPlannerProgress(intent),
       locale: () => this.#requireMessages().locale,
       subscribeLocale: (listener) => this.#requireMessages().subscribe(listener),
+      v2: {
+        getSnapshot: () => this.#currentV2Snapshot(),
+        subscribe: (listener) => this.#subscribeV2(listener),
+        onStartPomodoro: (preset, customMinutes, boundTask) =>
+          this.#startV2Pomodoro(preset, customMinutes, boundTask),
+        onStopPomodoro: () => this.#stopV2Pomodoro(false),
+        onJumpToLine: async (path, lineNumber) => {
+          await this.#requireNavigator().openLine(path, lineNumber);
+        },
+        onCycleStatus: (task, nextStatus) => this.#applyTaskStatus(task, nextStatus),
+        onTaskAction: (action) => this.#handleV2TaskAction(action),
+      },
       resolveContext: (logicalDate, leaf) => ({
         logicalDate,
         bounds: {
@@ -426,6 +564,17 @@ export default class SpiralDayPlugin extends Plugin {
       onError: (error) => this.#reportError(error),
     });
 
+    this.#v2Commands = new V2JournalCommandRegistry({
+      plugin: this,
+      titles: () => this.#v2CommandTitles(),
+      organizeLayout: () => this.#organizeCurrentJournalLayout(),
+      archiveCompletedAi: () => this.#archiveCompletedAiFromToday(),
+      togglePomodoro: () => this.#togglePomodoroCommand(),
+      confirmReviewTask: () => this.#confirmActiveReviewTask(),
+      onError: (error) => this.#reportError(error),
+    });
+    this.#v2Commands.start();
+
     if (this.#pluginData.data.settings.executionEnabled) {
       await this.#activateExecution(true);
     } else {
@@ -436,8 +585,10 @@ export default class SpiralDayPlugin extends Plugin {
   override onunload(): void {
     if (this.#stopping) return;
     this.#stopping = true;
+    this.#clearPomodoroTimer();
     this.#executionEntry?.stop();
     this.#commands?.stop();
+    this.#v2Commands?.stop();
     void this.#shutdown().catch((error: unknown) => {
       console.error("Spiral Day unload", error);
     });
@@ -716,6 +867,7 @@ export default class SpiralDayPlugin extends Plugin {
     this.#plannerRibbon?.setAttribute("aria-label", title);
     this.#plannerRibbon?.setAttribute("title", title);
     this.#commands?.refresh();
+    this.#v2Commands?.refresh();
   }
 
   #connectTodayPlan(): void {
@@ -736,6 +888,7 @@ export default class SpiralDayPlugin extends Plugin {
           return;
         }
         for (const listener of [...this.#planListeners]) listener(snapshot);
+        if (this.#v2Listeners.size > 0) void this.#refreshV2Journal();
         this.#requestReviewRefresh();
       },
       true,
@@ -973,7 +1126,391 @@ export default class SpiralDayPlugin extends Plugin {
     new Notice(this.#messages?.t("execution", "error.generic") ?? "Spiral Day could not complete that action.", 5_000);
   }
 
+  #v2CommandTitles(): {
+    readonly organizeLayout: string;
+    readonly archiveCompletedAi: string;
+    readonly togglePomodoro: string;
+    readonly confirmReviewTask: string;
+  } {
+    const messages = this.#requireMessages();
+    return {
+      organizeLayout: messages.t("planner", "v2.cmdOrganizeLayout"),
+      archiveCompletedAi: messages.t("planner", "v2.cmdArchiveCompletedAi"),
+      togglePomodoro: messages.t("planner", "v2.cmdTogglePomodoro"),
+      confirmReviewTask: messages.t("planner", "v2.cmdConfirmReviewTask"),
+    };
+  }
+
+  #subscribeV2(listener: () => void): () => void {
+    this.#v2Listeners.add(listener);
+    void this.#refreshV2Journal();
+    return () => {
+      this.#v2Listeners.delete(listener);
+    };
+  }
+
+  #emitV2(): void {
+    if (this.#stopping) return;
+    for (const listener of [...this.#v2Listeners]) listener();
+  }
+
+  async #refreshV2Journal(): Promise<void> {
+    if (this.#stopping) return;
+    const path = this.#primaryPath();
+    if (!path || !this.#v2TextPort) {
+      this.#v2JournalDoc = undefined;
+      return;
+    }
+    const content = await this.#v2TextPort.read(path);
+    if (this.#stopping) return;
+    this.#v2JournalDoc = content === undefined ? undefined : parseJournalDocument(path, content);
+    this.#emitV2();
+  }
+
+  #currentV2Snapshot(): PlannerV2Snapshot | undefined {
+    const doc = this.#v2JournalDoc;
+    const clock = this.#clock;
+    const pluginData = this.#pluginData;
+    const v2Settings = this.#v2Settings?.settings;
+    if (!doc || !clock || !pluginData || !v2Settings) return undefined;
+    return Object.freeze({
+      journal: doc,
+      innerTracks: extractInnerTrackSpansFromJournal(doc),
+      pomodoroState: this.#pomodoroState,
+      nowEpochMs: clock.now(),
+      defaultDurationMinutes: pluginData.data.settings.defaultDurationMinutes,
+      defaultCustomPomodoroMinutes: v2Settings.defaultPomodoroMinutes,
+    });
+  }
+
+  #currentLocalMinutesOfDay(): number {
+    const clock = this.#requireClock();
+    const nowMs = clock.now();
+    const parts = zonedTimeParts(nowMs, clock.timeZone());
+    return parts.hour * 60 + parts.minute + ((nowMs % 60_000) + 60_000) % 60_000 / 60_000;
+  }
+
+  #clearPomodoroTimer(): void {
+    if (this.#pomodoroTimer !== undefined) {
+      clearInterval(this.#pomodoroTimer);
+      this.#pomodoroTimer = undefined;
+    }
+  }
+
+  #ensurePomodoroTimer(): void {
+    if (this.#pomodoroTimer !== undefined || this.#stopping) return;
+    this.#pomodoroTimer = setInterval(() => {
+      if (this.#stopping || !this.#pomodoroState.active) {
+        this.#clearPomodoroTimer();
+        return;
+      }
+      const clock = this.#clock;
+      if (!clock) return;
+      const projection = projectPomodoro(this.#pomodoroState, clock.now());
+      if (projection.finished) {
+        void this.#stopV2Pomodoro(true).catch((error) => this.#reportError(error));
+        return;
+      }
+      this.#emitV2();
+    }, 1_000);
+  }
+
+  async #startV2Pomodoro(
+    preset: PomodoroPreset,
+    customMinutes?: number,
+    boundTask?: PomodoroBoundTask,
+  ): Promise<void> {
+    const clock = this.#requireClock();
+    const nowEpochMs = clock.now();
+    const startMinutesOfDay = this.#currentLocalMinutesOfDay();
+    const input = {
+      preset,
+      ...(customMinutes !== undefined ? { customMinutes } : {}),
+      startedAtEpochMs: nowEpochMs,
+      startMinutesOfDay,
+      ...(boundTask ? { boundTask } : {}),
+    };
+
+    if (this.#pomodoroState.active) {
+      const switched = switchPomodoroTask(this.#pomodoroState, input, nowEpochMs);
+      this.#pomodoroState = switched.nextState;
+      await this.#persistPomodoroSettlement(switched.settlement);
+      if (switched.pausePreviousTask && this.#v2Queue && this.#v2TextPort) {
+        const prev = switched.pausePreviousTask;
+        await updateTaskStatus(
+          this.#v2Queue,
+          this.#v2TextPort,
+          prev.path,
+          {
+            ...(prev.blockId !== undefined ? { blockId: prev.blockId } : {}),
+            lineNumber: prev.lineNumber,
+          },
+          "PAUSED",
+        );
+      }
+    } else {
+      this.#pomodoroState = startPomodoro(this.#pomodoroState, input);
+    }
+
+    if (boundTask && this.#v2Queue && this.#v2TextPort) {
+      await updateTaskStatus(
+        this.#v2Queue,
+        this.#v2TextPort,
+        boundTask.path,
+        {
+          ...(boundTask.blockId !== undefined ? { blockId: boundTask.blockId } : {}),
+          lineNumber: boundTask.lineNumber,
+        },
+        "DOING",
+      );
+    }
+
+    this.#ensurePomodoroTimer();
+    this.#emitV2();
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticePomodoroStarted", {
+        minutes: this.#pomodoroState.plannedDurationMinutes,
+      }),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #stopV2Pomodoro(completedNaturally: boolean): Promise<void> {
+    this.#clearPomodoroTimer();
+    if (!this.#pomodoroState.active) return;
+    const clock = this.#requireClock();
+    const settlement = settlePomodoro(this.#pomodoroState, clock.now());
+    this.#pomodoroState = settlement.nextState;
+    this.#emitV2();
+
+    if (completedNaturally && this.#v2Settings?.settings.pomodoroChimeEnabled) {
+      playPomodoroChime(typeof window !== "undefined" ? window : null);
+    }
+
+    if (!settlement.shouldWriteBack) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticePomodoroCancelledShort"), 4_000);
+      return;
+    }
+
+    await this.#persistPomodoroSettlement(settlement);
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticePomodoroStopped", {
+        minutes: settlement.elapsedMinutes,
+      }),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #persistPomodoroSettlement(
+    settlement: ReturnType<typeof settlePomodoro>,
+  ): Promise<void> {
+    if (
+      !settlement.shouldWriteBack
+      || !settlement.timingChildLine
+      || settlement.startMinutes === null
+      || settlement.endMinutes === null
+      || !settlement.settledBoundTask
+      || !this.#v2Queue
+      || !this.#v2TextPort
+      || !this.#v2Settings
+    ) {
+      return;
+    }
+    const target = settlement.settledBoundTask;
+    const outcome = await writePomodoroTiming(
+      this.#v2Queue,
+      this.#v2TextPort,
+      target.path,
+      {
+        ...(target.blockId !== undefined ? { blockId: target.blockId } : {}),
+        lineNumber: target.lineNumber,
+      },
+      settlement.timingChildLine,
+      this.#v2Settings.settings.timingWriteStyle,
+      settlement.startMinutes,
+      settlement.endMinutes,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+    }
+  }
+
+  async #togglePomodoroCommand(): Promise<void> {
+    if (this.#pomodoroState.active) {
+      await this.#stopV2Pomodoro(false);
+      return;
+    }
+    const defaultMins = this.#v2Settings?.settings.defaultPomodoroMinutes ?? 25;
+    const preset: PomodoroPreset = defaultMins === 15 ? 15 : defaultMins === 25 ? 25 : "custom";
+    await this.#startV2Pomodoro(preset, preset === "custom" ? defaultMins : undefined);
+  }
+
+  async #applyTaskStatus(task: JournalTaskNode, nextStatus: V2TaskStatus): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await updateTaskStatus(
+      this.#v2Queue,
+      this.#v2TextPort,
+      task.path,
+      {
+        ...(task.blockId !== undefined ? { blockId: task.blockId } : {}),
+        lineNumber: task.lineNumber,
+        expectedLineText: task.rawFirstLine,
+      },
+      nextStatus,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    await this.#refreshV2Journal();
+  }
+
+  async #handleV2TaskAction(action: TaskContextMenuAction): Promise<void> {
+    if (action.kind === "jump-to-line") {
+      await this.#requireNavigator().openLine(action.path, action.lineNumber);
+      return;
+    }
+    if (action.kind === "stop-pomodoro") {
+      await this.#stopV2Pomodoro(false);
+      return;
+    }
+    if (action.kind === "start-pomodoro") {
+      const bound: PomodoroBoundTask = Object.freeze({
+        id: action.task.id,
+        ...(action.task.blockId !== undefined ? { blockId: action.task.blockId } : {}),
+        path: action.task.path,
+        lineNumber: action.task.lineNumber,
+        title: action.task.title,
+        ...(action.task.estimateMinutes !== undefined ? { estimateMinutes: action.task.estimateMinutes } : {}),
+      });
+      await this.#startV2Pomodoro(action.preset, action.customMinutes, bound);
+      return;
+    }
+    if (action.kind === "set-status") {
+      await this.#applyTaskStatus(action.task, action.status);
+      return;
+    }
+    if (action.kind === "set-priority" && this.#v2Queue && this.#v2TextPort) {
+      const outcome = await updateTaskPriority(
+        this.#v2Queue,
+        this.#v2TextPort,
+        action.task.path,
+        {
+          ...(action.task.blockId !== undefined ? { blockId: action.task.blockId } : {}),
+          lineNumber: action.task.lineNumber,
+          expectedLineText: action.task.rawFirstLine,
+        },
+        action.priority,
+      );
+      if (!outcome.ok) {
+        new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+        return;
+      }
+      await this.#refreshV2Journal();
+    }
+  }
+
+  async #organizeCurrentJournalLayout(): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const activeFile = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+    const targetPath = this.#primaryPath() ?? activeFile;
+    if (!targetPath) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    const outcome = await applyOrganizeJournalLayout(this.#v2Queue, this.#v2TextPort, targetPath);
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    if (!outcome.changed || !outcome.meta) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeOrganizeUnchanged"), 4_000);
+      return;
+    }
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticeOrganized", outcome.meta.counts),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #archiveCompletedAiFromToday(): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort || !this.#v2Settings || !this.#clock) return;
+    const sourcePath = this.#primaryPath();
+    if (!sourcePath) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeArchiveNone"), 4_000);
+      return;
+    }
+    const today = logicalDateAt(this.#clock);
+    const dateKey = `${String(today.year).padStart(4, "0")}-${String(today.month).padStart(2, "0")}-${String(today.day).padStart(2, "0")}`;
+    const outcome = await applyArchiveCompletedAiTasks(
+      this.#v2Queue,
+      this.#v2TextPort,
+      sourcePath,
+      this.#v2Settings.settings.archiveNotePath,
+      dateKey,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    if (outcome.archivedCount === 0) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeArchiveNone"), 4_000);
+      return;
+    }
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticeArchived", {
+        count: outcome.archivedCount,
+        duration: formatDurationCompact(outcome.totalMinutes),
+      }),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #confirmActiveReviewTask(): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.file) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeReviewNotFound"), 4_000);
+      return;
+    }
+    const lineNumber = view.editor.getCursor().line;
+    const lineText = view.editor.getLine(lineNumber);
+    if (!/\bTOREVIEW\b/.test(lineText)) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeReviewNotFound"), 4_000);
+      return;
+    }
+    const endMinutes = Math.floor(this.#currentLocalMinutesOfDay());
+    const startMinutes = Math.max(0, endMinutes - 15);
+    const outcome = await confirmTaskUnderReview(
+      this.#v2Queue,
+      this.#v2TextPort,
+      view.file.path,
+      { lineNumber, expectedLineText: lineText },
+      startMinutes,
+      endMinutes,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    new Notice(this.#requireMessages().t("planner", "v2.noticeReviewConfirmed"), 4_000);
+    await this.#refreshV2Journal();
+  }
+
   async #shutdown(): Promise<void> {
+    this.#clearPomodoroTimer();
+    this.#v2Commands?.stop();
+    this.#v2Commands = undefined;
+    this.#v2Listeners.clear();
+    this.#v2JournalDoc = undefined;
+    this.#v2Settings?.dispose();
+    this.#v2Settings = undefined;
+    this.#v2Queue = undefined;
+    this.#v2TextPort = undefined;
     const application = this.#execution ?? this.#suspendedExecution;
     this.#execution = undefined;
     this.#suspendedExecution = undefined;

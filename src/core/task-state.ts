@@ -1,0 +1,424 @@
+import type { PlanItemStatus } from "./model";
+import type {
+  InlineProgressInfo,
+  JournalTaskNode,
+  KanbanLane,
+  TaskPriority,
+  V2TaskStatus,
+} from "./v2-types";
+
+export const V2_TASK_STATUSES: readonly V2TaskStatus[] = Object.freeze([
+  "TODO",
+  "DOING",
+  "DELEGATED",
+  "NEEDOK?",
+  "TOREVIEW",
+  "PAUSED",
+  "WAITING",
+  "DONE",
+  "SUSPENDED",
+  "CANCELLED",
+]);
+
+export const MAX_RECOMMENDED_MAINLINES = 3;
+
+export type OrganizerSection = "doing" | "todo" | "done";
+
+export interface V2TaskStatusMeta {
+  readonly status: V2TaskStatus;
+  readonly icon: string;
+  readonly cssTone: string;
+  readonly spiralColorVar: string;
+  readonly kanbanLane: KanbanLane;
+  readonly organizerSection: OrganizerSection;
+  readonly isActive: boolean;
+  readonly isTerminal: boolean;
+  readonly isSchedulable: boolean;
+  readonly isHumanSettable: boolean;
+}
+
+export const V2_STATUS_META: Readonly<Record<V2TaskStatus, V2TaskStatusMeta>> = Object.freeze({
+  TODO: Object.freeze({
+    status: "TODO",
+    icon: "○",
+    cssTone: "todo",
+    spiralColorVar: "--spiral-day-v2-todo",
+    kanbanLane: "TODO",
+    organizerSection: "todo",
+    isActive: false,
+    isTerminal: false,
+    isSchedulable: true,
+    isHumanSettable: true,
+  }),
+  DOING: Object.freeze({
+    status: "DOING",
+    icon: "◔",
+    cssTone: "doing",
+    spiralColorVar: "--spiral-day-v2-doing",
+    kanbanLane: "DOING",
+    organizerSection: "doing",
+    isActive: true,
+    isTerminal: false,
+    isSchedulable: true,
+    isHumanSettable: true,
+  }),
+  DELEGATED: Object.freeze({
+    status: "DELEGATED",
+    icon: "✈",
+    cssTone: "delegated",
+    spiralColorVar: "--spiral-day-v2-delegated",
+    kanbanLane: "DOING",
+    organizerSection: "doing",
+    isActive: true,
+    isTerminal: false,
+    isSchedulable: false,
+    isHumanSettable: false,
+  }),
+  "NEEDOK?": Object.freeze({
+    status: "NEEDOK?",
+    icon: "✋",
+    cssTone: "needok",
+    spiralColorVar: "--spiral-day-v2-needok",
+    kanbanLane: "REVIEW",
+    organizerSection: "doing",
+    isActive: true,
+    isTerminal: false,
+    isSchedulable: false,
+    isHumanSettable: false,
+  }),
+  TOREVIEW: Object.freeze({
+    status: "TOREVIEW",
+    icon: "👁",
+    cssTone: "toreview",
+    spiralColorVar: "--spiral-day-v2-toreview",
+    kanbanLane: "REVIEW",
+    organizerSection: "doing",
+    isActive: true,
+    isTerminal: false,
+    isSchedulable: false,
+    isHumanSettable: true,
+  }),
+  PAUSED: Object.freeze({
+    status: "PAUSED",
+    icon: "⏸",
+    cssTone: "paused",
+    spiralColorVar: "--spiral-day-v2-paused",
+    kanbanLane: "TODO",
+    organizerSection: "todo",
+    isActive: false,
+    isTerminal: false,
+    isSchedulable: true,
+    isHumanSettable: true,
+  }),
+  WAITING: Object.freeze({
+    status: "WAITING",
+    icon: "⏳",
+    cssTone: "waiting",
+    spiralColorVar: "--spiral-day-v2-waiting",
+    kanbanLane: "REVIEW",
+    organizerSection: "todo",
+    isActive: false,
+    isTerminal: false,
+    isSchedulable: false,
+    isHumanSettable: true,
+  }),
+  DONE: Object.freeze({
+    status: "DONE",
+    icon: "✓",
+    cssTone: "done",
+    spiralColorVar: "--spiral-day-v2-done",
+    kanbanLane: "DONE",
+    organizerSection: "done",
+    isActive: false,
+    isTerminal: true,
+    isSchedulable: false,
+    isHumanSettable: true,
+  }),
+  SUSPENDED: Object.freeze({
+    status: "SUSPENDED",
+    icon: "−",
+    cssTone: "suspended",
+    spiralColorVar: "--spiral-day-v2-suspended",
+    kanbanLane: "DONE",
+    organizerSection: "done",
+    isActive: false,
+    isTerminal: true,
+    isSchedulable: false,
+    isHumanSettable: true,
+  }),
+  CANCELLED: Object.freeze({
+    status: "CANCELLED",
+    icon: "×",
+    cssTone: "cancelled",
+    spiralColorVar: "--spiral-day-v2-cancelled",
+    kanbanLane: "DONE",
+    organizerSection: "done",
+    isActive: false,
+    isTerminal: true,
+    isSchedulable: false,
+    isHumanSettable: true,
+  }),
+});
+
+export const HUMAN_SETTABLE_STATUSES: readonly V2TaskStatus[] = Object.freeze(
+  V2_TASK_STATUSES.filter((status) => V2_STATUS_META[status].isHumanSettable),
+);
+
+export function isV2TaskStatus(value: string): value is V2TaskStatus {
+  return Object.prototype.hasOwnProperty.call(V2_STATUS_META, value);
+}
+
+export function v2StatusFromPlanItemStatus(status: PlanItemStatus): V2TaskStatus {
+  if (status === "done") return "DONE";
+  return "TODO";
+}
+
+export function planItemStatusFromV2(status: V2TaskStatus): PlanItemStatus {
+  if (status === "DONE" || status === "CANCELLED" || status === "SUSPENDED") return "done";
+  return "open";
+}
+
+export function priorityRank(priority: TaskPriority | undefined): number {
+  if (priority === "A") return 0;
+  if (priority === "B") return 1;
+  if (priority === "C") return 2;
+  return 3;
+}
+
+export function parsePriorityToken(text: string): TaskPriority | undefined {
+  const match = /(?:^|\s)\[#([ABCabc])\](?=\s|$)/.exec(text);
+  if (!match?.[1]) return undefined;
+  return match[1].toUpperCase() as TaskPriority;
+}
+
+export interface FuzzyPriorityNormalizationResult {
+  readonly changed: boolean;
+  readonly line: string;
+  readonly priority?: TaskPriority;
+}
+
+export interface NormalizeFuzzyPriorityOptions {
+  readonly underTodosSection?: boolean;
+}
+
+/**
+ * Normalizes quick fuzzy priority entry on line blur into canonical `[#A]` / `[#B]` / `[#C]`:
+ * - `- todo a Write docs` -> `- TODO [#A] Write docs`
+ * - `- todoa Write docs` -> `- TODO [#A] Write docs`
+ * - `- [ ] b Ship release` -> `- [ ] [#B] Ship release`
+ * - `- DOING 14:05 a Debug parser` -> `- DOING 14:05 [#A] Debug parser`
+ * - `- a Write docs` (when under `todos:` section) -> `- TODO [#A] Write docs`
+ */
+export function normalizeFuzzyPriorityLine(
+  line: string,
+  options: NormalizeFuzzyPriorityOptions = {},
+): FuzzyPriorityNormalizationResult {
+  if (/\[#[ABC]\]/.test(line)) {
+    const existing = parsePriorityToken(line);
+    return Object.freeze({
+      changed: false,
+      line,
+      ...(existing ? { priority: existing } : {}),
+    });
+  }
+
+  // Case 1: `- [ ] a ...` or `- [ ] b ...`
+  const checkboxMatch = /^([ \t]*[-+*][ \t]+\[ \][ \t]+)([abcABC])([ \t]+.+)$/.exec(line);
+  if (checkboxMatch) {
+    const priority = checkboxMatch[2]!.toUpperCase() as TaskPriority;
+    return Object.freeze({
+      changed: true,
+      line: `${checkboxMatch[1]}[#${priority}]${checkboxMatch[3]}`,
+      priority,
+    });
+  }
+
+  // Case 2: `- todoa ...` / `- todob ...` / `- todoc ...`
+  const fusedTodoMatch = /^([ \t]*[-+*][ \t]+)(?:todo)([abcABC])([ \t]+.+)$/i.exec(line);
+  if (fusedTodoMatch) {
+    const priority = fusedTodoMatch[2]!.toUpperCase() as TaskPriority;
+    return Object.freeze({
+      changed: true,
+      line: `${fusedTodoMatch[1]}TODO [#${priority}]${fusedTodoMatch[3]}`,
+      priority,
+    });
+  }
+
+  // Case 3: `- <KEYWORD> [HH:MM[-HH:MM]] a ...`
+  const keywordMatch =
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)((?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+)([abcABC])([ \t]+.+)$/i.exec(
+      line,
+    );
+  if (keywordMatch) {
+    const keyword = keywordMatch[2]!.toUpperCase() as V2TaskStatus;
+    const priority = keywordMatch[5]!.toUpperCase() as TaskPriority;
+    return Object.freeze({
+      changed: true,
+      line: `${keywordMatch[1]}${keyword}${keywordMatch[3]}${keywordMatch[4]}[#${priority}]${keywordMatch[6]}`,
+      priority,
+    });
+  }
+
+  // Case 4: `- a ...` directly under `todos:` section
+  if (options.underTodosSection) {
+    const bareMatch = /^([ \t]*[-+*][ \t]+)([abcABC])([ \t]+.+)$/.exec(line);
+    if (bareMatch) {
+      const priority = bareMatch[2]!.toUpperCase() as TaskPriority;
+      return Object.freeze({
+        changed: true,
+        line: `${bareMatch[1]}TODO [#${priority}]${bareMatch[3]}`,
+        priority,
+      });
+    }
+  }
+
+  return Object.freeze({ changed: false, line });
+}
+
+export function checkMainlineRecommendation(tasks: readonly JournalTaskNode[]): Readonly<{
+  readonly count: number;
+  readonly exceedsRecommended: boolean;
+  readonly maxRecommended: number;
+  readonly activeMainlines: readonly JournalTaskNode[];
+}> {
+  const activeMainlines = tasks.filter(
+    (task) => task.priority === "A" && !V2_STATUS_META[task.status].isTerminal,
+  );
+  return Object.freeze({
+    count: activeMainlines.length,
+    exceedsRecommended: activeMainlines.length > MAX_RECOMMENDED_MAINLINES,
+    maxRecommended: MAX_RECOMMENDED_MAINLINES,
+    activeMainlines: Object.freeze(activeMainlines),
+  });
+}
+
+/**
+ * Parses both v1 `dNN%` and manual inline progress markers (`25%`, `1/3`, `一半`, `半数`).
+ * Manual markers are flagged `manual: true` so auto-loggers never overwrite them.
+ */
+export function parseInlineProgress(text: string): InlineProgressInfo | undefined {
+  const v1Match = /(?:^|\s)([dD]([0-9]{1,3})%)(?=\s|$)/.exec(text);
+  if (v1Match?.[1] && v1Match[2]) {
+    const percent = Math.min(100, Number.parseInt(v1Match[2], 10));
+    return Object.freeze({ rawText: v1Match[1], percent, manual: false });
+  }
+
+  const pctMatch = /(?:^|\s)(([0-9]{1,3})%)(?=\s|$|[.,，。；;])/.exec(text);
+  if (pctMatch?.[1] && pctMatch[2]) {
+    const percent = Math.min(100, Number.parseInt(pctMatch[2], 10));
+    return Object.freeze({ rawText: pctMatch[1], percent, manual: true });
+  }
+
+  const fracMatch = /(?:^|\s)(([0-9]{1,2})\/([1-9][0-9]{0,2}))(?=\s|$|[.,，。；;])/.exec(text);
+  if (fracMatch?.[1] && fracMatch[2] && fracMatch[3]) {
+    const num = Number.parseInt(fracMatch[2], 10);
+    const den = Number.parseInt(fracMatch[3], 10);
+    if (den > 0 && num <= den) {
+      const percent = Math.min(100, Math.round((num / den) * 100));
+      return Object.freeze({ rawText: fracMatch[1], percent, manual: true });
+    }
+  }
+
+  const halfMatch = /(一半|半数)/.exec(text);
+  if (halfMatch?.[1]) {
+    return Object.freeze({ rawText: halfMatch[1], percent: 50, manual: true });
+  }
+
+  return undefined;
+}
+
+/**
+ * Status dot cycle:
+ * - Any non-terminal status -> DONE
+ * - DONE -> SUSPENDED
+ * - SUSPENDED -> originalState (defaults to TODO)
+ * - CANCELLED -> TODO
+ */
+export function cycleTaskStatus(
+  current: V2TaskStatus,
+  originalState: V2TaskStatus = "TODO",
+): V2TaskStatus {
+  const safeOriginal: V2TaskStatus = V2_STATUS_META[originalState].isTerminal
+    ? "TODO"
+    : originalState;
+  if (current === "DONE") return "SUSPENDED";
+  if (current === "SUSPENDED") return safeOriginal;
+  if (current === "CANCELLED") return "TODO";
+  return "DONE";
+}
+
+export function formatClockHHMM(totalMinutes: number): string {
+  const normalized = ((Math.floor(totalMinutes) % 1440) + 1440) % 1440;
+  const hours = Math.floor(normalized / 60);
+  const minutes = normalized % 60;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+}
+
+/**
+ * Transitions a `TOREVIEW` (or active) task line to `DONE HH:MM-HH:MM ...`,
+ * preserving indentation, bullet, title, priority, manual progress, and terminal `^block-id`.
+ */
+export function transitionLineToDoneWithRange(
+  line: string,
+  startMinutes: number,
+  endMinutes: number,
+): string {
+  const range = `${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)}`;
+  const kwPattern =
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+)(?:[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?[ \t]+)?(.*)$/;
+  const kwMatch = kwPattern.exec(line);
+  if (kwMatch) {
+    return `${kwMatch[1]}DONE${kwMatch[3]}${range} ${kwMatch[4]}`;
+  }
+  const cbPattern = /^([ \t]*[-+*][ \t]+)\[([ xX])\]([ \t]+)(.*)$/;
+  const cbMatch = cbPattern.exec(line);
+  if (cbMatch) {
+    return `${cbMatch[1]}[x]${cbMatch[3]}${range} ${cbMatch[4]}`;
+  }
+  return line;
+}
+
+export function rewriteLineStatus(line: string, nextStatus: V2TaskStatus): string {
+  const kwPattern =
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+.*)$/;
+  const kwMatch = kwPattern.exec(line);
+  if (kwMatch) {
+    return `${kwMatch[1]}${nextStatus}${kwMatch[3]}`;
+  }
+  const cbPattern = /^([ \t]*[-+*][ \t]+)\[([ xX])\]([ \t]+.*)$/;
+  const cbMatch = cbPattern.exec(line);
+  if (cbMatch) {
+    if (nextStatus === "DONE") return `${cbMatch[1]}[x]${cbMatch[3]}`;
+    if (nextStatus === "TODO") return `${cbMatch[1]}[ ]${cbMatch[3]}`;
+    return `${cbMatch[1]}${nextStatus}${cbMatch[3]}`;
+  }
+  const bulletPattern = /^([ \t]*[-+*][ \t]+)(.+)$/;
+  const bulletMatch = bulletPattern.exec(line);
+  if (bulletMatch) {
+    return `${bulletMatch[1]}${nextStatus} ${bulletMatch[2]}`;
+  }
+  return line;
+}
+
+export function rewriteLinePriority(line: string, priority: TaskPriority | null): string {
+  // Remove any existing [#A]/[#B]/[#C] token cleanly
+  const withoutPriority = line.replace(/([ \t]+)\[#[ABCabc]\](?=[ \t]|$)/, "");
+  if (priority === null) return withoutPriority;
+
+  const kwMatch =
+    /^([ \t]*[-+*][ \t]+(?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+.*)$/.exec(
+      withoutPriority,
+    );
+  if (kwMatch) {
+    return `${kwMatch[1]} [#${priority}]${kwMatch[2]}`;
+  }
+  const cbMatch = /^([ \t]*[-+*][ \t]+\[[ xX]\])([ \t]+.*)$/.exec(withoutPriority);
+  if (cbMatch) {
+    return `${cbMatch[1]} [#${priority}]${cbMatch[2]}`;
+  }
+  const bulletMatch = /^([ \t]*[-+*][ \t]+)(.*)$/.exec(withoutPriority);
+  if (bulletMatch) {
+    return `${bulletMatch[1]}[#${priority}] ${bulletMatch[2]}`;
+  }
+  return `[#${priority}] ${withoutPriority}`;
+}

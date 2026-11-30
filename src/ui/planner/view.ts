@@ -1,7 +1,23 @@
 import { calculateCapacity } from "../../core/capacity";
 import { projectDay, type LogicalDate } from "../../core/day";
 import type { ParserDiagnosticCode } from "../../core/diagnostics";
+import { projectPomodoro } from "../../core/pomo-rail";
 import { schedulePlan } from "../../core/scheduler";
+import {
+  packInnerAgentTracks,
+  scheduleV2Day,
+  summarizeAgentCollaboration,
+} from "../../core/spiral-v2";
+import type {
+  InnerTrackSpan,
+  JournalDocument,
+  JournalTaskNode,
+  PackedInnerTrackSpan,
+  PomodoroBoundTask,
+  PomodoroPreset,
+  PomodoroReservationState,
+  V2TaskStatus,
+} from "../../core/v2-types";
 import { createMessages } from "../../i18n/resolver";
 import type {
   Messages,
@@ -27,6 +43,11 @@ import {
   type PlannerProgressTarget,
 } from "./controls";
 import {
+  openTaskContextMenu,
+  renderV2DayLists,
+  type TaskContextMenuAction,
+} from "./day-lists";
+import {
   bindPlannerDisclosure,
   createPlannerDisclosures,
   initialPlannerDisclosureState,
@@ -41,10 +62,18 @@ import {
   type PlannerLiveAnnouncer,
 } from "./focus";
 import {
+  renderInnerAiTracksLayer,
+  renderPomodoroRailLayer,
+} from "./inner-tracks";
+import {
   createPlannerPlayback,
   type PlannerPlaybackController,
   type PlannerPlaybackFrame,
 } from "./playback";
+import {
+  renderV2HeaderStack,
+  type RenderedV2HeaderStack,
+} from "./pomo-bar";
 import {
   observePlannerContainer,
   plannerContainerWidth,
@@ -86,6 +115,31 @@ export interface PlannerViewContext {
 export type PlannerIconName = "collapse" | "copy" | "debug" | "expand" | "hide-completed" | "open-note" | "show-completed" | "play" | "refresh";
 export type PlannerIconRenderer = (element: HTMLElement, icon: PlannerIconName) => void;
 
+export interface PlannerV2Snapshot {
+  readonly journal: JournalDocument;
+  readonly innerTracks: readonly InnerTrackSpan[];
+  readonly pomodoroState: PomodoroReservationState;
+  readonly nowEpochMs: number;
+  readonly defaultDurationMinutes: number;
+  readonly defaultCustomPomodoroMinutes: number;
+  readonly historicalBiasMinutes?: number;
+}
+
+export interface PlannerV2SurfaceOptions {
+  readonly getSnapshot: () => PlannerV2Snapshot | undefined;
+  readonly subscribe?: (listener: () => void) => () => void;
+  readonly onStartPomodoro?: (
+    preset: PomodoroPreset,
+    customMinutes?: number,
+    boundTask?: PomodoroBoundTask,
+  ) => void | Promise<void>;
+  readonly onStopPomodoro?: () => void | Promise<void>;
+  readonly onJumpToLine?: (path: string, lineNumber: number) => void | Promise<void>;
+  readonly onCycleStatus?: (task: JournalTaskNode, nextStatus: V2TaskStatus) => void | Promise<void>;
+  readonly onTaskAction?: (action: TaskContextMenuAction) => void | Promise<void>;
+  readonly onSelectSession?: (span: PackedInnerTrackSpan) => void;
+}
+
 export interface PlannerSurfaceOptions {
   readonly collapseStore?: PlannerCollapseStore;
   readonly completedVisibilityStore?: PlannerCompletedVisibilityStore;
@@ -99,6 +153,7 @@ export interface PlannerSurfaceOptions {
   readonly onProgressIntent?: (intent: PlannerProgressIntent) => void | Promise<void>;
   readonly renderIcon?: PlannerIconRenderer;
   readonly reducedMotion?: boolean;
+  readonly v2?: PlannerV2SurfaceOptions;
 }
 
 export interface PlannerSurface {
@@ -527,6 +582,7 @@ class PlannerSurfaceController implements PlannerSurface {
   readonly #onInsertPrimaryPlan: PlannerSurfaceOptions["onInsertPrimaryPlan"];
   readonly #onOpenPrimary: PlannerSurfaceOptions["onOpenPrimary"];
   readonly #onProgressIntent: ((intent: PlannerProgressIntent) => void | Promise<void>) | undefined;
+  readonly #v2: PlannerV2SurfaceOptions | undefined;
   readonly #controls: PlannerControlsController;
   readonly #disclosures: PlannerDisclosuresController;
   readonly #focus: PlannerFocusManager;
@@ -551,6 +607,7 @@ class PlannerSurfaceController implements PlannerSurface {
   #documentVisibilityListener: (() => void) | undefined;
   #probeTimer: number | undefined;
   #localeUnsubscribe: (() => void) | undefined;
+  #v2Unsubscribe: (() => void) | undefined;
   #motionPreference: MediaQueryList | undefined;
   #motionPreferenceListener: ((event: MediaQueryListEvent) => void) | undefined;
   #playbackFrame: PlannerPlaybackFrame | null = null;
@@ -576,6 +633,7 @@ class PlannerSurfaceController implements PlannerSurface {
     this.#onInsertPrimaryPlan = options.onInsertPrimaryPlan;
     this.#onOpenPrimary = options.onOpenPrimary;
     this.#onProgressIntent = options.onProgressIntent;
+    this.#v2 = options.v2;
     const acquisitions: Array<() => void> = [];
     try {
       this.#patternIds = allocatePlannerPatternIds(root.ownerDocument);
@@ -646,6 +704,10 @@ class PlannerSurfaceController implements PlannerSurface {
         this.#render();
       });
       acquisitions.push(() => this.#localeUnsubscribe?.());
+      if (this.#v2?.subscribe) {
+        this.#v2Unsubscribe = this.#v2.subscribe(() => this.#render());
+        acquisitions.push(() => this.#v2Unsubscribe?.());
+      }
       this.#visible = this.#elementVisible();
       this.#playback.setVisible(this.#visible);
       acquisitions.push(() => {
@@ -859,6 +921,7 @@ class PlannerSurfaceController implements PlannerSurface {
       const topologyObserver = this.#topologyObserver;
       const documentVisibilityListener = this.#documentVisibilityListener;
       const localeUnsubscribe = this.#localeUnsubscribe;
+      const v2Unsubscribe = this.#v2Unsubscribe;
       const motionPreference = this.#motionPreference;
       const motionPreferenceListener = this.#motionPreferenceListener;
       const probeTimer = this.#probeTimer;
@@ -874,6 +937,7 @@ class PlannerSurfaceController implements PlannerSurface {
       this.#visibilityAncestors = [];
       this.#documentVisibilityListener = undefined;
       this.#localeUnsubscribe = undefined;
+      this.#v2Unsubscribe = undefined;
       this.#motionPreference = undefined;
       this.#motionPreferenceListener = undefined;
       this.#probeTimer = undefined;
@@ -890,6 +954,7 @@ class PlannerSurfaceController implements PlannerSurface {
           )]
           : []),
         ...(localeUnsubscribe ? [localeUnsubscribe] : []),
+        ...(v2Unsubscribe ? [v2Unsubscribe] : []),
         ...(motionPreference && motionPreferenceListener
           ? [() => motionPreference.removeEventListener("change", motionPreferenceListener)]
           : []),
@@ -1306,6 +1371,40 @@ class PlannerSurfaceController implements PlannerSurface {
     }
     header.append(headerEnd);
     this.#content.append(header);
+    const v2Snapshot = this.#v2?.getSnapshot();
+    let v2HeaderStack: RenderedV2HeaderStack | undefined;
+    if (this.#v2 && v2Snapshot) {
+      const collabSummary = summarizeAgentCollaboration(v2Snapshot.innerTracks);
+      const pomoProjection = projectPomodoro(
+        v2Snapshot.pomodoroState,
+        v2Snapshot.nowEpochMs,
+        v2Snapshot.journal.fixedEvents,
+        this.#context.bounds,
+      );
+      v2HeaderStack = renderV2HeaderStack(this.#root.ownerDocument, {
+        messages: this.#messages,
+        mainlineTasks: v2Snapshot.journal.mainlineTasks,
+        mainlineExceedsRecommended: v2Snapshot.journal.mainlineExceedsRecommended,
+        collaboration: collabSummary,
+        pomodoro: pomoProjection,
+        defaultCustomMinutes: v2Snapshot.defaultCustomPomodoroMinutes,
+        ...(this.#v2.onStartPomodoro
+          ? { onStartPomodoro: (preset, custom) => void this.#v2?.onStartPomodoro?.(preset, custom) }
+          : {}),
+        ...(this.#v2.onStopPomodoro
+          ? { onStopPomodoro: () => void this.#v2?.onStopPomodoro?.() }
+          : {}),
+        ...(this.#v2.onJumpToLine
+          ? { onJumpToLine: (path, line) => void this.#v2?.onJumpToLine?.(path, line) }
+          : {}),
+        ...(this.#v2.onSelectSession ? { onSelectSession: this.#v2.onSelectSession } : {}),
+      });
+      this.#renderCleanups.push(() => v2HeaderStack?.cleanup());
+      this.#content.append(v2HeaderStack.element);
+    }
+    if (this.#v2 && this.#playback.running && this.#playbackFrame) {
+      this.#content.append(this.#renderV2PlaybackBar(this.#playbackFrame));
+    }
     if (projection.items.length === 0) {
       const empty = element(this.#root.ownerDocument, "div", "spiral-day-planner__empty-plan");
       renderEmptyPlanGuidance(empty, this.#messages);
@@ -1315,11 +1414,42 @@ class PlannerSurfaceController implements PlannerSurface {
     if (this.#layout.showCompactOverview) {
       this.#content.append(this.#renderOverview(displayedProjection));
     }
-    this.#content.append(this.#renderSpiral(spiral, projection));
+    this.#content.append(this.#renderSpiral(spiral, projection, v2Snapshot, v2HeaderStack));
     if (this.#layout.showCompactSchedule) {
       this.#content.append(this.#renderSchedule(spiral, projection));
     }
     this.#appendDiagnostics(displayedProjection);
+    if (this.#v2 && v2Snapshot) {
+      const v2Schedule = scheduleV2Day({
+        startMinutes: this.#context.bounds.startMinutes,
+        endMinutes: this.#context.bounds.endMinutes,
+        nowMinutes: playbackMinute ?? projection.day.scheduleFromMinutes,
+        defaultDurationMinutes: v2Snapshot.defaultDurationMinutes,
+        tasks: v2Snapshot.journal.tasks,
+        fixedEvents: v2Snapshot.journal.fixedEvents,
+        ...(v2Snapshot.historicalBiasMinutes !== undefined
+          ? { historicalBiasMinutes: v2Snapshot.historicalBiasMinutes }
+          : {}),
+      });
+      const dayLists = renderV2DayLists(this.#root.ownerDocument, {
+        messages: this.#messages,
+        tasks: v2Snapshot.journal.tasks,
+        fixedEvents: v2Snapshot.journal.fixedEvents,
+        schedule: v2Schedule,
+        pomodoroActive: v2Snapshot.pomodoroState.active,
+        ...(this.#v2.onCycleStatus
+          ? { onCycleStatus: (task, next) => void this.#v2?.onCycleStatus?.(task, next) }
+          : {}),
+        ...(this.#v2.onTaskAction
+          ? { onTaskAction: (action) => void this.#v2?.onTaskAction?.(action) }
+          : {}),
+        ...(this.#v2.onJumpToLine
+          ? { onJumpToLine: (path, line) => void this.#v2?.onJumpToLine?.(path, line) }
+          : {}),
+      });
+      this.#renderCleanups.push(() => dayLists.cleanup());
+      this.#content.append(dayLists.element);
+    }
     if (this.#controls.debugControl && controlsState.debugEnabled) {
       const debug = element(this.#root.ownerDocument, "pre", "spiral-day-planner__debug-overlay");
       debug.textContent = this.#messages.t("planner", "debug.geometry", {
@@ -1489,9 +1619,74 @@ class PlannerSurfaceController implements PlannerSurface {
     }
   }
 
+  #renderV2PlaybackBar(frame: PlannerPlaybackFrame): HTMLElement {
+    const doc = this.#root.ownerDocument;
+    const bar = element(doc, "div", "spiral-day-v2__playback-bar");
+
+    const toggleBtn = element(doc, "button", "spiral-day-v2__playback-btn");
+    toggleBtn.type = "button";
+    toggleBtn.dataset.playbackControl = "toggle-pause";
+    toggleBtn.textContent = this.#playback.paused
+      ? this.#messages.t("planner", "v2.playbackResume")
+      : this.#messages.t("planner", "v2.playbackPause");
+    const onToggle = (): void => {
+      if (this.#playback.paused) this.#playback.resume();
+      else this.#playback.pause();
+      this.#render();
+    };
+    toggleBtn.addEventListener("click", onToggle);
+
+    const speedBtn = element(doc, "button", "spiral-day-v2__playback-btn");
+    speedBtn.type = "button";
+    speedBtn.dataset.playbackControl = "speed";
+    speedBtn.dataset.active = String(this.#playback.speed === 2);
+    speedBtn.textContent = `${this.#playback.speed}x`;
+    const onSpeed = (): void => {
+      this.#playback.setSpeed(this.#playback.speed === 1 ? 2 : 1);
+      this.#render();
+    };
+    speedBtn.addEventListener("click", onSpeed);
+
+    const scrubber = element(doc, "input", "spiral-day-v2__playback-scrubber");
+    scrubber.type = "range";
+    scrubber.min = "0";
+    scrubber.max = "1000";
+    scrubber.value = String(Math.round(frame.progress * 1000));
+    scrubber.setAttribute("aria-label", this.#messages.t("planner", "v2.playbackScrub"));
+    const onScrub = (): void => {
+      const value = Number.parseInt(scrubber.value, 10);
+      if (Number.isFinite(value)) this.#playback.seekProgress(value / 1000);
+    };
+    scrubber.addEventListener("input", onScrub);
+
+    const clockLabel = element(doc, "span", "spiral-day-v2__playback-time");
+    clockLabel.textContent = formatClockMinute(frame.minute);
+
+    const stopBtn = element(doc, "button", "spiral-day-v2__playback-btn");
+    stopBtn.type = "button";
+    stopBtn.dataset.playbackControl = "stop";
+    stopBtn.textContent = this.#messages.t("planner", "v2.playbackStop");
+    const onStop = (): void => {
+      this.#playback.cancel("cancelled");
+    };
+    stopBtn.addEventListener("click", onStop);
+
+    this.#renderCleanups.push(() => {
+      toggleBtn.removeEventListener("click", onToggle);
+      speedBtn.removeEventListener("click", onSpeed);
+      scrubber.removeEventListener("input", onScrub);
+      stopBtn.removeEventListener("click", onStop);
+    });
+
+    bar.append(toggleBtn, speedBtn, scrubber, clockLabel, stopBtn);
+    return bar;
+  }
+
   #renderSpiral(
     model: PlannerSpiralModel,
     projection: RuntimePlanProjection,
+    v2Snapshot?: PlannerV2Snapshot,
+    v2HeaderStack?: RenderedV2HeaderStack,
   ): SVGSVGElement {
     const document = this.#root.ownerDocument;
     const svg = svgElement(document, "svg", "spiral-day-planner__spiral");
@@ -1577,7 +1772,37 @@ class PlannerSurfaceController implements PlannerSurface {
       group.append(path);
       svg.append(group);
     }
-    for (const item of model.items) svg.append(this.#renderTimelineTarget(item, model.mode, projection));
+    for (const item of model.items) svg.append(this.#renderTimelineTarget(item, model.mode, projection, v2Snapshot));
+    if (this.#v2 && v2Snapshot) {
+      const playbackMinute = this.#playbackFrame?.minute;
+      const pomoProjection = projectPomodoro(
+        v2Snapshot.pomodoroState,
+        v2Snapshot.nowEpochMs,
+        v2Snapshot.journal.fixedEvents,
+        model.geometry.bounds,
+      );
+      svg.append(
+        renderPomodoroRailLayer(document, model.geometry, {
+          projection: pomoProjection,
+          completedArcs: v2Snapshot.pomodoroState.completedArcs,
+          ...(playbackMinute !== undefined ? { playbackMinute } : {}),
+        }),
+      );
+      const packedTracks = packInnerAgentTracks(v2Snapshot.innerTracks, model.geometry.bounds);
+      if (packedTracks.length > 0) {
+        const innerLayer = renderInnerAiTracksLayer(document, model.geometry, {
+          spans: packedTracks,
+          ...(playbackMinute !== undefined ? { playbackMinute } : {}),
+          onHoverSpan: (span) => v2HeaderStack?.updateHoveredSpan(span),
+          ...(this.#v2.onJumpToLine
+            ? { onJumpToLine: (path, line) => void this.#v2?.onJumpToLine?.(path, line) }
+            : {}),
+          ...(this.#v2.onSelectSession ? { onSelectSession: this.#v2.onSelectSession } : {}),
+        });
+        this.#renderCleanups.push(() => innerLayer.cleanup());
+        svg.append(innerLayer.group);
+      }
+    }
     for (const label of model.labels) {
       const connector = svgElement(document, "path", "spiral-day-planner__connector");
       connector.dataset.tone = label.timelineItem.tone;
@@ -1668,6 +1893,7 @@ class PlannerSurfaceController implements PlannerSurface {
     item: PlannerTimelineItem,
     mode: PlannerSpiralModel["mode"],
     projection: RuntimePlanProjection,
+    v2Snapshot?: PlannerV2Snapshot,
   ): SVGGElement {
     const group = svgElement(this.#root.ownerDocument, "g", "spiral-day-planner__target spiral-day-planner__item");
     group.dataset.tone = item.tone;
@@ -1695,6 +1921,41 @@ class PlannerSurfaceController implements PlannerSurface {
       this.#bindTooltip(group, timelineTooltipText(this.#messages, item));
     } else {
       group.setAttribute("aria-hidden", "true");
+    }
+    if (this.#v2 && v2Snapshot) {
+      const matchedTask = v2Snapshot.journal.tasks.find((candidate) => candidate.title === item.title);
+      if (matchedTask) {
+        if (this.#v2.onJumpToLine) {
+          const onDblClick = (): void => {
+            void this.#v2?.onJumpToLine?.(matchedTask.path, matchedTask.lineNumber);
+          };
+          group.addEventListener("dblclick", onDblClick);
+          this.#renderCleanups.push(() => group.removeEventListener("dblclick", onDblClick));
+        }
+        if (this.#v2.onTaskAction) {
+          let closeMenu: (() => void) | undefined;
+          const onContextMenu = (event: MouseEvent): void => {
+            event.preventDefault();
+            closeMenu?.();
+            closeMenu = openTaskContextMenu(
+              this.#root.ownerDocument,
+              { x: event.clientX, y: event.clientY },
+              matchedTask,
+              v2Snapshot.pomodoroState.active,
+              this.#messages,
+              (action) => void this.#v2?.onTaskAction?.(action),
+              () => {
+                closeMenu = undefined;
+              },
+            );
+          };
+          group.addEventListener("contextmenu", onContextMenu);
+          this.#renderCleanups.push(() => {
+            closeMenu?.();
+            group.removeEventListener("contextmenu", onContextMenu);
+          });
+        }
+      }
     }
     return group;
   }
