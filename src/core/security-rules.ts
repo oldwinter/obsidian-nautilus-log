@@ -39,7 +39,7 @@ const BENIGN_NOISE_PATH_PATTERN =
   /(?:^|[/\\])(?:node_modules|dist|build|\.cache|tmp|temp|\.tmp|\.next|\.nuxt|\.turbo|coverage|target[/\\]debug|__pycache__)(?:[/\\]|$)/i;
 
 const NON_RM_DESTRUCTIVE_PATTERN =
-  /(?:\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b|\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+[^\n]*\bof=\/dev\/|\bchmod\s+-R\s+777\b|\btruncate\s+-s\s+0\b)/i;
+  /(?:\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b|\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+[^\n]*\bof=\/dev\/|\bchmod\s+-R\s+777\b|\btruncate\s+-s\s+0\b|\bdrop\s+(?:table|database)\b)/i;
 
 const SENSITIVE_PATH_PATTERN =
   /(?:~\/\.ssh|\/\.ssh\/|~\/\.aws|\/\.aws\/|~\/\.gnupg|\/\.gnupg\/|(?:^|[\s"'=:(,/\\<>;|&`])\.env(?:\.[a-z0-9_-]+)*(?=$|[\s"'`;&|<>(),/:;])|\/Library\/Keychains|login\.keychain|Cookies\.sqlite|\/etc\/shadow|(?:\b|[/\\])id_rsa\b|(?:\b|[/\\])id_ed25519\b)/i;
@@ -48,7 +48,7 @@ const SENSITIVE_PATH_TOKEN_PATTERN =
   /(?:^|[\s"'=:(,<>;|&`])((?:~\/\.ssh(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.ssh(?:\/[^\s"'`;&|<>(),]*)?|~\/\.aws(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.aws(?:\/[^\s"'`;&|<>(),]*)?|~\/\.gnupg(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*\/\.gnupg(?:\/[^\s"'`;&|<>(),]*)?|(?:[^\s"'`;&|<>(),]*[/\\])?\.env(?:\.[a-z0-9_-]+)*|[^\s"'`;&|<>(),]*\/Library\/Keychains(?:\/[^\s"'`;&|<>(),]*)?|[^\s"'`;&|<>(),]*login\.keychain(?:-db)?|[^\s"'`;&|<>(),]*Cookies\.sqlite|\/etc\/shadow|(?:[^\s"'`;&|<>(),]*[/\\])?id_rsa|(?:[^\s"'`;&|<>(),]*[/\\])?id_ed25519))(?=$|[\s"'`;&|<>(),/:;])/gi;
 
 const REMOTE_EXEC_PATTERN =
-  /(?:\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z|da|k)?sh\b|\bnc\s+-e\b|\/dev\/tcp\/|\bpython[23]?\s+-c\s+["'][^"']*socket\b|\bpowershell\b[^\n]*-enc(?:odedcommand)?\b)/i;
+  /(?:\b(?:curl|wget)\b[^;&\r\n]*\|\s*(?:(?:env|sudo)\s+)?(?:ba|z|da|k)?sh\b|\bnc\s+-e\b|\/dev\/tcp\/|\bpython[23]?\s+-c\s+["'][^"']*socket\b|\bpowershell\b[^\n]*-enc(?:odedcommand)?\b)/i;
 
 const REDACTED_MARKER_PATTERN = /\[REDACTED:[A-Z0-9_]+\]/;
 
@@ -223,9 +223,47 @@ function extractRmInvocation(summary: string): Readonly<{
   });
 }
 
+function splitShellSegments(text: string): readonly string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        current += ch + text[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r" || ch === "(" || ch === ")" || ch === "|" || ch === "&") {
+      if (current.trim().length > 0) segments.push(current.trim());
+      current = "";
+      if ((ch === "&" || ch === "|") && text[i + 1] === ch) i += 1;
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0) segments.push(current.trim());
+  return segments;
+}
+
 function isDestructiveCommand(summary: string): boolean {
   if (NON_RM_DESTRUCTIVE_PATTERN.test(summary)) return true;
   if (extractRmInvocation(summary).isDestructive) return true;
+  if (COMPOUND_SHELL_META_PATTERN.test(summary)) {
+    for (const segment of splitShellSegments(summary)) {
+      if (extractRmInvocation(segment).isDestructive) return true;
+    }
+  }
   // Catch `rm -rf` inside compound chains or subshells where rm is not the first token (e.g. `npm run build && rm -rf /`)
   if (
     /\brm\s+(?:-(?:[a-zA-Z]*[rR][a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*[rR])\b|(?:(?:-[a-zA-Z]*[rR]\b|--recursive\b)\s+(?:-[a-zA-Z]*f\b|--force\b))|(?:(?:-[a-zA-Z]*f\b|--force\b)\s+(?:-[a-zA-Z]*[rR]\b|--recursive\b)))/i.test(
@@ -710,18 +748,40 @@ export function classifyToolInvocationRisk(
 
   // 5. Out-of-workspace file write (inspects EVERY extracted path after canonicalizing `..`!)
   const lowerTool = toolName.trim().toLowerCase();
+  const redirectWriteTargets: string[] = [];
+  const redirectRx = /(?:^|[\s;|&(])(?:1)?>>?[ \t]*(?:"([^"]+)"|'([^']+)'|([^\s"'`;&|<>()]+))/g;
+  let redirectMatch: RegExpExecArray | null;
+  while ((redirectMatch = redirectRx.exec(summary)) !== null) {
+    const rawTarget = (redirectMatch[1] ?? redirectMatch[2] ?? redirectMatch[3] ?? "").trim();
+    if (!rawTarget || rawTarget === "/dev/null" || rawTarget.startsWith("&")) continue;
+    if (isPathLikeToken(rawTarget)) redirectWriteTargets.push(rawTarget);
+  }
+  const hasExplicitWrite = WRITE_TOOL_NAMES.has(lowerTool) || /\b(?:tee|mv|cp)\b/.test(summary);
   if (
-    extractedPaths.length > 0
-    && (WRITE_TOOL_NAMES.has(lowerTool) || /\b(?:tee|mv|cp)\b/.test(summary))
+    (extractedPaths.length > 0 && hasExplicitWrite)
+    || redirectWriteTargets.length > 0
   ) {
     const outsideNonBenign: string[] = [];
-    for (let i = 0; i < extractedPaths.length; i += 1) {
-      const rawP = extractedPaths[i]!;
-      const canonP = canonicalPaths[i]!;
-      if (!isOutsideWorkspace(rawP, workspacePath)) continue;
-      if (BENIGN_NOISE_PATH_PATTERN.test(canonP)) continue;
+    const seenOutside = new Set<string>();
+    const checkWriteTarget = (rawP: string, canonP: string, fromRedirect: boolean): void => {
+      const outside = isOutsideWorkspace(rawP, workspacePath)
+        || (fromRedirect
+          && !workspacePath
+          && /^(?:\/etc\/|\/usr\/|\/var\/|\/System\/|~\/\.(?:bashrc|zshrc|profile|bash_profile|zprofile|ssh\/|gitconfig))/i.test(canonP));
+      if (!outside) return;
+      if (BENIGN_NOISE_PATH_PATTERN.test(canonP)) return;
+      if (seenOutside.has(canonP)) return;
+      seenOutside.add(canonP);
       outsideNonBenign.push(canonP);
       riskyPathSet.add(canonP);
+    };
+    if (hasExplicitWrite) {
+      for (let i = 0; i < extractedPaths.length; i += 1) {
+        checkWriteTarget(extractedPaths[i]!, canonicalPaths[i]!, false);
+      }
+    }
+    for (const rawTarget of redirectWriteTargets) {
+      checkWriteTarget(rawTarget, canonicalizePath(rawTarget, workspacePath), true);
     }
     if (outsideNonBenign.length > 0) {
       matches.push(

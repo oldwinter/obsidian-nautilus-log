@@ -136,12 +136,14 @@ body.theme-dark,
   font-weight: 600;
 }
 
+button.spiral-day-v2__mainline-next,
 .spiral-day-v2__mainline-next {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-start;
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
   text-align: left;
   height: auto;
+  line-height: 1.35;
   box-shadow: none;
   background: var(--background-primary, transparent);
   border: 1px solid var(--background-modifier-border, rgba(127, 127, 127, 0.25));

@@ -204,10 +204,7 @@ body.theme-dark button.spiral-day-cm-status-badge[data-tone="cancelled"] {
 }
 
 .spiral-day-cm-progress-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  display: block;
   margin: 2px 0 4px 20px;
   padding: 4px 9px;
   border-radius: 6px;
@@ -215,6 +212,14 @@ body.theme-dark button.spiral-day-cm-status-badge[data-tone="cancelled"] {
   border-inline-start: 3px solid var(--interactive-accent);
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.spiral-day-cm-progress-strip__inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
 }
 
 .spiral-day-cm-progress-strip[data-status="waiting-reply"] {
@@ -299,6 +304,8 @@ body.theme-dark .spiral-day-cm-progress-strip[data-status="cancelled"] .spiral-d
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   white-space: nowrap;
+  flex-shrink: 0;
+  margin-inline-start: 8px;
 }
 
 .spiral-day-cm-progress-text {

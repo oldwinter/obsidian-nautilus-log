@@ -4,6 +4,7 @@ import test from "node:test";
 import type { CollectedSession } from "../../../src/agent-deck/collectors/collector-types.ts";
 import { IncrementalJsonlCursorStore } from "../../../src/agent-deck/collectors/jsonl-cursor.ts";
 import { claudeCollector } from "../../../src/agent-deck/collectors/providers/intl-providers.ts";
+import { refreshSessionStatusForNow } from "../../../src/agent-deck/collectors/providers/provider-helpers.ts";
 import { AcpDispatcher } from "../../../src/agent-deck/dispatch/acp-dispatcher.ts";
 import type { HostReadSliceResult } from "../../../src/agent-deck/host/host-port.ts";
 import { MemoryHostPort } from "../../../src/agent-deck/host/memory-host.ts";
@@ -313,4 +314,53 @@ test("Wave 3 indexed dedup and dashboard aggregation preserve exact tie-breaking
   assert.equal(dec1?.totalTokens, 5_000);
   assert.equal(dec2?.activeMinutes, 30);
   assert.equal(dec2?.totalTokens, 5_000);
+});
+
+test("Wave 5C (5A P2-2 & P2-3): warm cache matches cold 3m running window and midnight-ending span is never stretched past dayEndMinute", async () => {
+  // 5A P2-2: at t=+4m with rawStatus=undefined, cached running session transitions to completed (exact 3m threshold parity)
+  const baseMs = new Date(2026, 11, 1, 10, 0, 0).getTime();
+  const cachedRunning: CollectedSession = Object.freeze({
+    sessionId: "warm-1",
+    provider: "claude",
+    title: "Warm cache parity",
+    status: "running",
+    startedAtEpochMs: baseMs - 60_000,
+    lastActiveAtEpochMs: baseMs,
+    activeMinutes: 1,
+    usage: Object.freeze({}),
+    rounds: Object.freeze([]),
+    toolCalls: Object.freeze([]),
+  });
+  assert.equal(refreshSessionStatusForNow(cachedRunning, baseMs + 2 * 60_000, undefined).status, "running");
+  assert.equal(refreshSessionStatusForNow(cachedRunning, baseMs + 4 * 60_000, undefined).status, "completed");
+
+  // 5A P2-3: custom(endHour=26, cutoff=0) 23:30..00:00 session produces 30m span [1410..1440], NOT 150m [1410..1560]
+  const dec1Start = new Date(2026, 11, 1, 23, 30, 0);
+  const dec2Zero = new Date(2026, 11, 2, 0, 0, 0);
+  const host = new MemoryHostPort({
+    defaultMtimeMs: dec2Zero.getTime(),
+    files: {
+      "/home/tester/.claude/projects/midnight/sess.jsonl": [
+        JSON.stringify({ type: "user", timestamp: dec1Start.toISOString(), cwd: "/repo/app", message: { content: "Late check" } }),
+        JSON.stringify({ type: "assistant", timestamp: dec2Zero.toISOString(), message: { content: "Done" } }),
+      ].join("\n") + "\n",
+    },
+  });
+  const settingsStore = new V2SettingsStore({
+    schedulePreset: "custom",
+    customStartHour: 8,
+    customEndHour: 26,
+    dayCutoffHour: 0,
+  });
+  const runtime = new AgentDeckRuntime({
+    host,
+    getSettings: () => settingsStore.settings,
+    now: () => new Date(2026, 11, 1, 23, 59, 0).getTime(),
+  });
+  const snap = await runtime.scanNow();
+  assert.equal(snap.innerTrackSpans.length, 1);
+  assert.equal(snap.innerTrackSpans[0]!.startMinutes, 1410);
+  assert.equal(snap.innerTrackSpans[0]!.endMinutes, 1440);
+  runtime.dispose();
+  settingsStore.dispose();
 });

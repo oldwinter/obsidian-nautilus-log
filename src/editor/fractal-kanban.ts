@@ -1103,6 +1103,7 @@ export function createFractalKanbanPostProcessor(
   getLocale: () => string,
   getResolvedMirrors?: (parentNode: JournalTaskNode) => readonly ResolvedMirrorCard[],
   createRenderChild?: ReadingViewRenderChildFactory,
+  subscribeLocale?: (listener: () => void) => () => void,
 ): MarkdownPostProcessor {
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
@@ -1150,14 +1151,19 @@ export function createFractalKanbanPostProcessor(
 
       renderIntoHost();
       if (typeof ctx.addChild === "function") {
-        let unsub: (() => void) | undefined;
+        let unsubStore: (() => void) | undefined;
+        let unsubLocale: (() => void) | undefined;
         const onLoad = (): void => {
-          unsub?.();
-          unsub = stateStore.subscribe(renderIntoHost);
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = stateStore.subscribe(renderIntoHost);
+          unsubLocale = subscribeLocale?.(renderIntoHost);
         };
         const onUnload = (): void => {
-          unsub?.();
-          unsub = undefined;
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = undefined;
+          unsubLocale = undefined;
         };
         if (createRenderChild) {
           ctx.addChild(createRenderChild(host, onLoad, onUnload));

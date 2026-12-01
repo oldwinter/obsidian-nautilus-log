@@ -534,6 +534,36 @@ export async function syncSessionToJournal(
         }
       }
 
+      // Pre-scan direct session links & badged rounds so unbadged rounds from an existing sibling
+      // provider are never wiped when a second provider joins this task.
+      const existingDirectLinkProviders = new Set<AgentProviderId>();
+      let hasExistingBadgedSelfRound = false;
+      for (const candidate of existingChildren) {
+        const w = indentationWidth(/^([ \t]*)/.exec(candidate)![1]!);
+        if (w <= taskNow.indent) continue;
+        if (directChildIndent !== undefined && w > directChildIndent) continue;
+        const link = parseSessionLinkChild(candidate, 0);
+        if (link?.provider) {
+          existingDirectLinkProviders.add(link.provider);
+          continue;
+        }
+        const round = parseStructuredRoundChild(candidate, 0);
+        if (round?.provider === session.provider) {
+          hasExistingBadgedSelfRound = true;
+        }
+      }
+      const existingSiblingProviders = [...existingDirectLinkProviders].filter(
+        (p) => p !== session.provider,
+      );
+
+      const backfillRoundProviderBadge = (rawLine: string, owner: AgentProviderId): string => {
+        const label = providerDisplayLabel(owner);
+        return rawLine.replace(
+          /^([ \t]*[-+*][ \t]+(?:[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]|#[0-9]{1,4})[ \t]+)(?!\[[^\]]+\][ \t]+)/,
+          `$1[${label}] `,
+        );
+      };
+
       for (let idx = 0; idx < existingChildren.length; idx += 1) {
         const line = existingChildren[idx]!;
         const lineIndent = indentationWidth(/^([ \t]*)/.exec(line)![1]!);
@@ -571,13 +601,29 @@ export async function syncSessionToJournal(
         }
         const parsedRound = parseStructuredRoundChild(line, idx);
         if (parsedRound) {
-          const roundProvider = parsedRound.provider ?? session.provider;
-          const roundKey = `${roundProvider}::${parsedRound.roundNumber}`;
+          const isUnbadgedSiblingRound =
+            parsedRound.provider === undefined
+            && existingSiblingProviders.length > 0
+            && (!existingDirectLinkProviders.has(session.provider) || hasExistingBadgedSelfRound);
+          const inferredOwner = isUnbadgedSiblingRound
+            ? (existingSiblingProviders.length === 1 ? existingSiblingProviders[0]! : undefined)
+            : parsedRound.provider;
+          const roundProviderKey = inferredOwner ?? (isUnbadgedSiblingRound ? "sibling" : session.provider);
+          const roundKey = `${roundProviderKey}::${parsedRound.roundNumber}`;
           if (parsedRound.pinned) {
             pinnedRounds.set(roundKey, Object.freeze({ roundNumber: parsedRound.roundNumber, line }));
-          } else if (parsedRound.provider && parsedRound.provider !== session.provider) {
+          } else if (
+            (parsedRound.provider && parsedRound.provider !== session.provider)
+            || isUnbadgedSiblingRound
+          ) {
             // Preserve rounds logged by a sibling provider sharing this task (deduped by provider+round)
-            otherProviderRounds.set(roundKey, Object.freeze({ roundNumber: parsedRound.roundNumber, line }));
+            const preservedLine = isUnbadgedSiblingRound && inferredOwner
+              ? backfillRoundProviderBadge(line, inferredOwner)
+              : line;
+            otherProviderRounds.set(
+              roundKey,
+              Object.freeze({ roundNumber: parsedRound.roundNumber, line: preservedLine }),
+            );
           }
           continue;
         }

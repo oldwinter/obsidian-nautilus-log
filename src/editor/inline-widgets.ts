@@ -499,6 +499,7 @@ class DispatchHandleWidget extends WidgetType {
       other.#payload.path === this.#payload.path
       && other.#payload.lineNumber === this.#payload.lineNumber
       && other.#payload.title === this.#payload.title
+      && other.#payload.blockId === this.#payload.blockId
       && other.#title === this.#title
     );
   }
@@ -558,6 +559,7 @@ class ProgressStripWidget extends WidgetType {
       other.#strip.text === this.#strip.text
       && other.#strip.status === this.#strip.status
       && other.#strip.jobId === this.#strip.jobId
+      && other.#strip.hoverBreakdown === this.#strip.hoverBreakdown
       && other.#cancelLabel === this.#cancelLabel
       && other.#retryLabel === this.#retryLabel
       && other.#dismissLabel === this.#dismissLabel
@@ -571,6 +573,9 @@ class ProgressStripWidget extends WidgetType {
     bar.dataset.status = this.#strip.status;
     bar.title = this.#strip.hoverBreakdown;
 
+    const inner = doc.createElement("div");
+    inner.className = "spiral-day-cm-progress-strip__inner";
+
     const pill = doc.createElement("span");
     pill.className = "spiral-day-cm-progress-pill";
     pill.dataset.status = this.#strip.status;
@@ -580,18 +585,18 @@ class ProgressStripWidget extends WidgetType {
     const label = doc.createElement("span");
     label.textContent = this.#strip.badgeLabel;
     pill.append(dot, label);
-    bar.append(pill);
+    inner.append(pill);
 
     const stepEl = doc.createElement("span");
     stepEl.className = "spiral-day-cm-progress-step";
     stepEl.textContent = this.#strip.step;
-    bar.append(stepEl);
+    inner.append(stepEl);
 
     if (this.#strip.tokens !== undefined && this.#strip.tokens > 0) {
       const tokEl = doc.createElement("span");
       tokEl.className = "spiral-day-cm-progress-tokens";
       tokEl.textContent = formatMetricTokens(this.#strip.tokens);
-      bar.append(tokEl);
+      inner.append(tokEl);
     }
 
     if (this.#strip.jobId && this.#strip.canCancel && this.#onCancel) {
@@ -604,7 +609,7 @@ class ProgressStripWidget extends WidgetType {
         e.stopPropagation();
         this.#onCancel?.(this.#strip.jobId!);
       });
-      bar.append(cancelBtn);
+      inner.append(cancelBtn);
     }
     if (this.#strip.jobId && this.#strip.canRetry && this.#onRetry) {
       const retryBtn = doc.createElement("button");
@@ -616,7 +621,7 @@ class ProgressStripWidget extends WidgetType {
         e.stopPropagation();
         void this.#onRetry?.(this.#strip.jobId!);
       });
-      bar.append(retryBtn);
+      inner.append(retryBtn);
     }
     if (this.#strip.jobId && this.#strip.canDismiss && this.#onDismiss) {
       const dismissBtn = doc.createElement("button");
@@ -630,9 +635,10 @@ class ProgressStripWidget extends WidgetType {
         e.stopPropagation();
         this.#onDismiss?.(this.#strip.jobId!);
       });
-      bar.append(dismissBtn);
+      inner.append(dismissBtn);
     }
 
+    bar.append(inner);
     return bar;
   }
 }
@@ -768,7 +774,8 @@ interface CachedInlineBaseModel {
 export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDependencies): Extension {
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
-  let cachedBase: CachedInlineBaseModel | undefined;
+  const MAX_CACHED_BASE_PANES = 4;
+  const cachedBases = new Map<string, CachedInlineBaseModel>();
 
   const getOrBuildBase = (state: EditorState, forceRebuild: boolean): CachedInlineBaseModel => {
     const parsedDoc = state.field(docField, false);
@@ -776,17 +783,18 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
     const sessions = deps.getActiveSessions();
     const jobs = deps.getDispatchJobs();
     const locale = normalizeLocale(deps.getLocale?.() ?? "zh-CN");
+    const existing = cachedBases.get(path);
     if (
       !forceRebuild
-      && cachedBase
-      && cachedBase.doc === state.doc
-      && cachedBase.parsedDoc === parsedDoc
-      && cachedBase.path === path
-      && cachedBase.sessions === sessions
-      && cachedBase.jobs === jobs
-      && cachedBase.locale === locale
+      && existing
+      && existing.doc === state.doc
+      && existing.parsedDoc === parsedDoc
+      && existing.path === path
+      && existing.sessions === sessions
+      && existing.jobs === jobs
+      && existing.locale === locale
     ) {
-      return cachedBase;
+      return existing;
     }
 
     const m = inlineMessages(locale);
@@ -955,7 +963,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       });
     }
 
-    cachedBase = {
+    const built: CachedInlineBaseModel = {
       doc: state.doc,
       parsedDoc,
       path,
@@ -967,7 +975,14 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       coveredLines,
       entries,
     };
-    return cachedBase;
+    if (cachedBases.has(path)) {
+      cachedBases.delete(path);
+    } else if (cachedBases.size >= MAX_CACHED_BASE_PANES) {
+      const oldestKey = cachedBases.keys().next().value;
+      if (oldestKey !== undefined) cachedBases.delete(oldestKey);
+    }
+    cachedBases.set(path, built);
+    return built;
   };
 
   const buildDecorations = (state: EditorState, forceRebuild = false): DecorationSet => {

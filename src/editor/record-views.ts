@@ -123,7 +123,7 @@ function escapeHtml(raw: string): string {
 }
 
 function escapeCsvCell(raw: string): string {
-  const neutralized = /^[\t\r]*[=+\-@]/.test(raw) ? `'${raw}` : raw;
+  const neutralized = /^[\s\t\r\n]*[=+\-@]|^[\t\r]/.test(raw) ? `'${raw}` : raw;
   const escaped = neutralized.replaceAll('"', '""');
   return /[",\n\r]/.test(escaped) ? `"${escaped}"` : escaped;
 }
@@ -490,6 +490,10 @@ function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: str
 }
 
   // View body
+  const hasRowActions =
+    (!options.readOnly && Boolean(options.onTogglePin || options.onDelegateRound))
+    || Boolean(options.onOpenSession);
+
   if (state.mode === "table") {
     const table = doc.createElement("table");
     table.className = "spiral-day-records__table";
@@ -500,7 +504,7 @@ function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: str
       messages.t("kanban", "records.colTask"),
       messages.t("kanban", "records.colConclusion"),
       messages.t("kanban", "records.colTokens"),
-      messages.t("kanban", "records.colActions"),
+      ...(hasRowActions ? [messages.t("kanban", "records.colActions")] : []),
     ];
     for (const h of headers) {
       const th = doc.createElement("th");
@@ -521,9 +525,13 @@ function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: str
       appendInlineFormattedText(doc, tdConcl, round.conclusion || "—");
       const tdTok = doc.createElement("td");
       tdTok.textContent = round.tokens !== undefined ? formatMetricTokens(round.tokens) : "—";
-      const tdAct = doc.createElement("td");
-      tdAct.append(makeRoundActions(round));
-      tr.append(tdNum, tdTask, tdConcl, tdTok, tdAct);
+      if (hasRowActions) {
+        const tdAct = doc.createElement("td");
+        tdAct.append(makeRoundActions(round));
+        tr.append(tdNum, tdTask, tdConcl, tdTok, tdAct);
+      } else {
+        tr.append(tdNum, tdTask, tdConcl, tdTok);
+      }
       tbody.append(tr);
     }
     table.append(thead, tbody);
@@ -964,6 +972,7 @@ export function createRecordViewsPostProcessor(
   getLocale: () => string,
   createRenderChild?: ReadingViewRenderChildFactory,
   onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>,
+  subscribeLocale?: (listener: () => void) => () => void,
 ): MarkdownPostProcessor {
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
@@ -1016,14 +1025,19 @@ export function createRecordViewsPostProcessor(
 
       renderIntoHost();
       if (typeof ctx.addChild === "function") {
-        let unsub: (() => void) | undefined;
+        let unsubStore: (() => void) | undefined;
+        let unsubLocale: (() => void) | undefined;
         const onLoad = (): void => {
-          unsub?.();
-          unsub = stateStore.subscribe(renderIntoHost);
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = stateStore.subscribe(renderIntoHost);
+          unsubLocale = subscribeLocale?.(renderIntoHost);
         };
         const onUnload = (): void => {
-          unsub?.();
-          unsub = undefined;
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = undefined;
+          unsubLocale = undefined;
         };
         if (createRenderChild) {
           ctx.addChild(createRenderChild(host, onLoad, onUnload));

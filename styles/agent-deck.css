@@ -522,7 +522,7 @@ button.spiral-day-deck__mini-btn.spiral-day-deck__mini-btn--primary {
   background: var(--background-secondary, rgba(127, 127, 127, 0.08));
 }
 
-@container spiral-day-deck (max-width: 260px) {
+@container spiral-day-deck (max-width: 270px) {
   .spiral-day-deck {
     padding: 8px;
   }
@@ -544,12 +544,32 @@ button.spiral-day-deck__mini-btn.spiral-day-deck__mini-btn--primary {
     flex-wrap: wrap;
   }
 
+  .spiral-day-deck__kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 10px;
+  }
+
+  .spiral-day-deck__kpi-card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-top: 4px;
+    border-top: 1px solid var(--background-modifier-border, rgba(127, 127, 127, 0.2));
+  }
+
   .spiral-day-deck__kpi-value {
-    font-size: 1.0em;
+    font-size: 0.96em;
+    line-height: 1.2;
+    white-space: nowrap;
   }
 
   .spiral-day-deck__kpi-sub {
     font-size: 0.68em;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.25;
   }
 }
 

@@ -22,6 +22,7 @@ import type {
 const PROVIDER_ALIASES: Readonly<Record<string, AgentProviderId>> = Object.freeze({
   claude: "claude",
   "claude-code": "claude",
+  "claude code": "claude",
   claudecode: "claude",
   codex: "codex",
   agy: "antigravity",
@@ -29,27 +30,34 @@ const PROVIDER_ALIASES: Readonly<Record<string, AgentProviderId>> = Object.freez
   cursor: "cursor",
   gemini: "gemini-cli",
   "gemini-cli": "gemini-cli",
+  "gemini cli": "gemini-cli",
   opencode: "opencode",
   hermes: "hermes",
   grok: "grok-bot",
   "grok-bot": "grok-bot",
+  "grok bot": "grok-bot",
   t3: "t3-code",
   "t3-code": "t3-code",
+  "t3 code": "t3-code",
   muse: "muse",
   dsh: "deepseek-harness",
   deepseek: "deepseek-harness",
   "deepseek-harness": "deepseek-harness",
+  "deepseek harness": "deepseek-harness",
   mcode: "minimax-code",
   minimax: "minimax-code",
   "minimax-code": "minimax-code",
+  "minimax code": "minimax-code",
   qwen: "qwenwork",
   qwenwork: "qwenwork",
   qoder: "qoder",
   workbuddy: "workbuddy",
   kimi: "kimi-code",
   "kimi-code": "kimi-code",
+  "kimi code": "kimi-code",
   doubao: "doubao-work",
   "doubao-work": "doubao-work",
+  "doubao work": "doubao-work",
   teleagent: "teleagent",
   cindy: "cindy",
   orca: "orca",
@@ -63,7 +71,8 @@ const CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱�
 export function normalizeProviderId(raw: string): AgentProviderId {
   const lower = raw.trim().toLowerCase();
   if (lower.startsWith("acp:")) return lower as AgentProviderId;
-  return PROVIDER_ALIASES[lower] ?? (`acp:${lower}` as AgentProviderId);
+  const hyphenated = lower.replace(/\s+/g, "-");
+  return PROVIDER_ALIASES[lower] ?? PROVIDER_ALIASES[hyphenated] ?? (`acp:${lower}` as AgentProviderId);
 }
 
 export function parseClockMinutes(hourStr: string, minuteStr: string): number | undefined {

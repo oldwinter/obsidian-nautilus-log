@@ -102,14 +102,19 @@ function isLineInRanges(lineIndex, ranges) {
 }
 
 function inlineYamlTagsHasPrivate(rawValue) {
-  const withoutComment = rawValue.replace(/[ \t]+#.*$/, "").trim();
+  const trimmed = rawValue.trim();
+  if (!trimmed) return false;
+  const bracketMatch = /^\[([^\]]*)\]/.exec(trimmed);
+  if (bracketMatch) {
+    return (bracketMatch[1] ?? "")
+      .split(",")
+      .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
+      .some((token) => /^#?private(?:\/.+)?$/i.test(token));
+  }
+  const withoutComment = trimmed.replace(/[ \t]+#(?:[ \t].*)?$/, "").trim();
   if (!withoutComment) return false;
-  const inner =
-    withoutComment.startsWith("[") && withoutComment.endsWith("]")
-      ? withoutComment.slice(1, -1)
-      : withoutComment;
-  return inner
-    .split(",")
+  return withoutComment
+    .split(/[\s,]+/)
     .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
     .some((token) => /^#?private(?:\/.+)?$/i.test(token));
 }
@@ -142,23 +147,26 @@ function parseVaultNoteSinglePass(relPath, content, isMemory) {
         const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
         if (inlineMatch) {
           const rest = (inlineMatch[1] ?? "").trim();
+          if (inlineYamlTagsHasPrivate(rest)) return { isPrivate: true };
           if (rest === "" || rest.startsWith("#")) {
             inTagsList = true;
-          } else if (inlineYamlTagsHasPrivate(rest)) {
-            return { isPrivate: true };
           }
         }
       } else if (/^[ \t]*-[ \t]+/.test(line)) {
         const item = trimmed
           .replace(/^-[ \t]+/, "")
-          .replace(/[ \t]+#.*$/, "")
+          .replace(/[ \t]+#(?:[ \t].*)?$/, "")
           .replace(/^["']|["']$/g, "")
           .trim();
         if (/^#?private(?:\/.+)?$/i.test(item)) return { isPrivate: true };
       } else if (trimmed.length > 0 && !trimmed.startsWith("#")) {
         inTagsList = false;
         const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
-        if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return { isPrivate: true };
+        if (inlineMatch) {
+          const rest = (inlineMatch[1] ?? "").trim();
+          if (inlineYamlTagsHasPrivate(rest)) return { isPrivate: true };
+          if (rest === "" || rest.startsWith("#")) inTagsList = true;
+        }
       }
     }
   }

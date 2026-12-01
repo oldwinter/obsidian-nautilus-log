@@ -43,9 +43,9 @@ export const enKanban = Object.freeze({
   "records.exportedNotice": (({ format }: { readonly format: string }) =>
     `Copied ${format} to clipboard.`) as MessageFunction<{ format: string }>,
   "records.pdfExportedNotice": (({ path }: { readonly path: string }) =>
-    `Saved printable report to ${path} and opened print preview.`) as MessageFunction<{ path: string }>,
+    `Saved printable HTML to ${path} (open in browser and press ⌘P/Ctrl+P to save as PDF).`) as MessageFunction<{ path: string }>,
   "records.pdfSavedNotice": (({ path }: { readonly path: string }) =>
-    `Saved printable HTML report to ${path}.`) as MessageFunction<{ path: string }>,
+    `Saved printable HTML to ${path} (open in browser and press ⌘P/Ctrl+P to save as PDF).`) as MessageFunction<{ path: string }>,
   "inline.cycleStatusTitle": (({ current, next }: { readonly current: string; readonly next: string }) =>
     `Click to cycle status: ${current} → ${next}`) as MessageFunction<{ current: string; next: string }>,
   "inline.delegateTitle": "Dispatch to Agent (or drag onto an Agent card)",

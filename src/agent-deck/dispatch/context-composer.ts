@@ -219,7 +219,6 @@ export async function composeDispatchContext(
     for (let i = task.lineNumber + 1; i <= task.endLineNumber; i += 1) {
       const childLine = lines[i]!;
       if (childLine.trim().length === 0) {
-        skipIndent = null;
         continue;
       }
       const indent = indentationWidth(/^([ \t]*)/.exec(childLine)![1]!);

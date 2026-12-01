@@ -1054,7 +1054,14 @@ export function refreshSessionStatusForNow(
   rawStatus?: unknown,
   hasPendingQuestion = false,
 ): CollectedSession {
-  const effectiveRawStatus = rawStatus !== undefined ? rawStatus : session.status;
+  // Never promote an inferred `"running"` status into an explicit `rawStatus` — keep exact
+  // cold-scan threshold parity when `rawStatus === undefined`.
+  const effectiveRawStatus =
+    rawStatus !== undefined
+      ? rawStatus
+      : session.status === "running" || session.status === "completed"
+        ? undefined
+        : session.status;
   const nextStatus = normalizeSessionStatus(
     effectiveRawStatus,
     session.lastActiveAtEpochMs,

@@ -100,30 +100,34 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
     );
 
     // Evaluate multiline Markdown prompts line-by-line (preserving compound shell checks on every line)
-    // plus a full-text check for cross-line non-allowlistable exploits (remote exec, secrets, non-rm destructive).
+    // and then re-scan the residual prompt (excluding ONLY lines that matched high-risk rules and were
+    // explicitly allowlisted) so an allowlisted line can never mask unrelated cross-line exploits.
     const blockedPromptRisks: SecurityRuleMatch[] = [];
     const promptLines = splitPromptLogicalLines(promptOnly);
-    const lineRuleIdsObserved = new Set<string>();
+    const residualLines: string[] = [];
     for (const line of promptLines) {
       const lineClassified = classifyToolInvocationRisk("dispatch", line, request.cwd);
-      for (const match of lineClassified.matches) {
-        if (match.severity !== "high") continue;
-        lineRuleIdsObserved.add(match.ruleId);
+      const lineHighRisks = lineClassified.matches.filter((m) => m.severity === "high");
+      let lineBlockedCount = 0;
+      for (const match of lineHighRisks) {
         if (!isSecurityMatchAllowlisted(this.#cachedRules, line, match, request.cwd)) {
           blockedPromptRisks.push(match);
+          lineBlockedCount += 1;
         }
+      }
+      // Omit lines whose high-risk matches were ALL explicitly allowlisted; keep everything else
+      // for the full-text cross-line scan.
+      if (lineHighRisks.length === 0 || lineBlockedCount > 0) {
+        residualLines.push(line);
       }
     }
 
-    if (promptLines.length > 1) {
-      const fullClassified = classifyToolInvocationRisk("dispatch", promptOnly, request.cwd);
+    if (residualLines.length > 1) {
+      const residualPrompt = residualLines.join("\n");
+      const fullClassified = classifyToolInvocationRisk("dispatch", residualPrompt, request.cwd);
       for (const match of fullClassified.matches) {
         if (match.severity !== "high") continue;
-        // Catch cross-line attacks that span line breaks (e.g. `curl ... |\n sh`) without re-flagging
-        // line-level path/cmd matches that were already individually evaluated and allowlisted above.
-        if (!lineRuleIdsObserved.has(match.ruleId)) {
-          blockedPromptRisks.push(match);
-        }
+        blockedPromptRisks.push(match);
       }
     }
 

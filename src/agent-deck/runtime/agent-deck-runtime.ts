@@ -345,7 +345,7 @@ export class AgentDeckRuntime {
       endHour: settings.customEndHour,
       cutoffHour: settings.dayCutoffHour,
     });
-    const maxDayMinute = Math.max(1440 + cutoffConfig.cutoffHour * 60, cutoffConfig.endHour * 60);
+    const dayEndMinute = 1440 + cutoffConfig.cutoffHour * 60;
 
     const spans: InnerTrackSpan[] = [];
     for (const session of sessions) {
@@ -384,10 +384,10 @@ export class AgentDeckRuntime {
         const startMinutes = mapToExtendedDayMinute(rawStartMin, cutoffConfig);
         let endMinutes =
           iv.endMs >= dayEndEpochMs
-            ? maxDayMinute
+            ? dayEndMinute
             : mapToExtendedDayMinute(rawEndMin, cutoffConfig);
         if (endMinutes <= startMinutes) {
-          endMinutes = Math.min(maxDayMinute, startMinutes + Math.max(1, Math.round((iv.endMs - iv.startMs) / 60_000)));
+          endMinutes = Math.min(dayEndMinute, startMinutes + Math.max(1, Math.round((iv.endMs - iv.startMs) / 60_000)));
         }
         if (endMinutes <= startMinutes) continue;
 

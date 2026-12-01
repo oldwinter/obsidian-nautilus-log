@@ -203,6 +203,7 @@ export function projectPomodoro(
   const startMinutesOfDay = state.startMinutesOfDay;
   const plannedEndMinutesOfDay = startMinutesOfDay + state.plannedDurationMinutes + pausedMs / 60_000;
   const currentMinutesOfDay = Math.min(plannedEndMinutesOfDay, startMinutesOfDay + elapsedMinutes);
+  const reservedEndMinute = currentMinutesOfDay + remainingMinutes;
   const finished = !paused && elapsedMs >= totalMs;
 
   const clipStart = bounds?.startMinutes ?? 0;
@@ -215,13 +216,13 @@ export function projectPomodoro(
     : undefined;
 
   const reservedStart = Math.max(clipStart, currentMinutesOfDay);
-  const reservedEnd = Math.min(clipEnd, plannedEndMinutesOfDay);
+  const reservedEnd = Math.min(clipEnd, reservedEndMinute);
   const reservedArc = reservedEnd > reservedStart
     ? Object.freeze({ startMinutes: reservedStart, endMinutes: reservedEnd })
     : undefined;
 
-  const endDotMinute = plannedEndMinutesOfDay >= clipStart && plannedEndMinutesOfDay <= clipEnd
-    ? plannedEndMinutesOfDay
+  const endDotMinute = reservedEndMinute >= clipStart && reservedEndMinute <= clipEnd
+    ? reservedEndMinute
     : undefined;
 
   const overlappingFixedEvents = fixedEvents.filter(

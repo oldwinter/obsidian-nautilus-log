@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { EditorSelection, EditorState, RangeSet, StateField } from "@codemirror/state";
 import { EditorView, type DecorationSet } from "@codemirror/view";
@@ -19,8 +20,10 @@ import { MemoryHostPort } from "../../src/agent-deck/host/memory-host.ts";
 import {
   createRecordViewsExtension,
   createRecordViewsPostProcessor,
+  exportRoundsAsCsv,
   RecordViewStateStore,
   refreshRecordViewsEffect,
+  renderRecordViewWidget,
 } from "../../src/editor/record-views.ts";
 import { buildAtSuggestCandidates } from "../../src/editor/at-suggest.ts";
 import { ManualReplyWatcher, type DetectedManualReply } from "../../src/editor/reply-watcher.ts";
@@ -898,5 +901,202 @@ test("Wave 4: By-Agent Kanban drag-drop reassignment and Reading View live Markd
   assert.ok(enCandidates.length > 0);
   for (const cand of enCandidates) {
     assert.doesNotMatch(cand.badge ?? "", /[\u4e00-\u9fff]/, `Unexpected CJK in EN @suggest badge: ${cand.badge}`);
+  }
+});
+
+test("Wave 5C (5A P2-5/P2-6 & 5B P1-1/P2-2/P2-3): CSV leading-space/newline neutralization, Reading View live locale refresh, omitted Actions column, ProgressStrip inner flex, and zero blocking print iframe", () => {
+  // 1. 5A P2-5: Leading space and leading newline before formula prefix are neutralized in CSV export
+  const csv = exportRoundsAsCsv({
+    id: "t1",
+    path: "2026-12-01.md",
+    lineNumber: 0,
+    endLineNumber: 2,
+    indent: 0,
+    bullet: "-" as const,
+    rawFirstLine: "- DOING Formula test ^t1",
+    status: "DOING",
+    title: "Formula test",
+    progressPercent: 0,
+    isAiLinked: false,
+    projectLinks: [],
+    skillLinks: [],
+    timingBlocks: [],
+    sessionLinks: [],
+    questions: [],
+    answers: [],
+    memoryBacklinks: [],
+    mirrorRefs: [],
+    children: [],
+    rounds: [
+      {
+        roundNumber: 1,
+        lineNumber: 1,
+        rawLine: "  - ① test",
+        taskSummary: " =SUM(A1:A2)",
+        conclusion: "\n=1+1",
+        pinned: false,
+      },
+    ],
+  });
+  assert.match(csv, /' =SUM\(A1:A2\)/);
+  assert.match(csv, /"\n=1\+1"|'\n=1\+1/);
+  assert.ok(csv.includes("'\n=1+1"), "Leading newline formula trigger must be neutralized with leading apostrophe");
+
+  // 2. 5B P2-3: Reading View Table omits empty Actions/操作 column when no row action callbacks exist
+  const doc = new MiniDocument();
+  const recordStore = new RecordViewStateStore();
+  const taskWithRound = {
+    id: "t-rv",
+    path: "2026-12-01.md",
+    lineNumber: 0,
+    endLineNumber: 1,
+    indent: 0,
+    bullet: "-" as const,
+    rawFirstLine: "- TOREVIEW Search ^t-rv",
+    status: "TOREVIEW" as const,
+    title: "Search",
+    progressPercent: 0,
+    isAiLinked: false,
+    projectLinks: [],
+    skillLinks: [],
+    timingBlocks: [],
+    sessionLinks: [],
+    questions: [],
+    answers: [],
+    memoryBacklinks: [],
+    mirrorRefs: [],
+    children: [],
+    rounds: [
+      {
+        roundNumber: 1,
+        lineNumber: 1,
+        rawLine: "  - ① Task → Done · 50k tok",
+        taskSummary: "Task",
+        conclusion: "Done",
+        tokens: 50_000,
+        pinned: false,
+      },
+    ],
+  };
+  recordStore.setMode(RecordViewStateStore.keyFor("2026-12-01.md", taskWithRound), "table");
+  const roWidget = renderRecordViewWidget(doc as unknown as Document, {
+    path: "2026-12-01.md",
+    task: taskWithRound,
+    stateStore: recordStore,
+    locale: "en",
+    readOnly: true,
+  }) as unknown as MiniElement;
+  const roHeaders = roWidget.querySelectorAll("th").map((th) => th.textContent);
+  assert.deepEqual(roHeaders, ["#", "Task", "Conclusion", "Tokens"]);
+
+  // 3. 5A P2-6: Reading View MarkdownRenderChild hosts re-localize live when subscribeLocale fires & cleanly unsubscribe
+  const markdown = [
+    "- TODO Ship v2.0 ^parent-loc",
+    "  - DOING Backend API @claude ^c1",
+    "  - TODO Frontend polish @codex ^c2",
+    "  - ① Round one → Done · 50k tok",
+  ].join("\n");
+  let currentLocale = "zh-CN";
+  const localeListeners = new Set<() => void>();
+  const subscribeLocale = (fn: () => void) => {
+    localeListeners.add(fn);
+    return () => localeListeners.delete(fn);
+  };
+  const children: Array<{ load: () => void; unload: () => void }> = [];
+  const createRenderChild = (_el: HTMLElement, onLoad: () => void, onUnload: () => void) => {
+    const c = { load: onLoad, unload: onUnload };
+    children.push(c);
+    return c as never;
+  };
+  const rvContainer = doc.createElement("div");
+  const rvUl = doc.createElement("ul");
+  const rvLi = doc.createElement("li");
+  rvLi.append(doc.createTextNode("TODO Ship v2.0"));
+  rvUl.append(rvLi);
+  rvContainer.append(rvUl);
+  const rvCtx = {
+    sourcePath: "2026-12-01.md",
+    getSectionInfo: () => ({ text: markdown, lineStart: 0, lineEnd: 3 }),
+    addChild: (c: { load?: () => void }) => c.load?.(),
+  } as never;
+
+  const kanbanStore = new KanbanBoardStateStore();
+  const rvRecordStore = new RecordViewStateStore();
+  createFractalKanbanPostProcessor(kanbanStore, () => currentLocale, undefined, createRenderChild, subscribeLocale)(
+    rvContainer as unknown as HTMLElement,
+    rvCtx,
+  );
+  createRecordViewsPostProcessor(rvRecordStore, () => currentLocale, createRenderChild, undefined, subscribeLocale)(
+    rvContainer as unknown as HTMLElement,
+    rvCtx,
+  );
+  assert.match(rvLi.textContent, /看板/);
+  assert.match(rvLi.textContent, /大纲/);
+  currentLocale = "en";
+  for (const fn of [...localeListeners]) fn();
+  assert.match(rvLi.textContent, /Board/);
+  assert.match(rvLi.textContent, /Outline/);
+  for (const c of children) c.unload();
+  assert.equal(localeListeners.size, 0, "Reading View locale listeners must unsubscribe cleanly on unload");
+
+  // 4. 5B P2-2: ProgressStripWidget wraps children in `.spiral-day-cm-progress-strip__inner`
+  const mainTsSource = readFileSync("src/main.ts", "utf8");
+  assert.equal(mainTsSource.includes("contentWindow?.print"), false, "5B P1-1: Must NEVER call blocking iframe.contentWindow.print()");
+  assert.equal(mainTsSource.includes("iframe.srcdoc"), false, "5B P1-1: Must NOT spawn hidden print iframe.srcdoc");
+
+  const journalDocField = createJournalDocField(() => "2026-12-01.md");
+  const stripState = EditorState.create({
+    doc: "- DOING Active task ^blk-strip\n",
+    selection: { anchor: 0 },
+    extensions: [
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        getActiveFilePath: () => "2026-12-01.md",
+        getActiveSessions: () => [
+          {
+            sessionId: "s-strip",
+            provider: "claude",
+            title: "Active task",
+            status: "running",
+            boundBlockId: "blk-strip",
+            startedAtEpochMs: 1_000,
+            lastActiveAtEpochMs: 2_000,
+            activeMinutes: 1,
+            usage: { totalTokens: 540_000 },
+            rounds: [{ roundNumber: 1, userPrompt: "run", taskSummary: "18ms", conclusion: "18ms", toolCalls: [] }],
+            toolCalls: [],
+            mergedSourceSessionIds: ["s-strip"],
+            subsessionCount: 0,
+          },
+        ],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+      }),
+    ],
+  });
+  const fakeView = { dom: doc.createElement("div") };
+  const origDoc = globalThis.document;
+  Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+  try {
+    let foundInnerFlex = false;
+    for (const facetVal of stripState.facet(EditorView.decorations)) {
+      const decoSet = typeof facetVal === "function" ? undefined : facetVal;
+      if (!decoSet) continue;
+      const iter = decoSet.iter();
+      while (iter.value) {
+        const spec = iter.value.spec as { widget?: { toDOM?: (v: unknown) => MiniElement } };
+        if (spec.widget?.toDOM) {
+          const dom = spec.widget.toDOM(fakeView);
+          if (dom.className.includes("spiral-day-cm-progress-strip") && dom.querySelector(".spiral-day-cm-progress-strip__inner")) {
+            foundInnerFlex = true;
+          }
+        }
+        iter.next();
+      }
+    }
+    assert.equal(foundInnerFlex, true, "ProgressStripWidget must render .spiral-day-cm-progress-strip__inner");
+  } finally {
+    Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true });
   }
 });

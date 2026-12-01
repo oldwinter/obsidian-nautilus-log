@@ -62,14 +62,22 @@ function hasFrontmatterStart(content: string): boolean {
 }
 
 function inlineYamlTagsHasPrivate(rawValue: string): boolean {
-  const withoutComment = rawValue.replace(/[ \t]+#.*$/, "").trim();
+  const trimmed = rawValue.trim();
+  if (!trimmed) return false;
+  // Bracketed flow list `[work, #private]` — strip comments only after closing `]`
+  const bracketMatch = /^\[([^\]]*)\]/.exec(trimmed);
+  if (bracketMatch) {
+    return (bracketMatch[1] ?? "")
+      .split(",")
+      .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
+      .some((token) => PRIVATE_TAG_VALUE_RE.test(token));
+  }
+  // Strip genuine YAML comments (`# ` or trailing bare `#`) without eating `#private` tags
+  const withoutComment = trimmed.replace(/[ \t]+#(?:[ \t].*)?$/, "").trim();
   if (!withoutComment) return false;
-  const inner =
-    withoutComment.startsWith("[") && withoutComment.endsWith("]")
-      ? withoutComment.slice(1, -1)
-      : withoutComment;
-  return inner
-    .split(",")
+  // Obsidian supports both comma-separated and space-separated frontmatter `tags:` strings
+  return withoutComment
+    .split(/[\s,]+/)
     .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
     .some((token) => PRIVATE_TAG_VALUE_RE.test(token));
 }
@@ -86,10 +94,9 @@ function hasPrivateFrontmatterTag(frontmatter: string): boolean {
       const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
       if (inlineMatch) {
         const rest = (inlineMatch[1] ?? "").trim();
+        if (inlineYamlTagsHasPrivate(rest)) return true;
         if (rest === "" || rest.startsWith("#")) {
           inTagsList = true;
-        } else if (inlineYamlTagsHasPrivate(rest)) {
-          return true;
         }
       }
       continue;
@@ -97,14 +104,18 @@ function hasPrivateFrontmatterTag(frontmatter: string): boolean {
     if (/^[ \t]*-[ \t]+/.test(line)) {
       const item = trimmed
         .replace(/^-[ \t]+/, "")
-        .replace(/[ \t]+#.*$/, "")
+        .replace(/[ \t]+#(?:[ \t].*)?$/, "")
         .replace(/^["']|["']$/g, "")
         .trim();
       if (PRIVATE_TAG_VALUE_RE.test(item)) return true;
     } else if (trimmed.length > 0 && !trimmed.startsWith("#")) {
       inTagsList = false;
       const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
-      if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return true;
+      if (inlineMatch) {
+        const rest = (inlineMatch[1] ?? "").trim();
+        if (inlineYamlTagsHasPrivate(rest)) return true;
+        if (rest === "" || rest.startsWith("#")) inTagsList = true;
+      }
     }
   }
   return false;

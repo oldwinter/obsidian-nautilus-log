@@ -17,6 +17,7 @@ import type {
   CollaborationDaySummary,
   InnerTrackSpan,
   JournalDocument,
+  JournalFixedEvent,
   JournalTaskNode,
   PackedInnerTrackSpan,
   PomodoroBoundTask,
@@ -683,6 +684,7 @@ interface RenderedIncrementalState {
   readonly projection: RuntimePlanProjection;
   readonly geometry: SpiralGeometry;
   readonly displayPomoState: PomodoroReservationState | undefined;
+  readonly displayFixedEvents: readonly JournalFixedEvent[] | undefined;
   readonly v2HeaderStack: RenderedV2HeaderStack | undefined;
   readonly svg: SVGSVGElement;
   readonly itemTargets: readonly Readonly<{
@@ -1378,7 +1380,61 @@ class PlannerSurfaceController implements PlannerSurface {
       && prev.v2PomoStartedAtEpochMs === pomo?.startedAtEpochMs
       && prev.v2PomoBoundTaskTitle === pomo?.boundTask?.title
       && sameCompletedArcs(prev.v2PomoCompletedArcs, pomo?.completedArcs)
+      && (
+        (prev.nowEpochMs === undefined && v2Snap?.nowEpochMs === undefined)
+        || (
+          prev.nowEpochMs !== undefined
+          && v2Snap?.nowEpochMs !== undefined
+          && Math.floor(prev.nowEpochMs / 60_000) === Math.floor(v2Snap.nowEpochMs / 60_000)
+        )
+      )
     );
+  }
+
+  #resolveDisplayPomodoroInputs(
+    v2Snapshot: PlannerV2Snapshot,
+    bounds: PlannerTimeBounds,
+  ): Readonly<{
+    readonly displayPomoState: PomodoroReservationState;
+    readonly displayFixedEvents: readonly JournalFixedEvent[];
+  }> {
+    const preset = v2Snapshot.schedulePreset ?? "standard";
+    const cutoffCfg = resolveDayCutoffConfig(preset, {
+      startHour: Math.floor(bounds.startMinutes / 60),
+      endHour: Math.ceil(bounds.endMinutes / 60),
+      cutoffHour: v2Snapshot.dayCutoffHour ?? 4,
+    });
+    if (cutoffCfg.cutoffHour <= 0) {
+      return Object.freeze({
+        displayPomoState: v2Snapshot.pomodoroState,
+        displayFixedEvents: v2Snapshot.journal.fixedEvents,
+      });
+    }
+    const displayPomoState: PomodoroReservationState = Object.freeze({
+      ...v2Snapshot.pomodoroState,
+      startMinutesOfDay:
+        v2Snapshot.pomodoroState.startMinutesOfDay !== null
+          ? mapToExtendedDayMinute(v2Snapshot.pomodoroState.startMinutesOfDay, cutoffCfg)
+          : null,
+      completedArcs: Object.freeze(
+        v2Snapshot.pomodoroState.completedArcs.map((arc) => {
+          const mappedStart = mapToExtendedDayMinute(arc.startMinutes, cutoffCfg);
+          const rawEnd = mapToExtendedDayMinute(arc.endMinutes, cutoffCfg);
+          const mappedEnd = rawEnd <= mappedStart ? mappedStart + arc.durationMinutes : rawEnd;
+          return Object.freeze({ ...arc, startMinutes: mappedStart, endMinutes: mappedEnd });
+        }),
+      ),
+    });
+    const displayFixedEvents: readonly JournalFixedEvent[] = Object.freeze(
+      v2Snapshot.journal.fixedEvents.map((ev) => {
+        const mappedStart = mapToExtendedDayMinute(ev.startMinutes, cutoffCfg);
+        const rawEnd = mapToExtendedDayMinute(ev.endMinutes, cutoffCfg);
+        const duration = Math.max(1, ev.endMinutes - ev.startMinutes);
+        const mappedEnd = rawEnd <= mappedStart ? mappedStart + duration : rawEnd;
+        return Object.freeze({ ...ev, startMinutes: mappedStart, endMinutes: mappedEnd });
+      }),
+    );
+    return Object.freeze({ displayPomoState, displayFixedEvents });
   }
 
   #onV2Updated(): void {
@@ -1398,7 +1454,7 @@ class PlannerSurfaceController implements PlannerSurface {
         const pomoProjection = projectPomodoro(
           prev.displayPomoState ?? v2Snap.pomodoroState,
           v2Snap.nowEpochMs,
-          v2Snap.journal.fixedEvents,
+          prev.displayFixedEvents ?? v2Snap.journal.fixedEvents,
           prev.geometry.bounds,
         );
         prev.v2HeaderStack?.updatePomodoroCountdown?.(pomoProjection);
@@ -1870,10 +1926,14 @@ class PlannerSurfaceController implements PlannerSurface {
     if (this.#v2 && v2Snapshot) {
       const collabSummary = v2Snapshot.collaborationSummary
         ?? summarizeAgentCollaboration(v2Snapshot.innerTracks);
+      const { displayPomoState, displayFixedEvents } = this.#resolveDisplayPomodoroInputs(
+        v2Snapshot,
+        this.#context.bounds,
+      );
       const pomoProjection = projectPomodoro(
-        v2Snapshot.pomodoroState,
+        displayPomoState,
         v2Snapshot.nowEpochMs,
-        v2Snapshot.journal.fixedEvents,
+        displayFixedEvents,
         this.#context.bounds,
       );
       v2HeaderStack = renderV2HeaderStack(this.#root.ownerDocument, {
@@ -2012,6 +2072,7 @@ class PlannerSurfaceController implements PlannerSurface {
       projection,
       geometry: spiral.geometry,
       displayPomoState: spiralRender.displayPomoState,
+      displayFixedEvents: spiralRender.displayFixedEvents,
       v2HeaderStack,
       svg: spiralRender.svg,
       itemTargets: spiralRender.itemTargets,
@@ -2339,6 +2400,7 @@ class PlannerSurfaceController implements PlannerSurface {
     readonly svg: SVGSVGElement;
     readonly pomoLayer: SVGGElement | undefined;
     readonly displayPomoState: PomodoroReservationState | undefined;
+    readonly displayFixedEvents: readonly JournalFixedEvent[] | undefined;
     readonly needleEl: SVGPathElement | undefined;
     readonly elapsedEl: SVGPathElement | undefined;
     readonly centerTimeEl: SVGTextElement | undefined;
@@ -2453,37 +2515,17 @@ class PlannerSurfaceController implements PlannerSurface {
     }
     let pomoLayer: SVGGElement | undefined;
     let displayPomoState: PomodoroReservationState | undefined;
+    let displayFixedEvents: readonly JournalFixedEvent[] | undefined;
     if (this.#v2 && v2Snapshot) {
       const activePlaybackFrame = this.#playbackFrame ?? this.#playbackHeldFrame;
-    const playbackMinute = activePlaybackFrame?.minute;
-      const preset = v2Snapshot.schedulePreset ?? "standard";
-      const cutoffCfg = resolveDayCutoffConfig(preset, {
-        startHour: Math.floor(model.geometry.bounds.startMinutes / 60),
-        endHour: Math.ceil(model.geometry.bounds.endMinutes / 60),
-        cutoffHour: v2Snapshot.dayCutoffHour ?? 4,
-      });
-      displayPomoState =
-        cutoffCfg.cutoffHour > 0
-          ? Object.freeze({
-              ...v2Snapshot.pomodoroState,
-              startMinutesOfDay:
-                v2Snapshot.pomodoroState.startMinutesOfDay !== null
-                  ? mapToExtendedDayMinute(v2Snapshot.pomodoroState.startMinutesOfDay, cutoffCfg)
-                  : null,
-              completedArcs: Object.freeze(
-                v2Snapshot.pomodoroState.completedArcs.map((arc) => {
-                  const mappedStart = mapToExtendedDayMinute(arc.startMinutes, cutoffCfg);
-                  const rawEnd = mapToExtendedDayMinute(arc.endMinutes, cutoffCfg);
-                  const mappedEnd = rawEnd <= mappedStart ? mappedStart + arc.durationMinutes : rawEnd;
-                  return Object.freeze({ ...arc, startMinutes: mappedStart, endMinutes: mappedEnd });
-                }),
-              ),
-            })
-          : v2Snapshot.pomodoroState;
+      const playbackMinute = activePlaybackFrame?.minute;
+      const mappedPomo = this.#resolveDisplayPomodoroInputs(v2Snapshot, model.geometry.bounds);
+      displayPomoState = mappedPomo.displayPomoState;
+      displayFixedEvents = mappedPomo.displayFixedEvents;
       const pomoProjection = projectPomodoro(
         displayPomoState,
         v2Snapshot.nowEpochMs,
-        v2Snapshot.journal.fixedEvents,
+        displayFixedEvents,
         model.geometry.bounds,
       );
       pomoLayer = renderPomodoroRailLayer(document, model.geometry, {
@@ -2594,6 +2636,7 @@ class PlannerSurfaceController implements PlannerSurface {
       svg,
       pomoLayer,
       displayPomoState,
+      displayFixedEvents,
       needleEl,
       elapsedEl,
       centerTimeEl,

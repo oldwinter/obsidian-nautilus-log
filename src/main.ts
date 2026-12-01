@@ -492,6 +492,20 @@ export default class SpiralDayPlugin extends Plugin {
       locateTask: (target) => this.#locateTask(target),
       unavailableMessage: (code) => this.#navigationMessage(code),
     });
+    this.#v2Queue = new BlockWriteQueue();
+    const initialV2Seed =
+      this.#pluginData.data.v2
+      ?? Object.freeze({
+        customStartHour: this.#pluginData.data.settings.chartStartHour,
+        customEndHour: this.#pluginData.data.settings.chartEndHour,
+      });
+    this.#v2Settings = new V2SettingsStore(
+      initialV2Seed,
+      async (next) => {
+        if (this.#stopping || !this.#pluginData) return;
+        await this.#pluginData.saveV2Settings(next);
+      },
+    );
     this.#connectTodayPlan();
     this.#reviewPort = createReviewEntryPort({
       dispatch: (intent) => this.#dispatchExecution(intent, false),
@@ -555,20 +569,6 @@ export default class SpiralDayPlugin extends Plugin {
       insertPrimaryPlan: () => this.#insertPrimaryPlan(),
     });
 
-    this.#v2Queue = new BlockWriteQueue();
-    const initialV2Seed =
-      this.#pluginData.data.v2
-      ?? Object.freeze({
-        customStartHour: this.#pluginData.data.settings.chartStartHour,
-        customEndHour: this.#pluginData.data.settings.chartEndHour,
-      });
-    this.#v2Settings = new V2SettingsStore(
-      initialV2Seed,
-      async (next) => {
-        if (this.#stopping || !this.#pluginData) return;
-        await this.#pluginData.saveV2Settings(next);
-      },
-    );
     this.#v2TextPort = new ObsidianJournalTextPort({
       vault: this.app.vault,
       isFile: (entry): entry is TFile => entry instanceof TFile,
@@ -928,6 +928,8 @@ export default class SpiralDayPlugin extends Plugin {
           onUnload();
         }
       })(el);
+    const subscribeLocale = (listener: () => void): (() => void) =>
+      this.#requireMessages().subscribe(listener);
     this.registerMarkdownPostProcessor(createInlineWidgetsPostProcessor());
     this.registerMarkdownPostProcessor(
       createFractalKanbanPostProcessor(
@@ -935,6 +937,7 @@ export default class SpiralDayPlugin extends Plugin {
         () => this.#requireMessages().locale,
         (parentNode) => this.#getResolvedMirrorsSync(parentNode),
         createReadingRenderChild,
+        subscribeLocale,
       ),
     );
     this.registerMarkdownPostProcessor(
@@ -943,6 +946,7 @@ export default class SpiralDayPlugin extends Plugin {
         () => this.#requireMessages().locale,
         createReadingRenderChild,
         (format, content, task) => this.#exportRecordView(format, content, task),
+        subscribeLocale,
       ),
     );
     this.#agentDeckUnsubscribe = this.#agentDeckRuntime.subscribe((snap) => {
@@ -2191,36 +2195,18 @@ export default class SpiralDayPlugin extends Plugin {
           }
         });
       }
-      let openedPrint = false;
+      // Best-effort copy of the vault-relative path; NEVER invoke synchronous `window.print()`,
+      // which spawns a blocking native OS print sheet on macOS Electron.
       try {
-        if (typeof document !== "undefined" && document.body) {
-          const iframe = document.createElement("iframe");
-          iframe.style.position = "fixed";
-          iframe.style.width = "0";
-          iframe.style.height = "0";
-          iframe.style.border = "0";
-          iframe.style.visibility = "hidden";
-          iframe.srcdoc = content;
-          document.body.append(iframe);
-          const triggerPrint = (): void => {
-            try {
-              iframe.contentWindow?.focus();
-              iframe.contentWindow?.print();
-            } finally {
-              setTimeout(() => iframe.remove(), 1_500);
-            }
-          };
-          iframe.addEventListener("load", triggerPrint, { once: true });
-          openedPrint = true;
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(exportPath);
         }
       } catch {
-        openedPrint = false;
+        // Non-fatal in headless or locked-clipboard environments.
       }
       new Notice(
-        openedPrint
-          ? messages.t("kanban", "records.pdfExportedNotice", { path: exportPath })
-          : messages.t("kanban", "records.pdfSavedNotice", { path: exportPath }),
-        5_000,
+        messages.t("kanban", "records.pdfSavedNotice", { path: exportPath }),
+        6_000,
       );
       return;
     }
@@ -2971,7 +2957,7 @@ export default class SpiralDayPlugin extends Plugin {
       const settings = this.#v2Settings.settings;
       const tz = this.#clock.timeZone();
       const nowEpochMs = this.#clock.now();
-      const safeCutoff = Math.max(0, Math.min(12, Math.floor(settings.dayCutoffHour)));
+      const safeCutoff = Math.max(0, Math.min(12, Math.floor(this.#resolveEffectiveScheduleConfig().cutoffHour)));
       const logical = this.#effectiveTodayDate();
       const dayWindowStartMs = new Date(logical.year, logical.month - 1, logical.day, safeCutoff, 0, 0, 0).getTime();
       const dayWindowEndMs = new Date(logical.year, logical.month - 1, logical.day + 1, safeCutoff, 0, 0, 0).getTime();
