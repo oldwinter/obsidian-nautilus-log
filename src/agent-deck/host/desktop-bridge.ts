@@ -62,6 +62,11 @@ const DEFAULT_MAX_DEPTH = 6;
 const DEFAULT_MAX_FILES = 2_000;
 
 interface ZlibModuleLike {
+  readonly zstdDecompress?: (
+    buffer: Uint8Array,
+    options: Readonly<{ readonly maxOutputLength?: number }>,
+    callback: (error: Error | null, result: Buffer) => void,
+  ) => void;
   readonly zstdDecompressSync?: (
     buffer: Uint8Array,
     options?: Readonly<{ readonly maxOutputLength?: number }>,
@@ -83,6 +88,26 @@ interface SqliteModuleLike {
     location: string,
     options?: Readonly<{ readonly readOnly?: boolean; readonly open?: boolean; readonly timeout?: number }>,
   ) => SqliteDatabaseLike;
+}
+
+let cachedZlibModPromise: Promise<ZlibModuleLike | undefined> | undefined;
+function loadZlibModule(): Promise<ZlibModuleLike | undefined> {
+  if (!cachedZlibModPromise) {
+    cachedZlibModPromise = (import("node:zlib") as Promise<unknown>)
+      .then((mod) => mod as ZlibModuleLike)
+      .catch(() => undefined);
+  }
+  return cachedZlibModPromise;
+}
+
+let cachedSqliteModPromise: Promise<SqliteModuleLike | undefined> | undefined;
+function loadSqliteModule(): Promise<SqliteModuleLike | undefined> {
+  if (!cachedSqliteModPromise) {
+    cachedSqliteModPromise = (import("node:sqlite") as Promise<unknown>)
+      .then((mod) => mod as SqliteModuleLike)
+      .catch(() => undefined);
+  }
+  return cachedSqliteModPromise;
 }
 
 /**
@@ -270,11 +295,17 @@ export function createDesktopHostPort(): LocalHostPort {
       try {
         const info = await fsp.stat(targetPath);
         if (!info.isFile() || info.size > safeMaxBytes) return undefined;
-        let zlibMod: ZlibModuleLike | undefined;
-        try {
-          zlibMod = (await import("node:zlib")) as unknown as ZlibModuleLike;
-        } catch {
-          zlibMod = undefined;
+        const zlibMod = await loadZlibModule();
+        if (typeof zlibMod?.zstdDecompress === "function") {
+          const compressed = await fsp.readFile(targetPath);
+          if (compressed.length > safeMaxBytes) return undefined;
+          const out = await new Promise<Buffer>((resolve, reject) => {
+            zlibMod.zstdDecompress!(compressed, { maxOutputLength: safeMaxBytes }, (err, result) => {
+              if (err) reject(err);
+              else resolve(result);
+            });
+          });
+          return out.toString("utf8");
         }
         if (typeof zlibMod?.zstdDecompressSync === "function") {
           const compressed = await fsp.readFile(targetPath);
@@ -440,12 +471,7 @@ export function createDesktopHostPort(): LocalHostPort {
       const exists = await port.pathExists(dbPath);
       if (!exists) return Object.freeze({ ok: false, reason: "file-missing" });
 
-      let sqliteMod: SqliteModuleLike | undefined;
-      try {
-        sqliteMod = (await import("node:sqlite")) as unknown as SqliteModuleLike;
-      } catch {
-        sqliteMod = undefined;
-      }
+      const sqliteMod = await loadSqliteModule();
 
       const DatabaseCtor = sqliteMod?.DatabaseSync;
       if (typeof DatabaseCtor === "function") {

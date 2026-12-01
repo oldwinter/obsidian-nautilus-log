@@ -77,11 +77,17 @@ export function parseClockMinutes(hourStr: string, minuteStr: string): number | 
   return hour * 60 + minute;
 }
 
+const EMPTY_WIKI_LINKS = Object.freeze({
+  projectLinks: Object.freeze([] as readonly string[]),
+  skillLinks: Object.freeze([] as readonly string[]),
+});
+
 export function parseV2TimeRange(text: string): Readonly<{
   readonly startMinutes: number;
   readonly endMinutes: number;
   readonly rawText: string;
 }> | undefined {
+  if (!text.includes(":")) return undefined;
   const match = /(?:^|\s)(([0-9]{1,2}):([0-9]{2})\s*[-–]\s*([0-9]{1,2}):([0-9]{2}))(?=\s|$)/.exec(
     text,
   );
@@ -124,8 +130,9 @@ export function parseV2DurationMinutes(text: string): Readonly<{
 }
 
 export function parseAgentMention(text: string): AgentMention | undefined {
+  if (!text.includes("@")) return undefined;
   // Strip inline code spans before scanning for @mentions
-  const cleaned = text.replace(/`[^`]*`/g, " ");
+  const cleaned = text.includes("`") ? text.replace(/`[^`]*`/g, " ") : text;
   const match = /(?:^|\s)(@([a-zA-Z][a-zA-Z0-9_-]*)(?:\/([a-zA-Z0-9._-]+)(?:\/([a-zA-Z0-9_-]+))?)?)(?=\s|$|[.,，。；;])/.exec(
     cleaned,
   );
@@ -150,9 +157,10 @@ export function parseWikiLinks(text: string): Readonly<{
   readonly projectLinks: readonly string[];
   readonly skillLinks: readonly string[];
 }> {
+  if (!text.includes("[[")) return EMPTY_WIKI_LINKS;
   const projectLinks: string[] = [];
   const skillLinks: string[] = [];
-  const cleaned = text.replace(/`[^`]*`/g, " ");
+  const cleaned = text.includes("`") ? text.replace(/`[^`]*`/g, " ") : text;
   const pattern = /(?<!!)\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(cleaned)) !== null) {
@@ -175,6 +183,9 @@ export function parseTerminalBlockId(line: string): Readonly<{
   readonly withoutBlockId: string;
 }> {
   const trimmedRight = line.replace(/[ \t]+$/, "");
+  if (!trimmedRight.includes("^")) {
+    return Object.freeze({ withoutBlockId: trimmedRight });
+  }
   const match = /[ \t]+\^([A-Za-z0-9-]+)$/.exec(trimmedRight);
   if (!match?.[1]) {
     return Object.freeze({ withoutBlockId: trimmedRight });
@@ -450,6 +461,31 @@ export function indentationWidth(prefix: string): number {
   return width;
 }
 
+function isAsciiWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+/**
+ * Replaces the first whole-whitespace-delimited occurrence of `token` in `text` without compiling a `new RegExp`.
+ */
+function removeWholeWhitespaceToken(text: string, token: string): string {
+  const tokenLen = token.length;
+  if (tokenLen === 0) return text;
+  let from = 0;
+  while (from <= text.length - tokenLen) {
+    const idx = text.indexOf(token, from);
+    if (idx < 0) return text;
+    const beforeOk = idx === 0 || isAsciiWhitespaceCode(text.charCodeAt(idx - 1));
+    const afterIdx = idx + tokenLen;
+    const afterOk = afterIdx === text.length || isAsciiWhitespaceCode(text.charCodeAt(afterIdx));
+    if (beforeOk && afterOk) {
+      return text.slice(0, idx) + text.slice(afterIdx);
+    }
+    from = idx + 1;
+  }
+  return text;
+}
+
 /**
  * Parses a single Markdown unordered list line under Grammar v2 rules.
  * Returns undefined for non-list lines or structured child metadata lines (⏱, 🔗, ①, ❓, ✍️, ⬆️, ![[...]]).
@@ -476,28 +512,35 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
   let isCheckbox = false;
 
   // 1. Standard Markdown checkbox `[ ]`, `[x]`, `[X]`
-  const cbMatch = /^\[([ xX])\][ \t]+(.*)$/.exec(cursor);
-  if (cbMatch) {
-    isCheckbox = true;
-    status = cbMatch[1] === " " ? "TODO" : "DONE";
-    cursor = cbMatch[2]!.trim();
+  if (cursor.charCodeAt(0) === 91 /* [ */) {
+    const cbMatch = /^\[([ xX])\][ \t]+(.*)$/.exec(cursor);
+    if (cbMatch) {
+      isCheckbox = true;
+      status = cbMatch[1] === " " ? "TODO" : "DONE";
+      cursor = cbMatch[2]!.trim();
+    }
   } else {
     // 2. V2 keyword prefix (e.g. TODO, DOING, DELEGATED, NEEDOK?, TOREVIEW, PAUSED, WAITING, DONE, SUSPENDED, CANCELLED)
-    const kwMatch = /^([A-Z]+\??)(?:[ \t]+(.*)|$)/.exec(cursor);
-    if (kwMatch?.[1] && isV2TaskStatus(kwMatch[1])) {
-      status = kwMatch[1];
-      cursor = (kwMatch[2] ?? "").trim();
+    const firstCode = cursor.charCodeAt(0);
+    if (firstCode >= 65 && firstCode <= 90) {
+      const kwMatch = /^([A-Z]+\??)(?:[ \t]+(.*)|$)/.exec(cursor);
+      if (kwMatch?.[1] && isV2TaskStatus(kwMatch[1])) {
+        status = kwMatch[1];
+        cursor = (kwMatch[2] ?? "").trim();
+      }
     }
   }
 
   // Optional leading single timestamp like `19:52 · ...` (from external auto-logged sessions)
-  cursor = cursor.replace(/^[0-9]{1,2}:[0-9]{2}[ \t]*·[ \t]*/, "");
+  if (cursor.includes("·")) {
+    cursor = cursor.replace(/^[0-9]{1,2}:[0-9]{2}[ \t]*·[ \t]*/, "");
+  }
 
-  const priority = parsePriorityToken(cursor);
+  const priority = cursor.includes("[#") ? parsePriorityToken(cursor) : undefined;
   const timeRange = parseV2TimeRange(cursor);
   let leadingClock: Readonly<{ readonly startMinutes: number; readonly rawText: string }> | undefined;
-  if (!timeRange) {
-    const withoutLeadingPrio = cursor.replace(/^\[#[ABCabc]\][ \t]+/, "");
+  if (!timeRange && cursor.includes(":")) {
+    const withoutLeadingPrio = priority ? cursor.replace(/^\[#[ABCabc]\][ \t]+/, "") : cursor;
     const clockMatch = /^([0-9]{1,2}:[0-9]{2})(?=[ \t]+|$)/.exec(withoutLeadingPrio);
     if (clockMatch?.[1]) {
       const [hh, mm] = clockMatch[1].split(":");
@@ -521,7 +564,8 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
           endMinutes: leadingClock.startMinutes + (duration?.minutes ?? 15),
         })
       : undefined;
-  const inlineProgress = parseInlineProgress(cursor);
+  const inlineProgress =
+    cursor.includes("%") || cursor.includes("/") ? parseInlineProgress(cursor) : undefined;
   const mention = parseAgentMention(cursor);
   const { projectLinks, skillLinks } = parseWikiLinks(cursor);
 
@@ -529,17 +573,18 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
   let title = cursor;
   if (priority) title = title.replace(/(?:^|\s)\[#[ABCabc]\](?=\s|$)/, " ");
   if (timeRange) title = title.replace(timeRange.rawText, " ");
-  else if (leadingClock) title = title.replace(new RegExp(`(^|\\s)${leadingClock.rawText}(?=\\s|$)`), "$1");
-  if (duration) title = title.replace(new RegExp(`(^|\\s)${duration.rawText.replace(".", "\\.")}(?=\\s|$)`), "$1");
+  else if (leadingClock) title = removeWholeWhitespaceToken(title, leadingClock.rawText);
+  if (duration) title = removeWholeWhitespaceToken(title, duration.rawText);
   if (mention) title = title.replace(mention.rawText, " ");
   if (inlineProgress && !inlineProgress.manual) {
     title = title.replace(inlineProgress.rawText, " ");
   }
-  title = title
-    .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?\|([^\]]+)\]\]/g, "$2")
-    .replace(/\[\[([^\]|#]+)(?:#[^\]]+)?\]\]/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
+  if (title.includes("[[")) {
+    title = title
+      .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?\|([^\]]+)\]\]/g, "$2")
+      .replace(/\[\[([^\]|#]+)(?:#[^\]]+)?\]\]/g, "$1");
+  }
+  title = title.replace(/\s+/g, " ").trim();
 
   if (!title) return undefined;
 

@@ -290,6 +290,12 @@ export interface AcpDispatcherDependencies {
 
 const DEFAULT_DISPATCH_TIMEOUT_MS = 900_000;
 const MAX_RETAINED_COMPLETED_JOBS = 100;
+const MAX_RETAINED_JOB_OUTPUT_CHARS = 4_096;
+
+function truncateRetainedOutput(raw: string): string {
+  if (raw.length <= MAX_RETAINED_JOB_OUTPUT_CHARS) return raw;
+  return `${raw.slice(0, MAX_RETAINED_JOB_OUTPUT_CHARS - 1)}…`;
+}
 
 /**
  * Builds a shell-injection-safe terminal launch invocation for `destination: "terminal"`.
@@ -340,6 +346,7 @@ export class AcpDispatcher {
   readonly #cancelled = new Set<string>();
   readonly #listeners = new Set<(jobs: readonly DispatchJobRecord[]) => void>();
   #seq = 0;
+  #disposed = false;
 
   constructor(deps: AcpDispatcherDependencies) {
     this.#deps = deps;
@@ -357,6 +364,7 @@ export class AcpDispatcher {
   }
 
   dispose(): void {
+    this.#disposed = true;
     for (const [jobId, controller] of [...this.#controllers.entries()]) {
       this.#cancelled.add(jobId);
       controller.abort();
@@ -369,6 +377,13 @@ export class AcpDispatcher {
   }
 
   async dispatch(request: DispatchRequest): Promise<DispatchOutcome> {
+    if (this.#disposed) {
+      return Object.freeze({
+        ok: false,
+        code: "host-unavailable",
+        reason: "Dispatcher has been disposed.",
+      });
+    }
     if (!this.#deps.host.isDesktop) {
       return Object.freeze({
         ok: false,
@@ -500,7 +515,14 @@ export class AcpDispatcher {
     }
 
     const endedAtEpochMs = this.#deps.now ? this.#deps.now() : Date.now();
-    const wasCancelled = this.#cancelled.has(jobId) || spawnResult.aborted === true;
+    const wasCancelled = this.#disposed || this.#cancelled.has(jobId) || spawnResult.aborted === true;
+    if (this.#disposed) {
+      return Object.freeze({
+        ok: false,
+        code: "spawn-failed",
+        reason: "Dispatcher disposed before job finished",
+      });
+    }
     const isImmediateSpawnFailure =
       !spawnResult.ok
       && !wasCancelled
@@ -524,16 +546,25 @@ export class AcpDispatcher {
         sessionId,
       );
     }
+    const boundedStdout = truncateRetainedOutput(spawnResult.stdout);
+    const boundedStderr = truncateRetainedOutput(spawnResult.stderr);
     const finalJob: DispatchJobRecord = Object.freeze({
       ...runningJob,
       state: wasCancelled ? "cancelled" : spawnResult.ok ? "completed" : "failed",
       endedAtEpochMs,
-      stdout: spawnResult.stdout,
-      stderr: spawnResult.stderr,
+      stdout: boundedStdout,
+      stderr: boundedStderr,
       ...(!spawnResult.ok && !wasCancelled
-        ? { errorReason: spawnResult.stderr || spawnResult.errorCode || `exit ${String(spawnResult.exitCode)}` }
+        ? { errorReason: boundedStderr || spawnResult.errorCode || `exit ${String(spawnResult.exitCode)}` }
         : {}),
     });
+    if (this.#disposed) {
+      return Object.freeze({
+        ok: false,
+        code: "spawn-failed",
+        reason: "Dispatcher disposed before job finished",
+      });
+    }
     this.#jobs.set(jobId, finalJob);
     this.#pruneCompletedJobs();
     this.#emit();

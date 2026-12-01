@@ -219,8 +219,10 @@ import { resolveDailyNotePath } from "./workspace/daily-notes";
 import { HistoryIndex, type HistoryIndexSnapshot } from "./workspace/history-index";
 import { WorkspaceIndex } from "./workspace/identity-index";
 import {
+  clearJournalParseCache,
   extractInnerTrackSpansFromJournal,
   parseJournalDocument,
+  parseJournalDocumentCached,
 } from "./workspace/journal-parser";
 import {
   applyArchiveCompletedAiTasks,
@@ -421,7 +423,9 @@ export default class SpiralDayPlugin extends Plugin {
   #planSnapshot: RuntimeSnapshot<RuntimePlanProjection> | undefined;
   readonly #planListeners = new Set<(snapshot: RuntimeSnapshot<RuntimePlanProjection>) => void>();
   readonly #recentListeners = new Set<(recent: readonly ExecutionRecentTask[]) => void>();
+  #reviewListenersCount = 0;
   #historyRefreshQueued = false;
+  #historyRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   #intentSequence = 0;
   #stopping = false;
 
@@ -477,7 +481,19 @@ export default class SpiralDayPlugin extends Plugin {
       executionSnapshot: () => this.#requireExecution().snapshot,
       subscribeExecution: (listener) => this.#requireExecution().subscribe(listener),
       reviewSnapshot: () => this.#requireReview().snapshot,
-      subscribeReview: (listener) => this.#requireReview().subscribe(listener),
+      subscribeReview: (listener) => {
+        this.#reviewListenersCount += 1;
+        this.#syncPlanConnectionVisibility();
+        const unsubscribe = this.#requireReview().subscribe(listener);
+        if (this.#historyIndex?.snapshot.state !== "current") {
+          this.#requestReviewRefresh();
+        }
+        return () => {
+          unsubscribe();
+          this.#reviewListenersCount = Math.max(0, this.#reviewListenersCount - 1);
+          this.#syncPlanConnectionVisibility();
+        };
+      },
       navigateTask: async (target, location) => {
         await this.#requireNavigator().openTask(target, location);
       },
@@ -667,11 +683,29 @@ export default class SpiralDayPlugin extends Plugin {
       this.app.workspace.on("editor-change", (editor, info) => {
         if (this.#stopping || !info.file) return;
         const path = info.file.path;
+        this.#invalidateHistoricalCacheForPath(path);
         this.#lastActiveReplyPath = path;
         const text = editor.getValue();
         const cursorLine = typeof editor.getCursor === "function" ? editor.getCursor().line : undefined;
         void this.#replyWatcher?.onDocumentChanged(path, text, cursorLine).catch(() => undefined);
         this.#triPane?.notifyJournalMutated(path);
+      }),
+    );
+    this.registerEvent(
+      this.app.vault.on("modify", (file) => {
+        if (!this.#stopping && file instanceof TFile) this.#invalidateHistoricalCacheForPath(file.path);
+      }),
+    );
+    this.registerEvent(
+      this.app.vault.on("delete", (file) => {
+        if (!this.#stopping && file instanceof TFile) this.#invalidateHistoricalCacheForPath(file.path);
+      }),
+    );
+    this.registerEvent(
+      this.app.vault.on("rename", (file, oldPath) => {
+        if (this.#stopping) return;
+        this.#invalidateHistoricalCacheForPath(oldPath);
+        if (file instanceof TFile) this.#invalidateHistoricalCacheForPath(file.path);
       }),
     );
     this.registerEvent(
@@ -1198,6 +1232,8 @@ export default class SpiralDayPlugin extends Plugin {
     if (this.#stopping) return;
     this.#stopping = true;
     this.#clearPomodoroTimer();
+    this.#clearHistoryRefreshTimer();
+    this.#reviewListenersCount = 0;
     this.#activeHighlightDispose?.();
     this.#activeHighlightDispose = undefined;
     for (const unsub of this.#triPaneUnsubs.splice(0)) unsub();
@@ -1219,6 +1255,7 @@ export default class SpiralDayPlugin extends Plugin {
     this.#mirrorHydratingKeys.clear();
     this.#v2HistoricalJournalCache.clear();
     this.#v2HistoricalJournalLoading.clear();
+    clearJournalParseCache();
     this.#lastEditedCursorLine = undefined;
     this.#agentDeckUnsubscribe?.();
     this.#agentDeckUnsubscribe = undefined;
@@ -1513,6 +1550,24 @@ export default class SpiralDayPlugin extends Plugin {
     this.#v2Commands?.refresh();
   }
 
+  #hasPlanConsumer(): boolean {
+    return (
+      this.#planListeners.size > 0
+      || this.#v2Listeners.size > 0
+      || this.#reviewListenersCount > 0
+      || this.#recentListeners.size > 0
+    );
+  }
+
+  #hasReviewConsumer(): boolean {
+    return this.#reviewListenersCount > 0 || this.#recentListeners.size > 0;
+  }
+
+  #syncPlanConnectionVisibility(): void {
+    if (this.#stopping) return;
+    this.#planConnection?.setVisible(this.#hasPlanConsumer());
+  }
+
   #connectTodayPlan(): void {
     this.#planConnection = this.#requireProjectionRuntime().connect(
       { logicalDate: this.#effectiveTodayDate() },
@@ -1532,25 +1587,44 @@ export default class SpiralDayPlugin extends Plugin {
         }
         for (const listener of [...this.#planListeners]) listener(snapshot);
         if (this.#v2Listeners.size > 0) void this.#refreshV2Journal();
-        this.#requestReviewRefresh();
+        if (this.#hasReviewConsumer()) this.#requestReviewRefresh();
       },
-      true,
+      this.#hasPlanConsumer(),
     );
   }
 
   #subscribePlan(listener: (snapshot: RuntimeSnapshot<RuntimePlanProjection>) => void): Unsubscribe {
     this.#planListeners.add(listener);
+    this.#syncPlanConnectionVisibility();
     const snapshot = this.#planSnapshot;
     if (snapshot && sameDate(snapshot.revision.logicalDate, this.#effectiveTodayDate())) {
       listener(snapshot);
     }
-    return () => this.#planListeners.delete(listener);
+    return () => {
+      this.#planListeners.delete(listener);
+      this.#syncPlanConnectionVisibility();
+    };
   }
 
   #subscribeRecent(listener: (recent: readonly ExecutionRecentTask[]) => void): Unsubscribe {
     this.#recentListeners.add(listener);
+    this.#syncPlanConnectionVisibility();
     listener(this.#recentExecutionTasks());
-    return () => this.#recentListeners.delete(listener);
+    if (this.#historyIndex?.snapshot.state !== "current") {
+      this.#requestReviewRefresh();
+    }
+    return () => {
+      this.#recentListeners.delete(listener);
+      this.#syncPlanConnectionVisibility();
+    };
+  }
+
+  #clearHistoryRefreshTimer(): void {
+    this.#historyRefreshQueued = false;
+    if (this.#historyRefreshTimer !== undefined) {
+      clearTimeout(this.#historyRefreshTimer);
+      this.#historyRefreshTimer = undefined;
+    }
   }
 
   #onHistorySnapshot(snapshot: HistoryIndexSnapshot): void {
@@ -1559,17 +1633,19 @@ export default class SpiralDayPlugin extends Plugin {
       for (const listener of [...this.#recentListeners]) listener(recent);
       return;
     }
-    if (snapshot.state !== "dirty" || this.#historyRefreshQueued) return;
+    if (snapshot.state !== "dirty" || this.#historyRefreshQueued || !this.#hasReviewConsumer()) return;
     this.#historyRefreshQueued = true;
-    queueMicrotask(() => {
+    this.#historyRefreshTimer = setTimeout(() => {
+      this.#historyRefreshTimer = undefined;
       this.#historyRefreshQueued = false;
-      if (!this.#stopping && this.#historyIndex?.snapshot.state === "dirty") {
+      if (!this.#stopping && this.#hasReviewConsumer() && this.#historyIndex?.snapshot.state === "dirty") {
         this.#requestReviewRefresh();
       }
-    });
+    }, 600);
   }
 
   #requestReviewRefresh(): void {
+    if (this.#stopping || !this.#hasReviewConsumer()) return;
     void this.#refreshReview().catch((error: unknown) => {
       console.error("Spiral Day Review refresh", error);
     });
@@ -1809,9 +1885,15 @@ export default class SpiralDayPlugin extends Plugin {
 
   #subscribeV2(listener: () => void): () => void {
     this.#v2Listeners.add(listener);
+    this.#syncPlanConnectionVisibility();
     void this.#refreshV2Journal();
     return () => {
       this.#v2Listeners.delete(listener);
+      this.#syncPlanConnectionVisibility();
+      if (this.#v2Listeners.size === 0) {
+        this.#resolvedMirrorsCache.clear();
+        this.#mirrorHydratingKeys.clear();
+      }
     };
   }
 
@@ -2070,12 +2152,27 @@ export default class SpiralDayPlugin extends Plugin {
       const content = await this.#v2TextPort.read(dailyPath);
       if (this.#stopping) return;
       const parsed = content !== undefined
-        ? parseJournalDocument(dailyPath, content)
+        ? parseJournalDocumentCached(dailyPath, content)
         : parseJournalDocument(dailyPath, "");
+      if (this.#v2HistoricalJournalCache.has(dateKey)) {
+        this.#v2HistoricalJournalCache.delete(dateKey);
+      } else if (this.#v2HistoricalJournalCache.size >= 32) {
+        const oldest = this.#v2HistoricalJournalCache.keys().next().value;
+        if (oldest !== undefined) this.#v2HistoricalJournalCache.delete(oldest);
+      }
       this.#v2HistoricalJournalCache.set(dateKey, parsed);
       this.#emitV2();
     } finally {
       this.#v2HistoricalJournalLoading.delete(dateKey);
+    }
+  }
+
+  #invalidateHistoricalCacheForPath(path: string): void {
+    if (this.#v2HistoricalJournalCache.size === 0) return;
+    for (const [dateKey, doc] of [...this.#v2HistoricalJournalCache.entries()]) {
+      if (doc.path === path) {
+        this.#v2HistoricalJournalCache.delete(dateKey);
+      }
     }
   }
 
@@ -2089,7 +2186,7 @@ export default class SpiralDayPlugin extends Plugin {
     }
     const content = await this.#v2TextPort.read(path);
     if (this.#stopping) return;
-    this.#v2JournalDoc = content === undefined ? undefined : parseJournalDocument(path, content);
+    this.#v2JournalDoc = content === undefined ? undefined : parseJournalDocumentCached(path, content);
     this.#emitV2();
   }
 
@@ -3290,6 +3387,7 @@ export default class SpiralDayPlugin extends Plugin {
     this.#mirrorHydratingKeys.clear();
     this.#v2HistoricalJournalCache.clear();
     this.#v2HistoricalJournalLoading.clear();
+    clearJournalParseCache();
     this.#lastEditedCursorLine = undefined;
     this.#v2Settings?.dispose();
     this.#v2Settings = undefined;

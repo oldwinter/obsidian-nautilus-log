@@ -24,7 +24,7 @@ import {
   type BlockWriteQueue,
   type JournalTextPort,
 } from "../workspace/block-write-queue";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
 import type { ResolvedMirrorCard } from "../workspace/mirror-sync";
 import {
   createJournalDocField,
@@ -52,6 +52,8 @@ const DEFAULT_KANBAN_STATE: KanbanNodeViewState = Object.freeze({
   zoom: "normal",
 });
 
+const MAX_KANBAN_STATE_ENTRIES = 500;
+
 /**
  * Pure ephemeral UI state store for in-place Fractal Kanban boards (`M05`).
  * Opening, collapsing, zooming, or regrouping NEVER mutates Markdown source.
@@ -68,9 +70,18 @@ export class KanbanBoardStateStore {
     return this.#state.get(key) ?? DEFAULT_KANBAN_STATE;
   }
 
+  #setBounded(key: string, value: KanbanNodeViewState): void {
+    if (this.#state.has(key)) this.#state.delete(key);
+    else if (this.#state.size >= MAX_KANBAN_STATE_ENTRIES) {
+      const oldest = this.#state.keys().next().value;
+      if (oldest !== undefined) this.#state.delete(oldest);
+    }
+    this.#state.set(key, value);
+  }
+
   setExpanded(key: string, expanded: boolean): KanbanNodeViewState {
     const next = Object.freeze({ ...this.get(key), expanded });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -81,14 +92,14 @@ export class KanbanBoardStateStore {
 
   setGroupBy(key: string, groupBy: KanbanGroupBy): KanbanNodeViewState {
     const next = Object.freeze({ ...this.get(key), groupBy });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
 
   setZoom(key: string, zoom: KanbanZoomLevel): KanbanNodeViewState {
     const next = Object.freeze({ ...this.get(key), zoom });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -690,13 +701,19 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
 
-  const buildDecorations = (state: EditorState): DecorationSet => {
+  interface KanbanFieldState {
+    readonly decorations: DecorationSet;
+    readonly replaceRanges: readonly Readonly<{ readonly from: number; readonly to: number }>[];
+  }
+
+  const buildDecorations = (state: EditorState): KanbanFieldState => {
     const journalDoc =
       state.field(docField, false)
-      ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
+      ?? parseJournalDocumentCached(deps.getActiveFilePath() ?? "", state.doc.toString());
     const path = journalDoc.path;
     const parents = [...extractKanbanParentNodes(journalDoc)].sort((a, b) => a.lineNumber - b.lineNumber);
     const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
+    const replaceRanges: Array<Readonly<{ readonly from: number; readonly to: number }>> = [];
     let coveredUntil = -1;
 
     for (const parentNode of parents) {
@@ -727,6 +744,7 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
       };
 
       const replaceRange = st.expanded ? computeKanbanChildReplaceRange(state, parentNode) : undefined;
+      if (replaceRange) replaceRanges.push(replaceRange);
       if (st.expanded && replaceRange && !selectionOverlapsRange(state, replaceRange.from, replaceRange.to)) {
         // Transform child outline lines in-place into the 4-column board with zero raw-line duplication;
         // moving the cursor or selection into those lines automatically restores the raw Markdown lines.
@@ -753,14 +771,17 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
     }
 
     widgets.sort((a, b) => a.from - b.from || a.to - b.to);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
+    return {
+      decorations: Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true),
+      replaceRanges,
+    };
   };
 
-  const decorationField = StateField.define<DecorationSet>({
+  const decorationField = StateField.define<KanbanFieldState>({
     create(state) {
       return buildDecorations(state);
     },
-    update(decorations, tr) {
+    update(prev, tr) {
       const shouldRefresh =
         tr.docChanged
         || tr.effects.some(
@@ -770,12 +791,22 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
             || effect.is(setJournalPathEffect),
         );
       if (shouldRefresh) return buildDecorations(tr.state);
-      if (tr.selection && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
-        return buildDecorations(tr.state);
+      if (
+        tr.selection
+        && prev.replaceRanges.length > 0
+        && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)
+      ) {
+        // Only rebuild decorations if cursor movement enters or exits an expanded Kanban replace range
+        for (let i = 0; i < prev.replaceRanges.length; i += 1) {
+          const r = prev.replaceRanges[i]!;
+          if (selectionOverlapsRange(tr.startState, r.from, r.to) !== selectionOverlapsRange(tr.state, r.from, r.to)) {
+            return buildDecorations(tr.state);
+          }
+        }
       }
-      return decorations;
+      return prev;
     },
-    provide: (field) => EditorView.decorations.from(field),
+    provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
   });
 
   const storeBridge = ViewPlugin.fromClass(
@@ -818,7 +849,7 @@ export function createFractalKanbanPostProcessor(
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
     if (!section) return;
-    const doc = parseJournalDocument(ctx.sourcePath, section.text);
+    const doc = parseJournalDocumentCached(ctx.sourcePath, section.text);
     const hasBounds = Number.isInteger(section.lineStart) && Number.isInteger(section.lineEnd);
     const parents = extractKanbanParentNodes(doc).filter(
       (node) => !hasBounds || (node.lineNumber >= section.lineStart && node.lineNumber <= section.lineEnd),

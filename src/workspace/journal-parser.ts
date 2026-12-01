@@ -1,5 +1,4 @@
 import {
-  indentationWidth,
   parseAnswerChild,
   parseMemoryBacklinkChild,
   parseMirrorEmbed,
@@ -122,13 +121,13 @@ function freezeTaskNode(node: MutableTaskNode): JournalTaskNode {
     ...(node.mention !== undefined ? { mention: node.mention } : {}),
     projectLinks: node.projectLinks,
     skillLinks: node.skillLinks,
-    timingBlocks: Object.freeze([...node.timingBlocks]),
-    sessionLinks: Object.freeze([...node.sessionLinks]),
-    rounds: Object.freeze([...node.rounds]),
-    questions: Object.freeze([...node.questions]),
-    answers: Object.freeze([...node.answers]),
-    memoryBacklinks: Object.freeze([...node.memoryBacklinks]),
-    mirrorRefs: Object.freeze([...node.mirrorRefs]),
+    timingBlocks: Object.freeze(node.timingBlocks),
+    sessionLinks: Object.freeze(node.sessionLinks),
+    rounds: Object.freeze(node.rounds),
+    questions: Object.freeze(node.questions),
+    answers: Object.freeze(node.answers),
+    memoryBacklinks: Object.freeze(node.memoryBacklinks),
+    mirrorRefs: Object.freeze(node.mirrorRefs),
     children,
     isAiLinked,
     ...(hasTokens ? { tokens: tokenSum } : {}),
@@ -136,9 +135,50 @@ function freezeTaskNode(node: MutableTaskNode): JournalTaskNode {
 }
 
 function extendStackEndLines(stack: readonly MutableTaskNode[], lineNumber: number): void {
-  for (const ancestor of stack) {
+  for (let i = 0; i < stack.length; i += 1) {
+    const ancestor = stack[i]!;
     if (lineNumber > ancestor.endLineNumber) ancestor.endLineNumber = lineNumber;
   }
+}
+
+interface JournalParseCacheEntry {
+  readonly path: string;
+  readonly markdown: string;
+  readonly doc: JournalDocument;
+}
+
+const MAX_JOURNAL_PARSE_CACHE_ENTRIES = 8;
+const journalParseCache: JournalParseCacheEntry[] = [];
+
+/**
+ * Clears the small in-memory LRU cache used by `parseJournalDocumentCached`.
+ */
+export function clearJournalParseCache(): void {
+  journalParseCache.length = 0;
+}
+
+/**
+ * Cached wrapper around `parseJournalDocument` (bounded 8-entry LRU keyed by exact `(path, markdown)`).
+ * Eliminates repeated O(doc) re-parses across Reading View post-processor sections, CM6 extensions,
+ * `ManualReplyWatcher`, and Dreaming distillation when identical note text is processed multiple times.
+ */
+export function parseJournalDocumentCached(path: string, markdown: string): JournalDocument {
+  for (let i = journalParseCache.length - 1; i >= 0; i -= 1) {
+    const entry = journalParseCache[i]!;
+    if (entry.path === path && entry.markdown === markdown) {
+      if (i !== journalParseCache.length - 1) {
+        journalParseCache.splice(i, 1);
+        journalParseCache.push(entry);
+      }
+      return entry.doc;
+    }
+  }
+  const doc = parseJournalDocument(path, markdown);
+  if (journalParseCache.length >= MAX_JOURNAL_PARSE_CACHE_ENTRIES) {
+    journalParseCache.shift();
+  }
+  journalParseCache.push({ path, markdown, doc });
+  return doc;
 }
 
 /**
@@ -171,90 +211,137 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
       }
       continue;
     }
-    const fenceOpen = matchFenceOpen(line);
-    if (fenceOpen) {
-      while (taskStack.length > 0 && taskStack[taskStack.length - 1]!.indent >= fenceOpen.indent) {
-        taskStack.pop();
-      }
-      const insideTask = taskStack.length > 0 && fenceOpen.indent > taskStack[taskStack.length - 1]!.indent;
-      if (insideTask) {
-        extendStackEndLines(taskStack, lineNumber);
-      } else {
-        taskStack.length = 0;
-      }
-      openFence = { char: fenceOpen.char, length: fenceOpen.length, insideTask };
-      continue;
-    }
 
-    if (line.trim() === "") {
+    // Fast single-pass scan for leading whitespace & indentation width (zero regex allocation per line)
+    let firstNonWs = 0;
+    let indent = 0;
+    const lineLen = line.length;
+    while (firstNonWs < lineLen) {
+      const code = line.charCodeAt(firstNonWs);
+      if (code === 32) {
+        indent += 1;
+        firstNonWs += 1;
+      } else if (code === 9) {
+        indent += 4 - (indent % 4);
+        firstNonWs += 1;
+      } else {
+        break;
+      }
+    }
+    if (firstNonWs === lineLen) {
       // Preserve loose-list hierarchy until the next non-empty line's indentation proves the list ended
       continue;
     }
 
-    const headingMatch = /^(#{1,6})[ \t]+(.+?)[ \t]*#*$/.exec(line);
-    if (headingMatch) {
-      taskStack.length = 0;
-      const previous = sections[sections.length - 1];
-      if (previous) previous.endLine = lineNumber - 1;
-      sections.push({
-        heading: headingMatch[2]!.trim(),
-        level: headingMatch[1]!.length,
-        startLine: lineNumber,
-        endLine: lines.length - 1,
-      });
-      continue;
+    const firstCode = line.charCodeAt(firstNonWs);
+    if (firstCode === 96 /* ` */ || firstCode === 126 /* ~ */) {
+      const fenceOpen = matchFenceOpen(line);
+      if (fenceOpen) {
+        while (taskStack.length > 0 && taskStack[taskStack.length - 1]!.indent >= fenceOpen.indent) {
+          taskStack.pop();
+        }
+        const insideTask = taskStack.length > 0 && fenceOpen.indent > taskStack[taskStack.length - 1]!.indent;
+        if (insideTask) {
+          extendStackEndLines(taskStack, lineNumber);
+        } else {
+          taskStack.length = 0;
+        }
+        openFence = { char: fenceOpen.char, length: fenceOpen.length, insideTask };
+        continue;
+      }
     }
 
-    const leadingWs = /^([ \t]*)/.exec(line)![1]!;
-    const indent = indentationWidth(leadingWs);
+    if (firstNonWs === 0 && firstCode === 35 /* # */) {
+      const headingMatch = /^(#{1,6})[ \t]+(.+?)[ \t]*#*$/.exec(line);
+      if (headingMatch) {
+        taskStack.length = 0;
+        const previous = sections[sections.length - 1];
+        if (previous) previous.endLine = lineNumber - 1;
+        sections.push({
+          heading: headingMatch[2]!.trim(),
+          level: headingMatch[1]!.length,
+          startLine: lineNumber,
+          endLine: lines.length - 1,
+        });
+        continue;
+      }
+    }
 
     while (taskStack.length > 0 && taskStack[taskStack.length - 1]!.indent >= indent) {
       taskStack.pop();
     }
 
     const parent = taskStack[taskStack.length - 1];
+    const isListBullet =
+      (firstCode === 45 /* - */ || firstCode === 43 /* + */ || firstCode === 42 /* * */)
+      && firstNonWs + 1 < lineLen
+      && (line.charCodeAt(firstNonWs + 1) === 32 || line.charCodeAt(firstNonWs + 1) === 9);
+
+    if (!isListBullet) {
+      if (parent && indent > parent.indent) {
+        extendStackEndLines(taskStack, lineNumber);
+      } else {
+        taskStack.length = 0;
+      }
+      continue;
+    }
+
     if (parent) {
-      const timing = parseTimingChild(line, lineNumber);
-      if (timing) {
-        parent.timingBlocks.push(timing);
-        extendStackEndLines(taskStack, lineNumber);
-        continue;
+      // Skip whitespace after the bullet and dispatch directly by leading glyph instead of running 7 regexes
+      let bodyStart = firstNonWs + 1;
+      while (bodyStart < lineLen && (line.charCodeAt(bodyStart) === 32 || line.charCodeAt(bodyStart) === 9)) {
+        bodyStart += 1;
       }
-      const sessionLink = parseSessionLinkChild(line, lineNumber);
-      if (sessionLink) {
-        parent.sessionLinks.push(sessionLink);
-        extendStackEndLines(taskStack, lineNumber);
-        continue;
-      }
-      const round = parseStructuredRoundChild(line, lineNumber);
-      if (round) {
-        parent.rounds.push(round);
-        extendStackEndLines(taskStack, lineNumber);
-        continue;
-      }
-      const question = parseQuestionChild(line, lineNumber);
-      if (question) {
-        parent.questions.push(question);
-        extendStackEndLines(taskStack, lineNumber);
-        continue;
-      }
-      const answer = parseAnswerChild(line, lineNumber);
-      if (answer) {
-        parent.answers.push(answer);
-        extendStackEndLines(taskStack, lineNumber);
-        continue;
-      }
-      const memoryBacklink = parseMemoryBacklinkChild(line, lineNumber);
-      if (memoryBacklink) {
-        parent.memoryBacklinks.push(memoryBacklink);
-        extendStackEndLines(taskStack, lineNumber);
-        continue;
-      }
-      const mirrorRef = parseMirrorEmbed(line, lineNumber);
-      if (mirrorRef) {
-        parent.mirrorRefs.push(mirrorRef);
-        extendStackEndLines(taskStack, lineNumber);
-        continue;
+      const bodyCode = bodyStart < lineLen ? line.charCodeAt(bodyStart) : 0;
+      if (bodyCode === 0x23f1 /* ⏱ */) {
+        const timing = parseTimingChild(line, lineNumber);
+        if (timing) {
+          parent.timingBlocks.push(timing);
+          extendStackEndLines(taskStack, lineNumber);
+          continue;
+        }
+      } else if (bodyCode === 0xd83d /* high surrogate: 🔗 */) {
+        const sessionLink = parseSessionLinkChild(line, lineNumber);
+        if (sessionLink) {
+          parent.sessionLinks.push(sessionLink);
+          extendStackEndLines(taskStack, lineNumber);
+          continue;
+        }
+      } else if ((bodyCode >= 0x2460 && bodyCode <= 0x2473) || bodyCode === 35 /* # */) {
+        const round = parseStructuredRoundChild(line, lineNumber);
+        if (round) {
+          parent.rounds.push(round);
+          extendStackEndLines(taskStack, lineNumber);
+          continue;
+        }
+      } else if (bodyCode === 0x2753 /* ❓ */) {
+        const question = parseQuestionChild(line, lineNumber);
+        if (question) {
+          parent.questions.push(question);
+          extendStackEndLines(taskStack, lineNumber);
+          continue;
+        }
+      } else if (bodyCode === 0x270d /* ✍ */) {
+        const answer = parseAnswerChild(line, lineNumber);
+        if (answer) {
+          parent.answers.push(answer);
+          extendStackEndLines(taskStack, lineNumber);
+          continue;
+        }
+      } else if (bodyCode === 0x2b06 /* ⬆ */) {
+        const memoryBacklink = parseMemoryBacklinkChild(line, lineNumber);
+        if (memoryBacklink) {
+          parent.memoryBacklinks.push(memoryBacklink);
+          extendStackEndLines(taskStack, lineNumber);
+          continue;
+        }
+      } else if (bodyCode === 33 /* ! */) {
+        const mirrorRef = parseMirrorEmbed(line, lineNumber);
+        if (mirrorRef) {
+          parent.mirrorRefs.push(mirrorRef);
+          extendStackEndLines(taskStack, lineNumber);
+          continue;
+        }
       }
     }
 

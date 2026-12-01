@@ -1,7 +1,7 @@
 import { mergeTimeIntervals, sumUnionMinutes, type TimeRangeInterval } from "../../../core/metrics";
 import { redactText } from "../../../core/redactor";
 import type { AgentProviderId, SessionStatus, TokenUsage } from "../../../core/v2-types";
-import type { LocalHostPort } from "../../host/host-port";
+import type { HostFileStat, LocalHostPort } from "../../host/host-port";
 import type {
   AgentCollector,
   CollectedRound,
@@ -11,10 +11,69 @@ import type {
   CollectorScanResult,
   ProviderCatalogEntry,
 } from "../collector-types";
-import { readAllJsonlRecordsIncremental } from "../jsonl-cursor";
+import {
+  IncrementalJsonlCursorStore,
+  scanJsonlIncremental,
+} from "../jsonl-cursor";
 import { readSqliteRowsSafe, type SqliteCandidateQuery } from "../sqlite-reader";
 
 const MAX_TOOL_SUMMARY_CHARS = 240;
+const MAX_TOOL_REDACT_INPUT_CHARS = 1_024;
+const MAX_RETAINED_PROMPT_CHARS = 512;
+const MAX_RETAINED_REPLY_CHARS = 2_048;
+const MAX_RETAINED_REPLIES_PER_SESSION = 12;
+
+/**
+ * Copies a bounded substring into an independent flat JS string so V8 `SlicedString`
+ * descriptors cannot pin multi-megabyte JSONL transcript chunks or tool outputs in heap.
+ */
+function detachSlicedString(str: string): string {
+  const len = str.length;
+  if (len === 0) return "";
+  if (len <= 4_096) {
+    const codes = new Array<number>(len);
+    for (let i = 0; i < len; i += 1) codes[i] = str.charCodeAt(i);
+    return String.fromCharCode(...codes);
+  }
+  let out = "";
+  const chunk = new Array<number>(4_096);
+  for (let offset = 0; offset < len; offset += 4_096) {
+    const end = Math.min(len, offset + 4_096);
+    const size = end - offset;
+    chunk.length = size;
+    for (let i = 0; i < size; i += 1) chunk[i] = str.charCodeAt(offset + i);
+    out += String.fromCharCode(...chunk);
+  }
+  return out;
+}
+
+function redactAndBoundSummary(raw: string): string {
+  // Slice multi-MB payloads before running 14 redaction regexes, keeping a generous window
+  // so secrets overlapping the 240-char boundary (JWTs, PEM headers, Bearer tokens) are always redacted.
+  const limit = raw.includes("BEGIN") ? 2_048 : MAX_TOOL_REDACT_INPUT_CHARS;
+  const candidate = raw.length > limit ? raw.slice(0, limit) : raw;
+  const bounded = redactText(candidate).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+  return raw.length >= 1_024 ? detachSlicedString(bounded) : bounded;
+}
+
+function stringifyBoundedObjectPreview(rec: Readonly<Record<string, unknown>>): string | undefined {
+  const keys = Object.keys(rec);
+  if (keys.length === 0) return undefined;
+  const preview: Record<string, unknown> = {};
+  const maxKeys = Math.min(keys.length, 8);
+  for (let i = 0; i < maxKeys; i += 1) {
+    const key = keys[i]!;
+    const val = rec[key];
+    if (typeof val === "string" && val.length > 320) {
+      preview[key] = val.slice(0, 320);
+    } else if (val && typeof val === "object") {
+      preview[key] = Array.isArray(val) ? `[Array(${val.length})]` : "{...}";
+    } else {
+      preview[key] = val;
+    }
+  }
+  return JSON.stringify(preview);
+}
 
 /**
  * Extracts a bounded, secret-redacted command/path summary from a tool call's
@@ -31,10 +90,10 @@ export function summarizeToolInput(input: unknown): string | undefined {
       try {
         normalized = JSON.parse(trimmed) as unknown;
       } catch {
-        return redactText(trimmed).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+        return redactAndBoundSummary(trimmed);
       }
     } else {
-      return redactText(trimmed).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+      return redactAndBoundSummary(trimmed);
     }
   }
 
@@ -42,7 +101,7 @@ export function summarizeToolInput(input: unknown): string | undefined {
   if (!rec) {
     const fallback = typeof normalized === "string" ? normalized : JSON.stringify(normalized);
     if (!fallback) return undefined;
-    return redactText(fallback).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+    return redactAndBoundSummary(fallback);
   }
 
   const commandField =
@@ -51,7 +110,7 @@ export function summarizeToolInput(input: unknown): string | undefined {
     ?? asString(rec.script)
     ?? asString(rec.code);
   if (commandField) {
-    return redactText(commandField).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+    return redactAndBoundSummary(commandField);
   }
 
   const pathKeys = [
@@ -76,9 +135,57 @@ export function summarizeToolInput(input: unknown): string | undefined {
     const val = asString(rec[key]);
     if (val && !parts.includes(val)) parts.push(val);
   }
-  const raw = parts.length > 0 ? parts.join(" ") : JSON.stringify(rec);
+  const raw = parts.length > 0 ? parts.join(" ") : stringifyBoundedObjectPreview(rec);
   if (!raw || raw === "{}") return undefined;
-  return redactText(raw).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS);
+  return redactAndBoundSummary(raw);
+}
+
+/**
+ * Bounded concurrent async map preserving input order.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
+export interface SqliteFileStamp {
+  readonly stat: HostFileStat;
+  readonly stamp: string;
+  readonly effectiveMtimeMs: number;
+}
+
+/**
+ * Computes a combined change stamp for a SQLite DB + its optional `-wal` sidecar
+ * so cached SQLite query results invalidate immediately on WAL writes.
+ */
+export async function statSqliteFileStamp(
+  host: LocalHostPort,
+  dbPath: string,
+): Promise<SqliteFileStamp | undefined> {
+  const [mainStat, walStat] = await Promise.all([
+    host.stat(dbPath),
+    host.stat(`${dbPath}-wal`),
+  ]);
+  if (!mainStat?.isFile) return undefined;
+  const effectiveMtimeMs = Math.max(mainStat.mtimeMs, walStat?.mtimeMs ?? 0);
+  const stamp = `${mainStat.mtimeMs}:${mainStat.sizeBytes}:${walStat?.mtimeMs ?? 0}:${walStat?.sizeBytes ?? 0}`;
+  return { stat: mainStat, stamp, effectiveMtimeMs };
 }
 
 const RUNNING_THRESHOLD_MS = 3 * 60_000;
@@ -251,9 +358,24 @@ export function sanitizeSessionTitle(raw: string): string {
 }
 
 export function summarizeText(raw: string, maxChars = 72): string {
-  const oneLine = raw.replace(/\s+/g, " ").trim();
-  if (oneLine.length <= maxChars) return oneLine;
-  return `${oneLine.slice(0, Math.max(1, maxChars - 1))}…`;
+  const maxPrefix = Math.max(maxChars * 8, 512);
+  const candidate = raw.length > maxPrefix ? raw.slice(0, maxPrefix) : raw;
+  const oneLine = candidate.replace(/\s+/g, " ").trim();
+  let result: string;
+  if (oneLine.length <= maxChars) {
+    if (raw.length <= maxPrefix) {
+      result = oneLine;
+    } else {
+      const fullOneLine = raw.replace(/\s+/g, " ").trim();
+      result =
+        fullOneLine.length <= maxChars
+          ? fullOneLine
+          : `${fullOneLine.slice(0, Math.max(1, maxChars - 1))}…`;
+    }
+  } else {
+    result = `${oneLine.slice(0, Math.max(1, maxChars - 1))}…`;
+  }
+  return raw.length >= 512 ? detachSlicedString(result) : result;
 }
 
 export function projectNameFromPath(workspacePath?: string): string | undefined {
@@ -459,6 +581,589 @@ export function sumTokenUsages(usages: readonly TokenUsage[]): TokenUsage {
   });
 }
 
+interface MutableRawInterval {
+  startMs: number;
+  endMs: number;
+}
+
+function addEventTimestamp(
+  intervals: MutableRawInterval[],
+  ts: number,
+  maxIdleGapMs = MAX_ACTIVE_IDLE_GAP_MS,
+): void {
+  if (!Number.isFinite(ts) || ts <= 0) return;
+  const len = intervals.length;
+  if (len === 0) {
+    intervals.push({ startMs: ts, endMs: ts });
+    return;
+  }
+  const last = intervals[len - 1]!;
+  if (ts >= last.endMs) {
+    if (ts - last.endMs <= maxIdleGapMs) {
+      last.endMs = ts;
+    } else {
+      intervals.push({ startMs: ts, endMs: ts });
+    }
+    return;
+  }
+  let idx = len - 1;
+  while (idx > 0 && intervals[idx - 1]!.startMs > ts) {
+    idx -= 1;
+  }
+  if (intervals[idx]!.startMs <= ts && ts <= intervals[idx]!.endMs) {
+    return;
+  }
+  intervals.splice(idx, 0, { startMs: ts, endMs: ts });
+  let cur = Math.max(0, idx - 1);
+  while (cur + 1 < intervals.length) {
+    const a = intervals[cur]!;
+    const b = intervals[cur + 1]!;
+    if (b.startMs - a.endMs <= maxIdleGapMs) {
+      if (b.endMs > a.endMs) a.endMs = b.endMs;
+      intervals.splice(cur + 1, 1);
+    } else {
+      cur += 1;
+    }
+  }
+}
+
+export interface TranscriptMetadataOverrides {
+  readonly title?: string;
+  readonly workspacePath?: string;
+  readonly parentSessionId?: string;
+  readonly defaultRawStatus?: unknown;
+}
+
+/**
+ * Compact incremental folding state for JSONL transcripts.
+ * Keeps O(rounds + toolCalls + bursts) memory instead of retaining raw multi-MB JSONL records.
+ */
+export interface TranscriptSessionAccumulator {
+  readonly provider: AgentProviderId;
+  readonly filePath: string;
+  readonly fallbackSessionId: string;
+  readonly isContainerAggregator: boolean;
+  recordCount: number;
+  sessionId: string;
+  nativeSessionId?: string;
+  sessionUuid?: string;
+  parentSessionId?: string;
+  title?: string;
+  firstPrompt?: string;
+  workspacePath?: string;
+  model?: string;
+  rawStatus: unknown;
+  hasPendingQuestion: boolean;
+  startedAtEpochMs: number;
+  lastActiveAtEpochMs: number;
+  // Running sums for per-turn token usages
+  usageCount: number;
+  hasIn: boolean;
+  sumIn: number;
+  hasOut: boolean;
+  sumOut: number;
+  hasCacheRead: boolean;
+  sumCacheRead: number;
+  hasCacheWrite: boolean;
+  sumCacheWrite: number;
+  sumTotal: number;
+  // Running maxes for cumulative token usages
+  cumCount: number;
+  maxIn?: number;
+  maxOut?: number;
+  maxCacheRead?: number;
+  maxCacheWrite?: number;
+  maxTotal?: number;
+  readonly rawIntervals: MutableRawInterval[];
+  readonly allToolCalls: CollectedToolCall[];
+  readonly rounds: CollectedRound[];
+  currentPrompt: string | undefined;
+  currentRoundStart: number | undefined;
+  currentRoundTools: CollectedToolCall[];
+}
+
+export function createTranscriptAccumulator(
+  provider: AgentProviderId,
+  filePath: string,
+  fallbackSessionId: string,
+  isContainerAggregator = false,
+): TranscriptSessionAccumulator {
+  return {
+    provider,
+    filePath,
+    fallbackSessionId,
+    isContainerAggregator,
+    recordCount: 0,
+    sessionId: fallbackSessionId,
+    rawStatus: undefined,
+    hasPendingQuestion: false,
+    startedAtEpochMs: Number.POSITIVE_INFINITY,
+    lastActiveAtEpochMs: 0,
+    usageCount: 0,
+    hasIn: false,
+    sumIn: 0,
+    hasOut: false,
+    sumOut: 0,
+    hasCacheRead: false,
+    sumCacheRead: 0,
+    hasCacheWrite: false,
+    sumCacheWrite: 0,
+    sumTotal: 0,
+    cumCount: 0,
+    rawIntervals: [],
+    allToolCalls: [],
+    rounds: [],
+    currentPrompt: undefined,
+    currentRoundStart: undefined,
+    currentRoundTools: [],
+  };
+}
+
+export function foldTranscriptRecords(
+  acc: TranscriptSessionAccumulator,
+  records: readonly Readonly<Record<string, unknown>>[],
+): void {
+  for (const record of records) {
+    acc.recordCount += 1;
+
+    const sid = asString(record.sessionId) ?? asString(record.session_id) ?? asString(record.id);
+    if (sid && acc.sessionId === acc.fallbackSessionId) acc.sessionId = sid;
+
+    const nativeId = asString(record.nativeSessionId) ?? asString(record.native_session_id);
+    if (nativeId && !acc.nativeSessionId) acc.nativeSessionId = nativeId;
+
+    const uuid = asString(record.sessionUuid) ?? asString(record.session_uuid) ?? asString(record.uuid);
+    if (uuid && !acc.sessionUuid) acc.sessionUuid = uuid;
+
+    const parent =
+      asString(record.parentSessionId)
+      ?? asString(record.parent_session_id)
+      ?? asString(record.parentUuid);
+    if (parent && !acc.parentSessionId && parent !== acc.sessionId) acc.parentSessionId = parent;
+
+    const recTitle = asString(record.title) ?? asString(record.summary) ?? asString(record.sessionTitle);
+    if (recTitle && !acc.title) acc.title = recTitle;
+
+    const cwd = normalizeLocalWorkspacePath(
+      asString(record.cwd)
+      ?? asString(record.workspacePath)
+      ?? asString(record.workspace)
+      ?? asString(record.projectPath),
+    );
+    if (cwd && !acc.workspacePath) acc.workspacePath = cwd;
+
+    const msgObj = asRecord(record.message);
+    const recModel = asString(record.model) ?? asString(msgObj?.model);
+    if (recModel) acc.model = recModel;
+
+    if (record.status !== undefined) acc.rawStatus = record.status;
+    if (
+      record.needsApproval === true
+      || record.waitingForUser === true
+      || record.type === "permission_request"
+      || record.type === "approval_required"
+    ) {
+      acc.hasPendingQuestion = true;
+    }
+
+    const ts =
+      asEpochMs(record.timestamp)
+      ?? asEpochMs(record.createdAt)
+      ?? asEpochMs(record.created_at)
+      ?? asEpochMs(record.time)
+      ?? asEpochMs(record.ts);
+    if (ts !== undefined) {
+      addEventTimestamp(acc.rawIntervals, ts);
+      if (ts < acc.startedAtEpochMs) acc.startedAtEpochMs = ts;
+      if (ts > acc.lastActiveAtEpochMs) acc.lastActiveAtEpochMs = ts;
+    }
+
+    const cumulativeObj = asRecord(record.cumulativeUsage);
+    const usage: TokenUsage = cumulativeObj
+      ? Object.freeze({})
+      : extractTokenUsageFromRecord(record);
+    if (cumulativeObj) {
+      const cumUsage = extractTokenUsageFromRecord({ usage: cumulativeObj });
+      if (cumUsage.totalTokens !== undefined) {
+        acc.cumCount += 1;
+        if (cumUsage.inputTokens !== undefined) {
+          acc.maxIn = acc.maxIn === undefined ? cumUsage.inputTokens : Math.max(acc.maxIn, cumUsage.inputTokens);
+        }
+        if (cumUsage.outputTokens !== undefined) {
+          acc.maxOut = acc.maxOut === undefined ? cumUsage.outputTokens : Math.max(acc.maxOut, cumUsage.outputTokens);
+        }
+        if (cumUsage.cacheReadTokens !== undefined) {
+          acc.maxCacheRead =
+            acc.maxCacheRead === undefined
+              ? cumUsage.cacheReadTokens
+              : Math.max(acc.maxCacheRead, cumUsage.cacheReadTokens);
+        }
+        if (cumUsage.cacheWriteTokens !== undefined) {
+          acc.maxCacheWrite =
+            acc.maxCacheWrite === undefined
+              ? cumUsage.cacheWriteTokens
+              : Math.max(acc.maxCacheWrite, cumUsage.cacheWriteTokens);
+        }
+        acc.maxTotal = acc.maxTotal === undefined ? cumUsage.totalTokens : Math.max(acc.maxTotal, cumUsage.totalTokens);
+      }
+    } else if (usage.totalTokens !== undefined) {
+      acc.usageCount += 1;
+      if (usage.inputTokens !== undefined) {
+        acc.hasIn = true;
+        acc.sumIn += usage.inputTokens;
+      }
+      if (usage.outputTokens !== undefined) {
+        acc.hasOut = true;
+        acc.sumOut += usage.outputTokens;
+      }
+      if (usage.cacheReadTokens !== undefined) {
+        acc.hasCacheRead = true;
+        acc.sumCacheRead += usage.cacheReadTokens;
+      }
+      if (usage.cacheWriteTokens !== undefined) {
+        acc.hasCacheWrite = true;
+        acc.sumCacheWrite += usage.cacheWriteTokens;
+      }
+      acc.sumTotal += usage.totalTokens;
+    }
+
+    // Extract tool calls
+    const toolName = asString(record.tool) ?? asString(record.toolName) ?? asString(record.tool_name);
+    if (toolName) {
+      const explicitSummary = asString(record.toolSummary);
+      const summary = explicitSummary
+        ? redactAndBoundSummary(explicitSummary)
+        : summarizeToolInput(record.toolInput ?? record.arguments ?? record.input);
+      const tc: CollectedToolCall = Object.freeze({
+        name: toolName,
+        ...(summary ? { summary } : {}),
+        ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
+        ...(record.isError === true || record.failed === true ? { failed: true } : {}),
+      });
+      acc.allToolCalls.push(tc);
+      acc.currentRoundTools.push(tc);
+    }
+    if (Array.isArray(record.tool_calls)) {
+      for (const rawTc of record.tool_calls) {
+        const tcRec = asRecord(rawTc);
+        const tcName = asString(tcRec?.name) ?? asString(asRecord(tcRec?.function)?.name);
+        if (!tcName) continue;
+        const summary = summarizeToolInput(
+          tcRec?.args ?? tcRec?.arguments ?? tcRec?.input ?? asRecord(tcRec?.function)?.arguments,
+        );
+        const tc: CollectedToolCall = Object.freeze({
+          name: tcName,
+          ...(summary ? { summary } : {}),
+          ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
+        });
+        acc.allToolCalls.push(tc);
+        acc.currentRoundTools.push(tc);
+      }
+    }
+    if (Array.isArray(msgObj?.content)) {
+      for (const block of msgObj.content) {
+        const b = asRecord(block);
+        if (b?.type === "tool_use" && asString(b.name)) {
+          const summary = summarizeToolInput(b.input);
+          const tc: CollectedToolCall = Object.freeze({
+            name: asString(b.name)!,
+            ...(summary ? { summary } : {}),
+            ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
+          });
+          acc.allToolCalls.push(tc);
+          acc.currentRoundTools.push(tc);
+        }
+      }
+    }
+
+    const role = (asString(record.role) ?? asString(msgObj?.role) ?? asString(record.type) ?? "").toLowerCase();
+    const text = extractTextContent(msgObj?.content ?? record.content ?? record.text ?? record.prompt ?? record.output);
+
+    if (role === "user" || role === "human" || role === "prompt") {
+      if (text) {
+        const rawCleanPrompt = sanitizeSessionTitle(text) || text;
+        const cleanPrompt =
+          rawCleanPrompt.length > MAX_RETAINED_PROMPT_CHARS
+            ? detachSlicedString(rawCleanPrompt.slice(0, MAX_RETAINED_PROMPT_CHARS))
+            : text.length >= 1_024
+              ? detachSlicedString(rawCleanPrompt)
+              : rawCleanPrompt;
+        if (!acc.firstPrompt) acc.firstPrompt = cleanPrompt;
+        if (acc.currentPrompt) {
+          acc.rounds.push(
+            Object.freeze({
+              roundNumber: acc.rounds.length + 1,
+              userPrompt: acc.currentPrompt,
+              taskSummary: summarizeText(acc.currentPrompt, 48),
+              conclusion: "",
+              ...(acc.currentRoundStart !== undefined ? { startedAtEpochMs: acc.currentRoundStart } : {}),
+              ...(ts !== undefined ? { endedAtEpochMs: ts } : {}),
+              toolCalls: Object.freeze(acc.currentRoundTools),
+            }),
+          );
+        }
+        acc.currentPrompt = cleanPrompt;
+        acc.currentRoundStart = ts;
+        acc.currentRoundTools = [];
+      }
+    } else if (role === "assistant" || role === "model" || role === "response") {
+      if (text || usage.totalTokens !== undefined) {
+        const promptForRound = acc.currentPrompt ?? acc.firstPrompt ?? acc.title ?? "";
+        const boundedReply =
+          text && text.length > MAX_RETAINED_REPLY_CHARS
+            ? detachSlicedString(text.slice(0, MAX_RETAINED_REPLY_CHARS))
+            : text;
+        acc.rounds.push(
+          Object.freeze({
+            roundNumber: acc.rounds.length + 1,
+            userPrompt: promptForRound,
+            taskSummary: summarizeText(sanitizeSessionTitle(promptForRound) || "Agent turn", 48),
+            conclusion: summarizeText(text || "Completed step", 96),
+            ...(boundedReply ? { assistantReply: boundedReply } : {}),
+            ...(acc.currentRoundStart !== undefined ? { startedAtEpochMs: acc.currentRoundStart } : {}),
+            ...(ts !== undefined ? { endedAtEpochMs: ts } : {}),
+            ...(usage.totalTokens !== undefined ? { tokens: usage.totalTokens } : {}),
+            toolCalls: Object.freeze(acc.currentRoundTools),
+          }),
+        );
+        // Release full reply text on older historical rounds beyond the recent window so long sessions stay compact
+        if (acc.rounds.length > MAX_RETAINED_REPLIES_PER_SESSION) {
+          const trimIdx = acc.rounds.length - MAX_RETAINED_REPLIES_PER_SESSION - 1;
+          const oldRound = acc.rounds[trimIdx];
+          if (oldRound?.assistantReply) {
+            const { assistantReply: _dropped, ...compactRound } = oldRound;
+            acc.rounds[trimIdx] = Object.freeze(compactRound);
+          }
+        }
+        acc.currentPrompt = undefined;
+        acc.currentRoundStart = undefined;
+        acc.currentRoundTools = [];
+      }
+    }
+  }
+}
+
+export function finalizeTranscriptAccumulator(
+  acc: TranscriptSessionAccumulator,
+  fileMtimeMs: number,
+  nowEpochMs: number,
+  overrides?: TranscriptMetadataOverrides,
+): CollectedSession | undefined {
+  if (acc.recordCount === 0 && !overrides) return undefined;
+
+  const startedAtEpochMs = Number.isFinite(acc.startedAtEpochMs) ? acc.startedAtEpochMs : fileMtimeMs;
+  const lastActiveAtEpochMs =
+    acc.lastActiveAtEpochMs > 0 ? acc.lastActiveAtEpochMs : Math.max(startedAtEpochMs, fileMtimeMs);
+
+  const rounds: readonly CollectedRound[] = acc.currentPrompt
+    ? Object.freeze([
+        ...acc.rounds,
+        Object.freeze({
+          roundNumber: acc.rounds.length + 1,
+          userPrompt: acc.currentPrompt,
+          taskSummary: summarizeText(acc.currentPrompt, 48),
+          conclusion: "",
+          ...(acc.currentRoundStart !== undefined ? { startedAtEpochMs: acc.currentRoundStart } : {}),
+          ...(acc.lastActiveAtEpochMs > 0 ? { endedAtEpochMs: acc.lastActiveAtEpochMs } : {}),
+          toolCalls: Object.freeze(acc.currentRoundTools.slice()),
+        }),
+      ])
+    : Object.freeze(acc.rounds.slice());
+
+  const intervals: readonly TimeRangeInterval[] =
+    acc.rawIntervals.length > 0
+      ? mergeTimeIntervals(
+          acc.rawIntervals.map((iv) =>
+            Object.freeze({
+              startMs: iv.startMs,
+              endMs: Math.max(iv.startMs + MIN_BURST_MS, iv.endMs),
+            }),
+          ),
+        )
+      : clusterActiveIntervals([startedAtEpochMs, lastActiveAtEpochMs]);
+
+  const activeMinutes = Math.max(1, sumUnionMinutes(intervals));
+  const effectiveTitleRaw = overrides?.title ?? acc.title;
+  const cleanTitle = effectiveTitleRaw ? sanitizeSessionTitle(effectiveTitleRaw) : "";
+  const resolvedTitle = cleanTitle || (acc.firstPrompt ? summarizeText(acc.firstPrompt, 56) : acc.sessionId);
+  const workspacePath = overrides?.workspacePath ?? acc.workspacePath;
+  const projectName = projectNameFromPath(workspacePath);
+  const parentSessionId =
+    (overrides?.parentSessionId && overrides.parentSessionId !== acc.sessionId
+      ? overrides.parentSessionId
+      : undefined)
+    ?? acc.parentSessionId;
+  const effectiveRawStatus = acc.rawStatus !== undefined ? acc.rawStatus : overrides?.defaultRawStatus;
+  const status = normalizeSessionStatus(
+    effectiveRawStatus,
+    lastActiveAtEpochMs,
+    nowEpochMs,
+    acc.hasPendingQuestion,
+  );
+
+  const finalUsage: TokenUsage =
+    acc.usageCount > 0
+      ? Object.freeze({
+          ...(acc.hasIn ? { inputTokens: acc.sumIn } : {}),
+          ...(acc.hasOut ? { outputTokens: acc.sumOut } : {}),
+          ...(acc.hasCacheRead ? { cacheReadTokens: acc.sumCacheRead } : {}),
+          ...(acc.hasCacheWrite ? { cacheWriteTokens: acc.sumCacheWrite } : {}),
+          totalTokens: acc.sumTotal,
+        })
+      : acc.cumCount > 0
+        ? Object.freeze({
+            ...(acc.maxIn !== undefined ? { inputTokens: acc.maxIn } : {}),
+            ...(acc.maxOut !== undefined ? { outputTokens: acc.maxOut } : {}),
+            ...(acc.maxCacheRead !== undefined ? { cacheReadTokens: acc.maxCacheRead } : {}),
+            ...(acc.maxCacheWrite !== undefined ? { cacheWriteTokens: acc.maxCacheWrite } : {}),
+            ...(acc.maxTotal !== undefined ? { totalTokens: acc.maxTotal } : {}),
+          })
+        : Object.freeze({});
+
+  return Object.freeze({
+    sessionId: acc.sessionId,
+    provider: acc.provider,
+    ...(acc.nativeSessionId ? { nativeSessionId: acc.nativeSessionId } : {}),
+    ...(acc.sessionUuid ? { sessionUuid: acc.sessionUuid } : {}),
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(acc.isContainerAggregator ? { isContainerAggregator: true } : {}),
+    title: resolvedTitle,
+    ...(acc.firstPrompt ? { firstPrompt: acc.firstPrompt } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(workspacePath ? { workspacePath } : {}),
+    ...(acc.model ? { model: acc.model } : {}),
+    status,
+    startedAtEpochMs,
+    lastActiveAtEpochMs,
+    activeMinutes,
+    ...(intervals.length > 0 ? { intervals } : {}),
+    usage: finalUsage,
+    rounds,
+    toolCalls: Object.freeze(acc.allToolCalls.slice()),
+    sourcePath: acc.filePath,
+  });
+}
+
+/**
+ * Updates only `session.status` on a cached session when time advances past the running window,
+ * returning the identical frozen reference with zero allocation when unchanged.
+ */
+export function refreshSessionStatusForNow(
+  session: CollectedSession,
+  nowEpochMs: number,
+  rawStatus?: unknown,
+  hasPendingQuestion = false,
+): CollectedSession {
+  const effectiveRawStatus = rawStatus !== undefined ? rawStatus : session.status;
+  const nextStatus = normalizeSessionStatus(
+    effectiveRawStatus,
+    session.lastActiveAtEpochMs,
+    nowEpochMs,
+    hasPendingQuestion,
+  );
+  if (nextStatus === session.status) return session;
+  return Object.freeze({ ...session, status: nextStatus });
+}
+
+export interface ScanJsonlSessionSpec {
+  readonly provider: AgentProviderId;
+  readonly fallbackSessionId: string;
+  readonly isContainerAggregator?: boolean;
+  readonly normalizeRecords?: (
+    records: readonly Readonly<Record<string, unknown>>[],
+  ) => readonly Readonly<Record<string, unknown>>[];
+  readonly auxStamp?: string;
+  readonly resolveOverrides?: () => Promise<TranscriptMetadataOverrides | undefined> | TranscriptMetadataOverrides | undefined;
+}
+
+/**
+ * Incrementally scans a JSONL transcript file into a cached `CollectedSession`:
+ * - Unchanged `(mtimeMs, sizeBytes, auxStamp)` -> O(1) cache hit with ZERO disk read / JSON.parse.
+ * - Appended lines -> reads ONLY new bytes, normalizes ONLY delta lines, folds into compact
+ *   `TranscriptSessionAccumulator`, and lets raw JSONL objects be GC'd immediately.
+ */
+export async function scanJsonlSessionIncremental(
+  host: LocalHostPort,
+  filePath: string,
+  stat: HostFileStat,
+  options: CollectorScanOptions,
+  spec: ScanJsonlSessionSpec,
+): Promise<CollectedSession | undefined> {
+  const store = options.cursorStore instanceof IncrementalJsonlCursorStore ? options.cursorStore : undefined;
+  const cached = store?.getSessionEntry(filePath);
+  const auxMatches = cached !== undefined && cached.auxStamp === spec.auxStamp;
+
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.sizeBytes === stat.sizeBytes && auxMatches) {
+    if (!cached.session) return undefined;
+    const refreshed = refreshSessionStatusForNow(
+      cached.session,
+      options.nowEpochMs,
+      cached.rawStatus,
+      cached.hasPendingQuestion,
+    );
+    if (refreshed !== cached.session) {
+      store!.setSessionEntry(filePath, { ...cached, session: refreshed });
+    }
+    return refreshed;
+  }
+
+  if (store) {
+    const scanRes = await scanJsonlIncremental(host, filePath, store, {
+      stat,
+      retainRawRecords: false,
+    });
+    const prevAcc =
+      !scanRes.truncated && cached?.accumulator
+        ? (cached.accumulator as TranscriptSessionAccumulator)
+        : undefined;
+    const acc =
+      prevAcc
+      ?? createTranscriptAccumulator(
+        spec.provider,
+        filePath,
+        spec.fallbackSessionId,
+        spec.isContainerAggregator ?? false,
+      );
+
+    if (scanRes.records.length > 0) {
+      const normalized = spec.normalizeRecords ? spec.normalizeRecords(scanRes.records) : scanRes.records;
+      foldTranscriptRecords(acc, normalized);
+    }
+
+    const overrides = spec.resolveOverrides ? await spec.resolveOverrides() : undefined;
+    const effectiveMtimeMs = scanRes.cursor?.mtimeMs ?? stat.mtimeMs;
+    const effectiveSizeBytes = scanRes.cursor?.sizeBytes ?? stat.sizeBytes;
+    const session = finalizeTranscriptAccumulator(acc, effectiveMtimeMs, options.nowEpochMs, overrides);
+    const effectiveRawStatus = acc.rawStatus !== undefined ? acc.rawStatus : overrides?.defaultRawStatus;
+
+    store.setSessionEntry(filePath, {
+      mtimeMs: effectiveMtimeMs,
+      sizeBytes: effectiveSizeBytes,
+      ...(spec.auxStamp !== undefined ? { auxStamp: spec.auxStamp } : {}),
+      ...(session ? { session } : {}),
+      accumulator: acc,
+      rawStatus: effectiveRawStatus,
+      hasPendingQuestion: acc.hasPendingQuestion,
+    });
+    return session;
+  }
+
+  // Fallback when caller does not supply an IncrementalJsonlCursorStore
+  const text = await host.readText(filePath);
+  if (!text) return undefined;
+  const raw = parseJsonlText(text);
+  const normalized = spec.normalizeRecords ? spec.normalizeRecords(raw) : raw;
+  const overrides = spec.resolveOverrides ? await spec.resolveOverrides() : undefined;
+  const acc = createTranscriptAccumulator(
+    spec.provider,
+    filePath,
+    spec.fallbackSessionId,
+    spec.isContainerAggregator ?? false,
+  );
+  foldTranscriptRecords(acc, normalized);
+  return finalizeTranscriptAccumulator(acc, stat.mtimeMs, options.nowEpochMs, overrides);
+}
+
 /**
  * Parses a sequence of structured JSONL/JSON event records into a normalized `CollectedSession`.
  * Handles Claude Code, Codex, Antigravity, Hermes, DeepSeek, MiniMax, QwenWork, Qoder, WorkBuddy,
@@ -474,245 +1179,9 @@ export function buildSessionFromTranscriptRecords(
   isContainerAggregator = false,
 ): CollectedSession | undefined {
   if (records.length === 0) return undefined;
-
-  let sessionId = fallbackSessionId;
-  let nativeSessionId: string | undefined;
-  let sessionUuid: string | undefined;
-  let parentSessionId: string | undefined;
-  let title: string | undefined;
-  let firstPrompt: string | undefined;
-  let workspacePath: string | undefined;
-  let model: string | undefined;
-  let rawStatus: unknown;
-  let hasPendingQuestion = false;
-  let startedAtEpochMs = Number.POSITIVE_INFINITY;
-  let lastActiveAtEpochMs = 0;
-
-  const usages: TokenUsage[] = [];
-  const cumulativeUsages: TokenUsage[] = [];
-  const allToolCalls: CollectedToolCall[] = [];
-  const rounds: CollectedRound[] = [];
-  const eventTimestamps: number[] = [];
-
-  let currentPrompt: string | undefined;
-  let currentRoundStart: number | undefined;
-  let currentRoundTools: CollectedToolCall[] = [];
-
-  for (const record of records) {
-    const sid = asString(record.sessionId) ?? asString(record.session_id) ?? asString(record.id);
-    if (sid && sessionId === fallbackSessionId) sessionId = sid;
-
-    const nativeId = asString(record.nativeSessionId) ?? asString(record.native_session_id);
-    if (nativeId && !nativeSessionId) nativeSessionId = nativeId;
-
-    const uuid = asString(record.sessionUuid) ?? asString(record.session_uuid) ?? asString(record.uuid);
-    if (uuid && !sessionUuid) sessionUuid = uuid;
-
-    const parent =
-      asString(record.parentSessionId)
-      ?? asString(record.parent_session_id)
-      ?? asString(record.parentUuid);
-    if (parent && !parentSessionId && parent !== sessionId) parentSessionId = parent;
-
-    const recTitle = asString(record.title) ?? asString(record.summary) ?? asString(record.sessionTitle);
-    if (recTitle && !title) title = recTitle;
-
-    const cwd = normalizeLocalWorkspacePath(
-      asString(record.cwd)
-      ?? asString(record.workspacePath)
-      ?? asString(record.workspace)
-      ?? asString(record.projectPath),
-    );
-    if (cwd && !workspacePath) workspacePath = cwd;
-
-    const msgObj = asRecord(record.message);
-    const recModel = asString(record.model) ?? asString(msgObj?.model);
-    if (recModel) model = recModel;
-
-    if (record.status !== undefined) rawStatus = record.status;
-    if (
-      record.needsApproval === true
-      || record.waitingForUser === true
-      || record.type === "permission_request"
-      || record.type === "approval_required"
-    ) {
-      hasPendingQuestion = true;
-    }
-
-    const ts =
-      asEpochMs(record.timestamp)
-      ?? asEpochMs(record.createdAt)
-      ?? asEpochMs(record.created_at)
-      ?? asEpochMs(record.time)
-      ?? asEpochMs(record.ts);
-    if (ts !== undefined) {
-      eventTimestamps.push(ts);
-      if (ts < startedAtEpochMs) startedAtEpochMs = ts;
-      if (ts > lastActiveAtEpochMs) lastActiveAtEpochMs = ts;
-    }
-
-    const cumulativeObj = asRecord(record.cumulativeUsage);
-    const usage: TokenUsage = cumulativeObj
-      ? Object.freeze({})
-      : extractTokenUsageFromRecord(record);
-    if (cumulativeObj) {
-      const cumUsage = extractTokenUsageFromRecord({ usage: cumulativeObj });
-      if (cumUsage.totalTokens !== undefined) cumulativeUsages.push(cumUsage);
-    } else if (usage.totalTokens !== undefined) {
-      usages.push(usage);
-    }
-
-    // Extract tool calls
-    const toolName = asString(record.tool) ?? asString(record.toolName) ?? asString(record.tool_name);
-    if (toolName) {
-      const explicitSummary = asString(record.toolSummary);
-      const summary = explicitSummary
-        ? redactText(explicitSummary).replace(/\s+/g, " ").trim().slice(0, MAX_TOOL_SUMMARY_CHARS)
-        : summarizeToolInput(record.toolInput ?? record.arguments ?? record.input);
-      const tc: CollectedToolCall = Object.freeze({
-        name: toolName,
-        ...(summary ? { summary } : {}),
-        ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
-        ...(record.isError === true || record.failed === true ? { failed: true } : {}),
-      });
-      allToolCalls.push(tc);
-      currentRoundTools.push(tc);
-    }
-    if (Array.isArray(record.tool_calls)) {
-      for (const rawTc of record.tool_calls) {
-        const tcRec = asRecord(rawTc);
-        const tcName = asString(tcRec?.name) ?? asString(asRecord(tcRec?.function)?.name);
-        if (!tcName) continue;
-        const summary = summarizeToolInput(
-          tcRec?.args ?? tcRec?.arguments ?? tcRec?.input ?? asRecord(tcRec?.function)?.arguments,
-        );
-        const tc: CollectedToolCall = Object.freeze({
-          name: tcName,
-          ...(summary ? { summary } : {}),
-          ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
-        });
-        allToolCalls.push(tc);
-        currentRoundTools.push(tc);
-      }
-    }
-    if (Array.isArray(msgObj?.content)) {
-      for (const block of msgObj.content) {
-        const b = asRecord(block);
-        if (b?.type === "tool_use" && asString(b.name)) {
-          const summary = summarizeToolInput(b.input);
-          const tc: CollectedToolCall = Object.freeze({
-            name: asString(b.name)!,
-            ...(summary ? { summary } : {}),
-            ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
-          });
-          allToolCalls.push(tc);
-          currentRoundTools.push(tc);
-        }
-      }
-    }
-
-    const role = (asString(record.role) ?? asString(msgObj?.role) ?? asString(record.type) ?? "").toLowerCase();
-    const text = extractTextContent(msgObj?.content ?? record.content ?? record.text ?? record.prompt ?? record.output);
-
-    if (role === "user" || role === "human" || role === "prompt") {
-      if (text) {
-        const cleanPrompt = sanitizeSessionTitle(text) || text;
-        if (!firstPrompt) firstPrompt = cleanPrompt;
-        if (currentPrompt) {
-          // Close previous round without explicit assistant message
-          rounds.push(
-            Object.freeze({
-              roundNumber: rounds.length + 1,
-              userPrompt: currentPrompt,
-              taskSummary: summarizeText(currentPrompt, 48),
-              conclusion: "",
-              ...(currentRoundStart !== undefined ? { startedAtEpochMs: currentRoundStart } : {}),
-              ...(ts !== undefined ? { endedAtEpochMs: ts } : {}),
-              toolCalls: Object.freeze(currentRoundTools),
-            }),
-          );
-        }
-        currentPrompt = cleanPrompt;
-        currentRoundStart = ts;
-        currentRoundTools = [];
-      }
-    } else if (role === "assistant" || role === "model" || role === "response") {
-      if (text || usage.totalTokens !== undefined) {
-        const promptForRound = currentPrompt ?? firstPrompt ?? title ?? "";
-        rounds.push(
-          Object.freeze({
-            roundNumber: rounds.length + 1,
-            userPrompt: promptForRound,
-            taskSummary: summarizeText(sanitizeSessionTitle(promptForRound) || "Agent turn", 48),
-            conclusion: summarizeText(text || "Completed step", 96),
-            ...(text ? { assistantReply: text } : {}),
-            ...(currentRoundStart !== undefined ? { startedAtEpochMs: currentRoundStart } : {}),
-            ...(ts !== undefined ? { endedAtEpochMs: ts } : {}),
-            ...(usage.totalTokens !== undefined ? { tokens: usage.totalTokens } : {}),
-            toolCalls: Object.freeze(currentRoundTools),
-          }),
-        );
-        currentPrompt = undefined;
-        currentRoundStart = undefined;
-        currentRoundTools = [];
-      }
-    }
-  }
-
-  if (currentPrompt) {
-    rounds.push(
-      Object.freeze({
-        roundNumber: rounds.length + 1,
-        userPrompt: currentPrompt,
-        taskSummary: summarizeText(currentPrompt, 48),
-        conclusion: "",
-        ...(currentRoundStart !== undefined ? { startedAtEpochMs: currentRoundStart } : {}),
-        ...(lastActiveAtEpochMs > 0 ? { endedAtEpochMs: lastActiveAtEpochMs } : {}),
-        toolCalls: Object.freeze(currentRoundTools),
-      }),
-    );
-  }
-
-  if (!Number.isFinite(startedAtEpochMs)) startedAtEpochMs = fileMtimeMs;
-  if (lastActiveAtEpochMs <= 0) lastActiveAtEpochMs = Math.max(startedAtEpochMs, fileMtimeMs);
-  const intervals = clusterActiveIntervals(
-    eventTimestamps.length > 0 ? eventTimestamps : [startedAtEpochMs, lastActiveAtEpochMs],
-  );
-  const activeMinutes = Math.max(1, sumUnionMinutes(intervals));
-  const cleanTitle = title ? sanitizeSessionTitle(title) : "";
-  const resolvedTitle = cleanTitle || (firstPrompt ? summarizeText(firstPrompt, 56) : sessionId);
-  const projectName = projectNameFromPath(workspacePath);
-  const status = normalizeSessionStatus(rawStatus, lastActiveAtEpochMs, nowEpochMs, hasPendingQuestion);
-
-  const finalUsage =
-    usages.length > 0
-      ? sumTokenUsages(usages)
-      : cumulativeUsages.length > 0
-        ? maxTokenUsages(cumulativeUsages)
-        : Object.freeze({});
-
-  return Object.freeze({
-    sessionId,
-    provider,
-    ...(nativeSessionId ? { nativeSessionId } : {}),
-    ...(sessionUuid ? { sessionUuid } : {}),
-    ...(parentSessionId ? { parentSessionId } : {}),
-    ...(isContainerAggregator ? { isContainerAggregator: true } : {}),
-    title: resolvedTitle,
-    ...(firstPrompt ? { firstPrompt } : {}),
-    ...(projectName ? { projectName } : {}),
-    ...(workspacePath ? { workspacePath } : {}),
-    ...(model ? { model } : {}),
-    status,
-    startedAtEpochMs,
-    lastActiveAtEpochMs,
-    activeMinutes,
-    ...(intervals.length > 0 ? { intervals } : {}),
-    usage: finalUsage,
-    rounds: Object.freeze(rounds),
-    toolCalls: Object.freeze(allToolCalls),
-    sourcePath: filePath,
-  });
+  const acc = createTranscriptAccumulator(provider, filePath, fallbackSessionId, isContainerAggregator);
+  foldTranscriptRecords(acc, records);
+  return finalizeTranscriptAccumulator(acc, fileMtimeMs, nowEpochMs);
 }
 
 export function buildSessionFromJsonDocument(
@@ -925,6 +1394,75 @@ export interface DirectoryCollectorSpec {
 }
 
 /**
+ * Scans a single `.json` session file with `(mtimeMs, sizeBytes, auxStamp)` parsed-session caching
+ * in `IncrementalJsonlCursorStore`.
+ */
+export async function scanJsonSessionCached(
+  host: LocalHostPort,
+  filePath: string,
+  stat: HostFileStat,
+  options: CollectorScanOptions,
+  spec: Readonly<{
+    readonly provider: AgentProviderId;
+    readonly fallbackSessionId: string;
+    readonly isContainerAggregator?: boolean;
+    readonly auxStamp?: string;
+    readonly postProcess?: (session: CollectedSession) => Promise<CollectedSession> | CollectedSession;
+  }>,
+): Promise<CollectedSession | undefined> {
+  const store = options.cursorStore instanceof IncrementalJsonlCursorStore ? options.cursorStore : undefined;
+  const cached = store?.getSessionEntry(filePath);
+  if (
+    cached
+    && cached.mtimeMs === stat.mtimeMs
+    && cached.sizeBytes === stat.sizeBytes
+    && cached.auxStamp === spec.auxStamp
+  ) {
+    if (!cached.session) return undefined;
+    const refreshed = refreshSessionStatusForNow(
+      cached.session,
+      options.nowEpochMs,
+      cached.rawStatus,
+      cached.hasPendingQuestion,
+    );
+    if (refreshed !== cached.session) {
+      store!.setSessionEntry(filePath, { ...cached, session: refreshed });
+    }
+    return refreshed;
+  }
+
+  const text = await host.readText(filePath);
+  if (!text) {
+    store?.setSessionEntry(filePath, {
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.sizeBytes,
+      ...(spec.auxStamp !== undefined ? { auxStamp: spec.auxStamp } : {}),
+    });
+    return undefined;
+  }
+
+  let session = buildSessionFromJsonDocument(
+    spec.provider,
+    filePath,
+    spec.fallbackSessionId,
+    text,
+    stat.mtimeMs,
+    options.nowEpochMs,
+    spec.isContainerAggregator ?? false,
+  );
+  if (session && spec.postProcess) {
+    session = await spec.postProcess(session);
+  }
+  store?.setSessionEntry(filePath, {
+    mtimeMs: stat.mtimeMs,
+    sizeBytes: stat.sizeBytes,
+    ...(spec.auxStamp !== undefined ? { auxStamp: spec.auxStamp } : {}),
+    ...(session ? { session } : {}),
+  });
+  return session;
+}
+
+/**
  * Factory for clean, low-overhead file-based (JSONL + JSON) local agent collectors.
  */
 export function createDirectorySessionCollector(spec: DirectoryCollectorSpec): AgentCollector {
@@ -974,44 +1512,29 @@ export function createDirectorySessionCollector(spec: DirectoryCollectorSpec): A
       }
       const files = spec.fileFilter ? [...fileSet].filter(spec.fileFilter) : [...fileSet];
 
-      const sessions: CollectedSession[] = [];
       let scannedFiles = 0;
-
-      for (const filePath of files) {
+      const results = await mapWithConcurrency(files, 8, async (filePath) => {
         const stat = await host.stat(filePath);
-        if (!stat || !stat.isFile || stat.sizeBytes === 0) continue;
-        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
+        if (!stat || !stat.isFile || stat.sizeBytes === 0) return undefined;
+        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) return undefined;
         scannedFiles += 1;
-        if (scannedFiles % 16 === 0) await yieldToEventLoop();
 
         const base = host.basename(filePath).replace(/\.(jsonl|json)$/i, "");
         if (filePath.toLowerCase().endsWith(".jsonl")) {
-          const records = await readAllJsonlRecordsIncremental(host, filePath, options.cursorStore);
-          const session = buildSessionFromTranscriptRecords(
-            spec.catalog.id,
-            filePath,
-            base,
-            records,
-            stat.mtimeMs,
-            options.nowEpochMs,
-            spec.catalog.isContainerAggregator,
-          );
-          if (session) sessions.push(session);
-        } else {
-          const text = await host.readText(filePath);
-          if (!text) continue;
-          const session = buildSessionFromJsonDocument(
-            spec.catalog.id,
-            filePath,
-            base,
-            text,
-            stat.mtimeMs,
-            options.nowEpochMs,
-            spec.catalog.isContainerAggregator,
-          );
-          if (session) sessions.push(session);
+          return scanJsonlSessionIncremental(host, filePath, stat, options, {
+            provider: spec.catalog.id,
+            fallbackSessionId: base,
+            isContainerAggregator: spec.catalog.isContainerAggregator,
+          });
         }
-      }
+        return scanJsonSessionCached(host, filePath, stat, options, {
+          provider: spec.catalog.id,
+          fallbackSessionId: base,
+          isContainerAggregator: spec.catalog.isContainerAggregator,
+        });
+      });
+
+      const sessions = results.filter((s): s is CollectedSession => s !== undefined);
 
       return Object.freeze({
         provider: spec.catalog.id,
@@ -1072,14 +1595,36 @@ export function createSqliteSessionCollector(spec: SqliteCollectorSpec): AgentCo
       const sessions: CollectedSession[] = [];
       let scannedFiles = 0;
       let warning: string | undefined;
+      const store = options.cursorStore instanceof IncrementalJsonlCursorStore ? options.cursorStore : undefined;
 
       for (const dbPath of dbPaths) {
         scannedFiles += 1;
+        const dbStamp = store ? await statSqliteFileStamp(host, dbPath) : undefined;
+        const cached = dbStamp ? store!.getSessionEntry(dbPath) : undefined;
+        if (cached && dbStamp && cached.auxStamp === dbStamp.stamp && cached.sessions) {
+          for (let i = 0; i < cached.sessions.length; i += 1) {
+            const rawMeta = cached.sessionRawStatuses?.[i];
+            const refreshed = refreshSessionStatusForNow(
+              cached.sessions[i]!,
+              options.nowEpochMs,
+              rawMeta?.rawStatus,
+              rawMeta?.hasPendingQuestion,
+            );
+            if (options.sinceEpochMs !== undefined && refreshed.lastActiveAtEpochMs < options.sinceEpochMs) {
+              continue;
+            }
+            sessions.push(refreshed);
+          }
+          continue;
+        }
+
         const result = await readSqliteRowsSafe(host, dbPath, spec.queries);
         if (!result.ok) {
           if (result.unavailable) warning = "node:sqlite unavailable in current runtime";
           continue;
         }
+        const allBuilt: CollectedSession[] = [];
+        const rawStatuses: Array<Readonly<{ readonly rawStatus?: unknown }>> = [];
         for (const row of result.rows) {
           const session = buildSessionFromSqliteRow(
             spec.catalog.id,
@@ -1089,10 +1634,21 @@ export function createSqliteSessionCollector(spec: SqliteCollectorSpec): AgentCo
             spec.catalog.isContainerAggregator,
           );
           if (!session) continue;
+          allBuilt.push(session);
+          rawStatuses.push(Object.freeze({ rawStatus: row.status }));
           if (options.sinceEpochMs !== undefined && session.lastActiveAtEpochMs < options.sinceEpochMs) {
             continue;
           }
           sessions.push(session);
+        }
+        if (store && dbStamp) {
+          store.setSessionEntry(dbPath, {
+            mtimeMs: dbStamp.effectiveMtimeMs,
+            sizeBytes: dbStamp.stat.sizeBytes,
+            auxStamp: dbStamp.stamp,
+            sessions: Object.freeze(allBuilt),
+            sessionRawStatuses: Object.freeze(rawStatuses),
+          });
         }
       }
 

@@ -439,6 +439,9 @@ export class HistoryIndex {
     const tasks: IndexedHistoryTask[] = [];
     const days: IndexedHistoryDay[] = [];
     const diagnostics: HistoryIndexDiagnostic[] = [];
+    const prefetchedTexts = new Map<string, string>();
+    const prefetchedBytes = new Map<string, number>();
+    const prefetchedVersions = new Map<string, Awaited<ReturnType<typeof createSourceVersion>>>();
     for (const path of markdownPaths) {
       if (!await checkpoint()) {
         return this.#publishUnavailable(generation, sourceRevision, counts, staleReason(), attempt);
@@ -487,6 +490,8 @@ export class HistoryIndex {
           attempt,
         );
       }
+      prefetchedTexts.set(path, source);
+      prefetchedBytes.set(path, sourceBytes);
       const resolvedDate = parseDailyNotePath(path, request.configuration);
       if (!resolvedDate.ok) continue;
       counts = { ...counts, dailyNotes: counts.dailyNotes + 1 };
@@ -518,6 +523,7 @@ export class HistoryIndex {
           attempt,
         );
       }
+      prefetchedVersions.set(path, version);
       if (!await checkpoint(true)) {
         return this.#publishUnavailable(generation, sourceRevision, counts, staleReason(), attempt);
       }
@@ -660,7 +666,12 @@ export class HistoryIndex {
     let identitySnapshot = this.#identityIndex.safetySnapshot;
     if (this.#identityIndex.dirty) {
       try {
-        await this.#identityIndex.rebuild(request.signal);
+        await this.#identityIndex.rebuild(request.signal, {
+          prefetchedPaths: markdownPaths,
+          prefetchedTexts,
+          prefetchedBytes,
+          prefetchedVersions,
+        });
         identitySnapshot = this.#identityIndex.safetySnapshot;
       } catch (error) {
         return this.#publishUnavailable(

@@ -298,8 +298,18 @@ export function placeRailLabels(
       || left.id.localeCompare(right.id);
   });
 
+  const occupiedLeft: Rectangle[] = [...reserved];
+  const occupiedRight: Rectangle[] = [...reserved];
+  const overlapsAny = (candidate: Rectangle, boxes: readonly Rectangle[]): boolean => {
+    for (let i = 0; i < boxes.length; i += 1) {
+      if (rectanglesOverlap(candidate, boxes[i]!, minimumGap)) return true;
+    }
+    return false;
+  };
+
   for (const label of ordered) {
     const side = label.anchor.x < geometry.center.x ? "left" : "right";
+    const sideOccupied = side === "left" ? occupiedLeft : occupiedRight;
     const rowStep = label.height + minimumGap;
     let placement: RailLabelPlacement | undefined;
     const maxVerticalAttempts = Math.max(8, ordered.length * 2);
@@ -313,16 +323,16 @@ export function placeRailLabels(
         const y = label.anchor.y - label.height / 2 + verticalOffset(vertical, rowStep);
         const box = { x, y, width: label.width, height: label.height };
         if (box.y < 2 || box.y + box.height > geometry.height - 2) continue;
-        if ([...reserved, ...placed.map((entry) => entry.box)]
-          .some((occupied) => rectanglesOverlap(box, occupied, minimumGap))) continue;
+        if (overlapsAny(box, sideOccupied)) continue;
+        const frozenBox = Object.freeze(box);
         placement = Object.freeze({
           ...label,
           side,
           track: outward,
-          box: Object.freeze(box),
+          box: frozenBox,
           connectorEnd: Object.freeze({
-            x: side === "left" ? box.x + box.width + 3 : box.x - 3,
-            y: box.y + box.height / 2,
+            x: side === "left" ? frozenBox.x + frozenBox.width + 3 : frozenBox.x - 3,
+            y: frozenBox.y + frozenBox.height / 2,
           }),
         });
       }
@@ -331,6 +341,7 @@ export function placeRailLabels(
       throw new RangeError(`Unable to place planner label ${label.id} without collision`);
     }
     placed.push(placement);
+    sideOccupied.push(placement.box);
   }
   return Object.freeze(placed);
 }

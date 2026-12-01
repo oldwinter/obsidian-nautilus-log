@@ -16,8 +16,9 @@ import { computeTokenCylinders, formatMetricTokens } from "../core/metrics";
 import { V2_STATUS_META } from "../core/task-state";
 import type { JournalDocument, JournalTaskNode, TaskPriority, V2TaskStatus } from "../core/v2-types";
 import { createMessages } from "../i18n/resolver";
+import { normalizeLocale, type SupportedLocale } from "../i18n/types";
 import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
 import {
   createJournalDocField,
   refreshJournalWidgetsEffect,
@@ -52,25 +53,28 @@ export interface InlineLineDecorationModel {
   readonly progressStrip?: InlineProgressStripModel;
 }
 
+const INLINE_MESSAGES_CACHE = new Map<SupportedLocale, KanbanMessages>();
+
 function inlineMessages(locale?: string): KanbanMessages {
-  return createMessages({
-    locale: locale ?? "zh-CN",
-    namespaces: { kanban: kanbanNamespace },
-  }) as unknown as KanbanMessages;
+  const normalized = normalizeLocale(locale ?? "zh-CN");
+  let cached = INLINE_MESSAGES_CACHE.get(normalized);
+  if (!cached) {
+    cached = createMessages({
+      locale: normalized,
+      namespaces: { kanban: kanbanNamespace },
+    }) as unknown as KanbanMessages;
+    INLINE_MESSAGES_CACHE.set(normalized, cached);
+  }
+  return cached;
 }
 
-/**
- * Formats the live single-line ASCII progress strip rendered beneath active/delegated tasks (`M01`):
- * e.g. `[  ###  ] 在跑 · 扫描 JSONL 游标   1.4M 🛢🛢`
- */
-export function formatAsciiProgressStrip(
+function formatAsciiProgressStripWithMessages(
+  m: KanbanMessages,
   status: "running" | "waiting-reply" | "review" | "failed",
   step: string,
   tokens?: number,
   cylinders = 0,
-  locale?: string,
 ): string {
-  const m = inlineMessages(locale);
   const cleanStep = step.trim() || m.t("kanban", "inline.runningDefault");
   const bar =
     status === "running"
@@ -84,6 +88,20 @@ export function formatAsciiProgressStrip(
     ? `   ${formatMetricTokens(tokens, m.t("kanban", "inline.usageUnavailable"))}${cylinders > 0 ? ` ${"🛢".repeat(Math.min(5, cylinders))}` : ""}`
     : "";
   return `${bar} · ${cleanStep}${tokenPart}`;
+}
+
+/**
+ * Formats the live single-line ASCII progress strip rendered beneath active/delegated tasks (`M01`):
+ * e.g. `[  ###  ] 在跑 · 扫描 JSONL 游标   1.4M 🛢🛢`
+ */
+export function formatAsciiProgressStrip(
+  status: "running" | "waiting-reply" | "review" | "failed",
+  step: string,
+  tokens?: number,
+  cylinders = 0,
+  locale?: string,
+): string {
+  return formatAsciiProgressStripWithMessages(inlineMessages(locale), status, step, tokens, cylinders);
 }
 
 function walkTasks(
@@ -104,31 +122,22 @@ export interface CollectInlineDecorationsOptions {
   readonly locale?: string;
 }
 
-/**
- * Pure model extractor for CM6 Live Preview and Reading View inline widgets (`M01`, `M18`):
- * - 10-state colored badges & A/B/C priority squares
- * - Row-end `➤` dispatch/drag handle on task lines, `💬` write-back lines, and active cursor paragraph
- * - Live ASCII progress strip beneath active/delegated/review/failed tasks with hover token breakdown
- */
-export function collectInlineDecorationsModel(
-  path: string,
-  markdown: string,
-  options: CollectInlineDecorationsOptions = {},
-): readonly InlineLineDecorationModel[] {
-  const doc = options.parsedDoc ?? parseJournalDocument(path, markdown);
-  const lines = markdown.split(/\r?\n/);
-  const sessions = options.activeSessions ?? [];
-  const jobs = options.dispatchJobs ?? [];
-  const locale = options.locale;
-  const m = inlineMessages(locale);
-
-  const sessionById = new Map(sessions.map((s) => [s.sessionId, s]));
+function collectTaskInlineModels(
+  doc: JournalDocument,
+  sessions: readonly DeduplicatedSession[],
+  jobs: readonly DispatchJobRecord[],
+  m: KanbanMessages,
+): Map<number, InlineLineDecorationModel> {
+  const sessionById = new Map<string, DeduplicatedSession>();
   const sessionByBlock = new Map<string, DeduplicatedSession>();
-  for (const s of sessions) {
+  for (let i = 0; i < sessions.length; i += 1) {
+    const s = sessions[i]!;
+    sessionById.set(s.sessionId, s);
     if (s.boundBlockId) sessionByBlock.set(s.boundBlockId, s);
   }
   const jobByBlock = new Map<string, DispatchJobRecord>();
-  for (const j of jobs) {
+  for (let i = 0; i < jobs.length; i += 1) {
+    const j = jobs[i]!;
     if (j.blockId && !jobByBlock.has(j.blockId)) jobByBlock.set(j.blockId, j);
   }
 
@@ -161,7 +170,7 @@ export function collectInlineDecorationsModel(
       const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens, m);
       progressStrip = Object.freeze({
         lineNumber: task.lineNumber,
-        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders, locale),
+        text: formatAsciiProgressStripWithMessages(m, stripStatus, step, tokens, cylinders),
         status: stripStatus,
         step,
         ...(tokens !== undefined ? { tokens } : {}),
@@ -183,7 +192,7 @@ export function collectInlineDecorationsModel(
       const hoverBreakdown = buildHoverBreakdown(matchedSession, tokens, m);
       progressStrip = Object.freeze({
         lineNumber: task.lineNumber,
-        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders, locale),
+        text: formatAsciiProgressStripWithMessages(m, stripStatus, step, tokens, cylinders),
         status: stripStatus,
         step,
         ...(tokens !== undefined ? { tokens } : {}),
@@ -202,7 +211,7 @@ export function collectInlineDecorationsModel(
       const cylinders = computeTokenCylinders(tokens ?? null);
       progressStrip = Object.freeze({
         lineNumber: task.lineNumber,
-        text: formatAsciiProgressStrip(stripStatus, step, tokens, cylinders, locale),
+        text: formatAsciiProgressStripWithMessages(m, stripStatus, step, tokens, cylinders),
         status: stripStatus,
         step,
         ...(tokens !== undefined ? { tokens } : {}),
@@ -229,6 +238,27 @@ export function collectInlineDecorationsModel(
       }),
     );
   });
+
+  return modelsByLine;
+}
+
+/**
+ * Pure model extractor for CM6 Live Preview and Reading View inline widgets (`M01`, `M18`):
+ * - 10-state colored badges & A/B/C priority squares
+ * - Row-end `➤` dispatch/drag handle on task lines, `💬` write-back lines, and active cursor paragraph
+ * - Live ASCII progress strip beneath active/delegated/review/failed tasks with hover token breakdown
+ */
+export function collectInlineDecorationsModel(
+  path: string,
+  markdown: string,
+  options: CollectInlineDecorationsOptions = {},
+): readonly InlineLineDecorationModel[] {
+  const doc = options.parsedDoc ?? parseJournalDocumentCached(path, markdown);
+  const lines = markdown.split(/\r?\n/);
+  const sessions = options.activeSessions ?? [];
+  const jobs = options.dispatchJobs ?? [];
+  const m = inlineMessages(options.locale);
+  const modelsByLine = collectTaskInlineModels(doc, sessions, jobs, m);
 
   // Also add row-end `➤` dispatch handle on `💬` write-back lines and active cursor paragraph
   for (let i = 0; i < lines.length; i += 1) {
@@ -566,6 +596,27 @@ function selectionLineSignature(state: EditorState): string {
     .join(",");
 }
 
+interface PrecomputedInlineLineEntry {
+  readonly lineNumber: number;
+  readonly lineFrom: number;
+  readonly lineTo: number;
+  readonly badgeDecos?: readonly Readonly<{ readonly from: number; readonly to: number; readonly dec: Decoration }>[];
+  readonly staticDecos: readonly Readonly<{ readonly from: number; readonly to: number; readonly dec: Decoration }>[];
+}
+
+interface CachedInlineBaseModel {
+  readonly doc: EditorState["doc"];
+  readonly parsedDoc: JournalDocument | undefined;
+  readonly path: string;
+  readonly sessions: readonly DeduplicatedSession[];
+  readonly jobs: readonly DispatchJobRecord[];
+  readonly locale: SupportedLocale;
+  readonly delegateTitle: string;
+  readonly delegateAria: string;
+  readonly coveredLines: ReadonlySet<number>;
+  readonly entries: readonly PrecomputedInlineLineEntry[];
+}
+
 /**
  * Creates the CodeMirror 6 Live Preview extension for inline status/priority badges,
  * draggable `➤` dispatch handles, live ASCII progress strips, and Deck-to-Editor session drops.
@@ -573,76 +624,108 @@ function selectionLineSignature(state: EditorState): string {
 export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDependencies): Extension {
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
+  let cachedBase: CachedInlineBaseModel | undefined;
 
-  const buildDecorations = (state: EditorState): DecorationSet => {
+  const getOrBuildBase = (state: EditorState, forceRebuild: boolean): CachedInlineBaseModel => {
     const parsedDoc = state.field(docField, false);
     const path = parsedDoc?.path ?? deps.getActiveFilePath() ?? "";
-    const text = state.doc.toString();
-    const cursorPos = state.selection.main.head;
-    const activeCursorLine = state.doc.lineAt(cursorPos).number - 1;
-    const locale = deps.getLocale?.();
+    const sessions = deps.getActiveSessions();
+    const jobs = deps.getDispatchJobs();
+    const locale = normalizeLocale(deps.getLocale?.() ?? "zh-CN");
+    if (
+      !forceRebuild
+      && cachedBase
+      && cachedBase.doc === state.doc
+      && cachedBase.parsedDoc === parsedDoc
+      && cachedBase.path === path
+      && cachedBase.sessions === sessions
+      && cachedBase.jobs === jobs
+      && cachedBase.locale === locale
+    ) {
+      return cachedBase;
+    }
+
     const m = inlineMessages(locale);
     const delegateTitle = m.t("kanban", "inline.delegateTitle");
     const delegateAria = m.t("kanban", "inline.delegateAria");
     const cancelLabel = m.t("kanban", "inline.cancel");
     const retryLabel = m.t("kanban", "inline.retry");
-    const models = collectInlineDecorationsModel(path, text, {
-      activeSessions: deps.getActiveSessions(),
-      dispatchJobs: deps.getDispatchJobs(),
-      activeCursorLine,
-      ...(locale ? { locale } : {}),
-      ...(parsedDoc ? { parsedDoc } : {}),
-    });
+    const doc = parsedDoc ?? parseJournalDocumentCached(path, state.doc.toString());
+    const modelsByLine = collectTaskInlineModels(doc, sessions, jobs, m);
 
-    const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
-    for (const item of models) {
+    // Scan CM6 lines directly (zero doc.toString().split()) for `💬` write-back lines
+    const lineCount = state.doc.lines;
+    for (let oneBased = 1; oneBased <= lineCount; oneBased += 1) {
+      const zeroBased = oneBased - 1;
+      if (modelsByLine.has(zeroBased)) continue;
+      const lineText = state.doc.line(oneBased).text;
+      if (!lineText.includes("💬")) continue;
+      const trimmed = lineText.trim();
+      if (!(/^[-+*]\s+💬/.test(trimmed) || trimmed.startsWith("💬"))) continue;
+      modelsByLine.set(
+        zeroBased,
+        Object.freeze({
+          lineNumber: zeroBased,
+          title: trimmed.replace(/^[-+*]\s+/, "").replace(/^💬\s*/, "").trim(),
+          showDispatchHandle: true,
+          isWritebackLine: true,
+        }),
+      );
+    }
+
+    const sortedModels = [...modelsByLine.values()].sort((a, b) => a.lineNumber - b.lineNumber);
+    const entries: PrecomputedInlineLineEntry[] = [];
+    const coveredLines = new Set<number>();
+
+    for (const item of sortedModels) {
       const oneBased = item.lineNumber + 1;
-      if (oneBased < 1 || oneBased > state.doc.lines) continue;
+      if (oneBased < 1 || oneBased > lineCount) continue;
       const line = state.doc.line(oneBased);
+      coveredLines.add(item.lineNumber);
 
+      let badgeDecos: Array<{ readonly from: number; readonly to: number; readonly dec: Decoration }> | undefined;
       if (item.status && item.statusTone && item.statusIcon) {
-        const lineTouched = selectionOverlapsRange(state, line.from, line.to);
         const tokenMatch = CM_STATUS_TOKEN_RE.exec(line.text);
         if (tokenMatch?.[1] && tokenMatch[2]) {
-          // Replace the raw `STATUS [#A]` token in-place after `- ` when no cursor/selection overlaps this line,
-          // matching Obsidian Live Preview so raw keywords are never duplicated next to the pill badge.
-          if (!lineTouched) {
-            const tokenFrom = line.from + tokenMatch[1].length;
-            const tokenTo = tokenFrom + tokenMatch[2].length;
-            widgets.push({
+          const tokenFrom = line.from + tokenMatch[1].length;
+          const tokenTo = tokenFrom + tokenMatch[2].length;
+          badgeDecos = [
+            {
               from: tokenFrom,
               to: tokenTo,
               dec: Decoration.replace({
                 widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
               }),
-            });
-            // If `[#A]` appeared later on the line (e.g. after `09:00` or `09:00-10:00`), hide it at its exact offset
-            if (item.priority && !/\[#[ABCabc]\]/.test(tokenMatch[2])) {
-              const rest = line.text.slice(tokenMatch[1].length + tokenMatch[2].length);
-              const prioMatch = /([ \t]+)\[#[ABCabc]\](?=[ \t]|$)/.exec(rest);
-              if (prioMatch) {
-                const prioFrom = tokenTo + prioMatch.index;
-                const prioTo = prioFrom + prioMatch[0].length;
-                widgets.push({
-                  from: prioFrom,
-                  to: prioTo,
-                  dec: Decoration.replace({}),
-                });
-              }
+            },
+          ];
+          if (item.priority && !/\[#[ABCabc]\]/.test(tokenMatch[2])) {
+            const rest = line.text.slice(tokenMatch[1].length + tokenMatch[2].length);
+            const prioMatch = /([ \t]+)\[#[ABCabc]\](?=[ \t]|$)/.exec(rest);
+            if (prioMatch) {
+              const prioFrom = tokenTo + prioMatch.index;
+              const prioTo = prioFrom + prioMatch[0].length;
+              badgeDecos.push({
+                from: prioFrom,
+                to: prioTo,
+                dec: Decoration.replace({}),
+              });
             }
           }
-        } else if (!lineTouched) {
-          widgets.push({
-            from: line.from,
-            to: line.from,
-            dec: Decoration.widget({
-              widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
-              side: -1,
-            }),
-          });
+        } else {
+          badgeDecos = [
+            {
+              from: line.from,
+              to: line.from,
+              dec: Decoration.widget({
+                widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
+                side: -1,
+              }),
+            },
+          ];
         }
       }
 
+      const staticDecos: Array<{ readonly from: number; readonly to: number; readonly dec: Decoration }> = [];
       if (item.showDispatchHandle) {
         const payload: TaskDragPayload = Object.freeze({
           path,
@@ -650,7 +733,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
           title: item.title,
           ...(item.blockId ? { blockId: item.blockId } : {}),
         });
-        widgets.push({
+        staticDecos.push({
           from: line.to,
           to: line.to,
           dec: Decoration.widget({
@@ -659,9 +742,8 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
           }),
         });
       }
-
       if (item.progressStrip) {
-        widgets.push({
+        staticDecos.push({
           from: line.to,
           to: line.to,
           dec: Decoration.widget({
@@ -671,15 +753,86 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
           }),
         });
       }
+
+      entries.push({
+        lineNumber: item.lineNumber,
+        lineFrom: line.from,
+        lineTo: line.to,
+        ...(badgeDecos ? { badgeDecos } : {}),
+        staticDecos,
+      });
     }
 
-    widgets.sort((a, b) => a.from - b.from || a.to - b.to);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
+    cachedBase = {
+      doc: state.doc,
+      parsedDoc,
+      path,
+      sessions,
+      jobs,
+      locale,
+      delegateTitle,
+      delegateAria,
+      coveredLines,
+      entries,
+    };
+    return cachedBase;
+  };
+
+  const buildDecorations = (state: EditorState, forceRebuild = false): DecorationSet => {
+    const base = getOrBuildBase(state, forceRebuild);
+    const cursorPos = state.selection.main.head;
+    const activeCursorLine = state.doc.lineAt(cursorPos).number - 1;
+    const ranges: ReturnType<Decoration["range"]>[] = [];
+
+    // Check whether the active cursor line needs an extra paragraph `➤` handle
+    let cursorParagraphRange: { readonly from: number; readonly range: ReturnType<Decoration["range"]> } | undefined;
+    if (!base.coveredLines.has(activeCursorLine) && activeCursorLine >= 0 && activeCursorLine < state.doc.lines) {
+      const cursorLineObj = state.doc.line(activeCursorLine + 1);
+      const trimmed = cursorLineObj.text.trim();
+      if (trimmed && !/^#{1,6}\s/.test(trimmed) && !/^---$/.test(trimmed)) {
+        const payload: TaskDragPayload = Object.freeze({
+          path: base.path,
+          lineNumber: activeCursorLine,
+          title: trimmed.replace(/^[-+*]\s+/, "").replace(/^💬\s*/, "").trim(),
+        });
+        cursorParagraphRange = {
+          from: cursorLineObj.to,
+          range: Decoration.widget({
+            widget: new DispatchHandleWidget(payload, deps.onDispatchLine, base.delegateTitle, base.delegateAria),
+            side: 1,
+          }).range(cursorLineObj.to, cursorLineObj.to),
+        };
+      }
+    }
+
+    let cursorInserted = false;
+    for (let i = 0; i < base.entries.length; i += 1) {
+      const entry = base.entries[i]!;
+      if (cursorParagraphRange && !cursorInserted && cursorParagraphRange.from < entry.lineFrom) {
+        ranges.push(cursorParagraphRange.range);
+        cursorInserted = true;
+      }
+      if (entry.badgeDecos && !selectionOverlapsRange(state, entry.lineFrom, entry.lineTo)) {
+        for (let b = 0; b < entry.badgeDecos.length; b += 1) {
+          const item = entry.badgeDecos[b]!;
+          ranges.push(item.dec.range(item.from, item.to));
+        }
+      }
+      for (let s = 0; s < entry.staticDecos.length; s += 1) {
+        const item = entry.staticDecos[s]!;
+        ranges.push(item.dec.range(item.from, item.to));
+      }
+    }
+    if (cursorParagraphRange && !cursorInserted) {
+      ranges.push(cursorParagraphRange.range);
+    }
+
+    return Decoration.set(ranges, true);
   };
 
   const decorationField = StateField.define<DecorationSet>({
     create(state) {
-      return buildDecorations(state);
+      return buildDecorations(state, true);
     },
     update(decorations, tr) {
       const needsEffectRefresh = tr.effects.some(
@@ -689,11 +842,11 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
           || effect.is(setJournalPathEffect),
       );
       if (tr.docChanged || needsEffectRefresh) {
-        return buildDecorations(tr.state);
+        return buildDecorations(tr.state, true);
       }
       if (tr.selection) {
         if (selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
-          return buildDecorations(tr.state);
+          return buildDecorations(tr.state, false);
         }
       }
       return decorations;

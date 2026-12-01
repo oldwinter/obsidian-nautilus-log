@@ -547,11 +547,28 @@ export class NautilusProjectionRuntime {
     }
   }
 
-  #onSourceChange(_change: SourceChange): void {
+  #onSourceChange(change: SourceChange): void {
     if (this.#state !== "ready") return;
-    this.#clearCache();
-    const kind: RefreshKind = _change.kind === "editor" ? "editor" : "vault";
-    for (const entry of this.#contexts.values()) this.#invalidateEntry(entry, kind);
+    const touchedPaths = new Set<string>();
+    if (change.path) touchedPaths.add(change.path);
+    if (change.oldPath) touchedPaths.add(change.oldPath);
+    const matchesPath = (path: string | undefined): boolean =>
+      touchedPaths.size === 0 || (path !== undefined && touchedPaths.has(path));
+
+    for (const [contextKey, cacheKey] of [...this.#cacheKeysByContext.entries()]) {
+      const cached = this.#cache.get(cacheKey);
+      if (!cached || matchesPath(cached.revision.path)) {
+        this.#dropCachedContext(contextKey);
+      }
+    }
+    const kind: RefreshKind = change.kind === "editor" ? "editor" : "vault";
+    for (const entry of this.#contexts.values()) {
+      const expected = this.#expectedPath(entry.context);
+      const currentPath = entry.snapshot?.revision.path;
+      if (matchesPath(expected) || matchesPath(currentPath)) {
+        this.#invalidateEntry(entry, kind);
+      }
+    }
   }
 
   #invalidateEntry(entry: ContextEntry, kind: RefreshKind): void {

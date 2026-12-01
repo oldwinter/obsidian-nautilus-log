@@ -1,13 +1,16 @@
 import type { MemoryLookupPort } from "../agent-deck/dispatch/context-composer";
 import { computeContentHash } from "../workspace/block-write-queue";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
 import { isPrivateNote, stripAiAutoLogSubtrees } from "../workspace/privacy-filter";
 import type {
+  JournalDocument,
   JournalTaskNode,
   MemoryEntry,
   MemoryState,
   MemoryType,
 } from "./v2-types";
+
+const INLINE_PRIVATE_TAG_RE = /(?:^|\s)#private(?:\s|$)/i;
 
 export const MAX_DREAMING_INJECTED_MEMORIES = 5;
 
@@ -22,6 +25,7 @@ export interface DreamingDistillOptions {
   readonly rejectedFingerprints?: ReadonlySet<string>;
   readonly memoryFolder?: string;
   readonly excludeGlobs?: readonly string[];
+  readonly parsedDocs?: ReadonlyMap<string, JournalDocument>;
 }
 
 export interface DreamingDistillResult {
@@ -172,10 +176,10 @@ export function distillMemoriesFromNotes(
       skippedPrivateNotes += 1;
       continue;
     }
-    const doc = parseJournalDocument(note.path, note.content);
+    const doc = options.parsedDocs?.get(note.path) ?? parseJournalDocumentCached(note.path, note.content);
     walkTasks(doc.tasks, (task) => {
       // Skip any task explicitly tagged `#private` inline
-      if (/(?:^|\s)#private(?:\s|$)/i.test(task.rawFirstLine)) return;
+      if (task.rawFirstLine.includes("#") && INLINE_PRIVATE_TAG_RE.test(task.rawFirstLine)) return;
       const project = task.projectLinks[0];
       const sourceLink = formatSourceLink(note.path, task.blockId);
 

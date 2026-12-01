@@ -1,5 +1,26 @@
 import type { AgentProviderId, JournalTaskNode } from "../core/v2-types";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
+
+const MAX_SEEDED_PATHS = 200;
+const MAX_TRACKED_REPLY_KEYS = 1_000;
+
+function addBoundedSet(set: Set<string>, value: string, maxSize: number): void {
+  if (set.has(value)) set.delete(value);
+  else if (set.size >= maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function setBoundedMap(map: Map<string, string>, key: string, value: string, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 export interface DetectedManualReply {
   /** Stable per-question deduplication key (`path::blockOrLine::question`). */
@@ -70,7 +91,11 @@ export function detectManualRepliesInMarkdown(
   path: string,
   markdown: string,
 ): readonly DetectedManualReply[] {
-  const doc = parseJournalDocument(path, markdown);
+  // Fast substring gate: skip parsing completely unless both question & answer glyphs appear
+  if (!markdown.includes("❓") || !markdown.includes("✍️")) {
+    return Object.freeze([]);
+  }
+  const doc = parseJournalDocumentCached(path, markdown);
   const detected: DetectedManualReply[] = [];
 
   walkTasks(doc.tasks, (task) => {
@@ -166,11 +191,11 @@ export class ManualReplyWatcher {
 
   seedDocument(path: string, markdown: string): void {
     if (this.#disposed) return;
-    this.#seededPaths.add(path);
+    addBoundedSet(this.#seededPaths, path, MAX_SEEDED_PATHS);
     for (const item of detectManualRepliesInMarkdown(path, markdown)) {
       this.#clearTimer(item.key);
       this.#pendingByKey.delete(item.key);
-      this.#seenQuestionKeys.add(item.key);
+      addBoundedSet(this.#seenQuestionKeys, item.key, MAX_TRACKED_REPLY_KEYS);
     }
   }
 
@@ -200,12 +225,12 @@ export class ManualReplyWatcher {
       this.#clearTimer(key);
       this.#pendingByKey.delete(key);
       if (!this.#seenQuestionKeys.has(key)) {
-        this.#seenQuestionKeys.add(key);
+        addBoundedSet(this.#seenQuestionKeys, key, MAX_TRACKED_REPLY_KEYS);
         newlyAdded.push(key);
       }
     }
     if (slotKey && !this.#handledSlotKeys.has(slotKey)) {
-      this.#handledSlotKeys.add(slotKey);
+      addBoundedSet(this.#handledSlotKeys, slotKey, MAX_TRACKED_REPLY_KEYS);
       newlyAdded.push(`slot::${slotKey}`);
     }
     return Object.freeze(newlyAdded);
@@ -232,14 +257,14 @@ export class ManualReplyWatcher {
     try {
       const result = await this.#onNewManualReply(reply);
       if (result === false) {
-        this.#failedAnswerBySlot.set(slotKey, reply.answer);
+        setBoundedMap(this.#failedAnswerBySlot, slotKey, reply.answer, MAX_TRACKED_REPLY_KEYS);
         return false;
       }
       this.#failedAnswerBySlot.delete(slotKey);
-      this.#seenQuestionKeys.add(reply.key);
+      addBoundedSet(this.#seenQuestionKeys, reply.key, MAX_TRACKED_REPLY_KEYS);
       return true;
     } catch {
-      this.#failedAnswerBySlot.set(slotKey, reply.answer);
+      setBoundedMap(this.#failedAnswerBySlot, slotKey, reply.answer, MAX_TRACKED_REPLY_KEYS);
       return false;
     } finally {
       this.#inFlightKeys.delete(reply.key);
@@ -256,8 +281,8 @@ export class ManualReplyWatcher {
     const found = detectManualRepliesInMarkdown(path, markdown);
 
     if (!this.#seededPaths.has(path)) {
-      this.#seededPaths.add(path);
-      for (const item of found) this.#seenQuestionKeys.add(item.key);
+      addBoundedSet(this.#seededPaths, path, MAX_SEEDED_PATHS);
+      for (const item of found) addBoundedSet(this.#seenQuestionKeys, item.key, MAX_TRACKED_REPLY_KEYS);
       return Object.freeze([]);
     }
 

@@ -6,6 +6,7 @@ import type {
   CollectorScanResult,
   ProviderCatalogEntry,
 } from "../collector-types";
+import { IncrementalJsonlCursorStore } from "../jsonl-cursor";
 import { readSqliteRowsSafe } from "../sqlite-reader";
 import {
   asEpochMs,
@@ -16,10 +17,12 @@ import {
   createDirectorySessionCollector,
   createSqliteSessionCollector,
   DEFAULT_SQLITE_SESSION_QUERIES,
+  mapWithConcurrency,
   normalizeLocalWorkspacePath,
   parseJsonlText,
+  refreshSessionStatusForNow,
+  statSqliteFileStamp,
   summarizeToolInput,
-  yieldToEventLoop,
 } from "./provider-helpers";
 
 export const CN_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freeze([
@@ -215,21 +218,43 @@ export const deepseekHarnessCollector: AgentCollector = Object.freeze({
     let scannedFiles = legacyRes.scannedFiles;
 
     if (typeof host.readZstdText === "function") {
+      const store = options.cursorStore instanceof IncrementalJsonlCursorStore ? options.cursorStore : undefined;
       const zstdFiles = await host.listFilesRecursive(root, {
         extensions: [".zstd"],
         maxDepth: 5,
         ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
       });
-      for (const filePath of zstdFiles) {
+      const zstdResults = await mapWithConcurrency(zstdFiles, 4, async (filePath) => {
         const stat = await host.stat(filePath);
-        if (!stat || !stat.isFile || stat.sizeBytes === 0) continue;
-        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
+        if (!stat || !stat.isFile || stat.sizeBytes === 0) return undefined;
+        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) return undefined;
         scannedFiles += 1;
-        if (scannedFiles % 12 === 0) await yieldToEventLoop();
-        const decompressed = await host.readZstdText(filePath);
-        if (!decompressed) continue;
+
+        const cached = store?.getSessionEntry(filePath);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.sizeBytes === stat.sizeBytes) {
+          if (!cached.session) return undefined;
+          const refreshed = refreshSessionStatusForNow(
+            cached.session,
+            options.nowEpochMs,
+            cached.rawStatus,
+            cached.hasPendingQuestion,
+          );
+          if (refreshed !== cached.session) {
+            store!.setSessionEntry(filePath, { ...cached, session: refreshed });
+          }
+          return refreshed;
+        }
+
+        const decompressed = await host.readZstdText!(filePath);
+        if (!decompressed) {
+          store?.setSessionEntry(filePath, { mtimeMs: stat.mtimeMs, sizeBytes: stat.sizeBytes });
+          return undefined;
+        }
         const raw = parseJsonlText(decompressed);
-        if (raw.length === 0) continue;
+        if (raw.length === 0) {
+          store?.setSessionEntry(filePath, { mtimeMs: stat.mtimeMs, sizeBytes: stat.sizeBytes });
+          return undefined;
+        }
         const normalized = normalizeDeepSeekHarnessRecords(raw);
         const parentDirName = host.basename(host.dirname(filePath));
         const stem = host.basename(filePath).replace(/\.zstd$/i, "");
@@ -245,7 +270,15 @@ export const deepseekHarnessCollector: AgentCollector = Object.freeze({
           stat.mtimeMs,
           options.nowEpochMs,
         );
-        if (session) sessions.push(session);
+        store?.setSessionEntry(filePath, {
+          mtimeMs: stat.mtimeMs,
+          sizeBytes: stat.sizeBytes,
+          ...(session ? { session } : {}),
+        });
+        return session;
+      });
+      for (const s of zstdResults) {
+        if (s) sessions.push(s);
       }
     }
 
@@ -394,13 +427,28 @@ export const orcaCollector: AgentCollector = Object.freeze({
       scannedFiles += legacyRes.scannedFiles;
     }
 
+    const store = options.cursorStore instanceof IncrementalJsonlCursorStore ? options.cursorStore : undefined;
     for (const dbPath of dbPaths) {
       scannedFiles += 1;
+      const dbStamp = store ? await statSqliteFileStamp(host, dbPath) : undefined;
+      const cached = dbStamp ? store!.getSessionEntry(dbPath) : undefined;
+      if (cached && dbStamp && cached.auxStamp === dbStamp.stamp && cached.sessions) {
+        for (const s of cached.sessions) {
+          const refreshed = refreshSessionStatusForNow(s, options.nowEpochMs);
+          if (options.sinceEpochMs !== undefined && refreshed.lastActiveAtEpochMs < options.sinceEpochMs) {
+            continue;
+          }
+          sessions.push(refreshed);
+        }
+        continue;
+      }
+
       const res = await readSqliteRowsSafe(host, dbPath, [
         { sql: "SELECT session_id, record_json FROM agent_session_records ORDER BY rowid DESC LIMIT 300" },
         { sql: "SELECT session_id, record_json FROM agent_session_records LIMIT 300" },
       ]);
       if (!res.ok) continue;
+      const dbSessions: CollectedSession[] = [];
       for (const row of res.rows) {
         const rawJson = asString(row.record_json);
         if (!rawJson) continue;
@@ -417,7 +465,6 @@ export const orcaCollector: AgentCollector = Object.freeze({
         const createdAt = asEpochMs(rec.createdAt);
         const updatedAt = asEpochMs(rec.updatedAt) ?? createdAt;
         if (updatedAt === undefined) continue;
-        if (options.sinceEpochMs !== undefined && updatedAt < options.sinceEpochMs) continue;
 
         const handleChain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
         let nativeSessionId: string | undefined;
@@ -457,7 +504,20 @@ export const orcaCollector: AgentCollector = Object.freeze({
           options.nowEpochMs,
           true,
         );
-        if (built) sessions.push(built);
+        if (built) dbSessions.push(built);
+      }
+      if (store && dbStamp) {
+        store.setSessionEntry(dbPath, {
+          mtimeMs: dbStamp.effectiveMtimeMs,
+          sizeBytes: dbStamp.stat.sizeBytes,
+          auxStamp: dbStamp.stamp,
+          sessions: Object.freeze(dbSessions),
+        });
+      }
+      for (const built of dbSessions) {
+        if (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs) {
+          sessions.push(built);
+        }
       }
     }
 

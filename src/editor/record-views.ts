@@ -18,7 +18,7 @@ import type {
   BlockWriteQueue,
   JournalTextPort,
 } from "../workspace/block-write-queue";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
 
 export const refreshRecordViewsEffect = StateEffect.define<void>();
 
@@ -28,6 +28,8 @@ export interface RecordBlockViewState {
   readonly mode: RecordViewMode;
   readonly collapsed: boolean;
 }
+
+const MAX_RECORD_VIEW_STATE_ENTRIES = 500;
 
 /**
  * Pure ephemeral UI state store for per-block 4-View Record Display & Collapse (`M09`).
@@ -55,9 +57,18 @@ export class RecordViewStateStore {
     return this.#state.get(key) ?? Object.freeze({ mode: this.#defaultMode, collapsed: false });
   }
 
+  #setBounded(key: string, value: RecordBlockViewState): void {
+    if (this.#state.has(key)) this.#state.delete(key);
+    else if (this.#state.size >= MAX_RECORD_VIEW_STATE_ENTRIES) {
+      const oldest = this.#state.keys().next().value;
+      if (oldest !== undefined) this.#state.delete(oldest);
+    }
+    this.#state.set(key, value);
+  }
+
   setMode(key: string, mode: RecordViewMode): RecordBlockViewState {
     const next = Object.freeze({ ...this.get(key), mode });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -65,7 +76,7 @@ export class RecordViewStateStore {
   toggleCollapsed(key: string): RecordBlockViewState {
     const current = this.get(key);
     const next = Object.freeze({ ...current, collapsed: !current.collapsed });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -612,15 +623,21 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
 
-  const buildDecorations = (state: EditorState): DecorationSet => {
+  interface RecordViewsFieldState {
+    readonly decorations: DecorationSet;
+    readonly replaceRanges: readonly Readonly<{ readonly from: number; readonly to: number }>[];
+  }
+
+  const buildDecorations = (state: EditorState): RecordViewsFieldState => {
     const doc =
       state.field(docField, false)
-      ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
+      ?? parseJournalDocumentCached(deps.getActiveFilePath() ?? "", state.doc.toString());
     const path = doc.path;
     const tasksWithRounds: JournalTaskNode[] = [];
     walkTasksWithRounds(doc.tasks, tasksWithRounds);
 
     const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
+    const replaceRanges: Array<Readonly<{ readonly from: number; readonly to: number }>> = [];
     for (const task of tasksWithRounds) {
       const oneBased = task.lineNumber + 1;
       if (oneBased < 1 || oneBased > state.doc.lines) continue;
@@ -645,6 +662,7 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
       };
 
       const replaceRange = !toolbarOnly ? computeContiguousRoundsReplaceRange(state, task) : undefined;
+      if (replaceRange) replaceRanges.push(replaceRange);
       if (!toolbarOnly && replaceRange && !selectionOverlapsRange(state, replaceRange.from, replaceRange.to)) {
         widgets.push({
           from: replaceRange.from,
@@ -668,14 +686,17 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
     }
 
     widgets.sort((a, b) => a.from - b.from || a.to - b.to);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
+    return {
+      decorations: Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true),
+      replaceRanges,
+    };
   };
 
-  const decorationField = StateField.define<DecorationSet>({
+  const decorationField = StateField.define<RecordViewsFieldState>({
     create(state) {
       return buildDecorations(state);
     },
-    update(decorations, tr) {
+    update(prev, tr) {
       const shouldRefresh =
         tr.docChanged
         || tr.effects.some(
@@ -685,12 +706,21 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
             || effect.is(setJournalPathEffect),
         );
       if (shouldRefresh) return buildDecorations(tr.state);
-      if (tr.selection && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
-        return buildDecorations(tr.state);
+      if (
+        tr.selection
+        && prev.replaceRanges.length > 0
+        && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)
+      ) {
+        for (let i = 0; i < prev.replaceRanges.length; i += 1) {
+          const r = prev.replaceRanges[i]!;
+          if (selectionOverlapsRange(tr.startState, r.from, r.to) !== selectionOverlapsRange(tr.state, r.from, r.to)) {
+            return buildDecorations(tr.state);
+          }
+        }
       }
-      return decorations;
+      return prev;
     },
-    provide: (field) => EditorView.decorations.from(field),
+    provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
   });
 
   const storeBridge = ViewPlugin.fromClass(
@@ -732,7 +762,7 @@ export function createRecordViewsPostProcessor(
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
     if (!section) return;
-    const doc = parseJournalDocument(ctx.sourcePath, section.text);
+    const doc = parseJournalDocumentCached(ctx.sourcePath, section.text);
     const allTasksWithRounds: JournalTaskNode[] = [];
     walkTasksWithRounds(doc.tasks, allTasksWithRounds);
     const hasBounds = Number.isInteger(section.lineStart) && Number.isInteger(section.lineEnd);

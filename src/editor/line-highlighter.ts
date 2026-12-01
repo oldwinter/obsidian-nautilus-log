@@ -41,7 +41,7 @@ export function createLineHighlighterExtension(): Extension {
  * returning a disposer that immediately clears the timer and decoration.
  */
 export function pulseHighlightEditorLine(
-  view: Pick<EditorView, "dispatch">,
+  view: Pick<EditorView, "dispatch"> & Partial<Pick<EditorView, "dom">>,
   lineNumber: number,
   durationMs = 1_600,
 ): () => void {
@@ -50,7 +50,12 @@ export function pulseHighlightEditorLine(
   const clear = (): void => {
     if (cleared) return;
     cleared = true;
-    view.dispatch({ effects: highlightLineEffect.of(null) });
+    if (view.dom && !view.dom.isConnected) return;
+    try {
+      view.dispatch({ effects: highlightLineEffect.of(null) });
+    } catch {
+      // EditorView may have been detached or destroyed before the pulse elapsed
+    }
   };
   const timer = setTimeout(clear, Math.max(50, durationMs));
   return () => {

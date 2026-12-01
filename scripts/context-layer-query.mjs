@@ -28,7 +28,7 @@ const MIN_FUZZY_TRIGRAM_OVERLAP_RATIO = 0.25;
 
 /**
  * In-memory per-(vaultDir, memoryFolder) corpus cache keyed by relative path with `{ mtimeMs, size }`,
- * paired with a persistent incremental `:memory:` SQLite FTS5 trigram index and precomputed JS trigrams.
+ * paired with a persistent incremental `:memory:` SQLite FTS5 trigram index.
  * Long-lived `--mcp` stdio sessions only re-read and incrementally re-index changed files.
  */
 const corpusCacheByKey = new Map();
@@ -47,7 +47,7 @@ function closeCacheStateDb(state) {
     state.ftsStmtQueryAll = null;
     state.ftsStmtQueryKind = null;
     state.ftsInitialized = false;
-    state.ftsIndexedPaths.clear();
+    state.ftsRowidByPath.clear();
   }
 }
 
@@ -59,6 +59,9 @@ export function clearContextLayerCache() {
 }
 
 process.once("beforeExit", () => {
+  clearContextLayerCache();
+});
+process.once("exit", () => {
   clearContextLayerCache();
 });
 
@@ -111,12 +114,14 @@ function inlineYamlTagsHasPrivate(rawValue) {
     .some((token) => /^#?private(?:\/.+)?$/i.test(token));
 }
 
-function isPrivateMarkdown(relPath, content) {
-  if (/(?:^|\/)private\//i.test(relPath)) return true;
-  if (PRIVATE_BLOCK_MARKER_RE.test(content)) return true;
+function parseVaultNoteSinglePass(relPath, content, isMemory) {
+  if (/(?:^|\/)private\//i.test(relPath)) return { isPrivate: true };
+  if (PRIVATE_BLOCK_MARKER_RE.test(content)) return { isPrivate: true };
 
   const lines = content.split(/\r?\n/);
+  const fields = new Map();
   let bodyStart = 0;
+
   if (lines[0]?.replace(/^\uFEFF/, "") === "---") {
     let inTagsList = false;
     for (let i = 1; i < lines.length; i += 1) {
@@ -125,7 +130,13 @@ function isPrivateMarkdown(relPath, content) {
         bodyStart = i + 1;
         break;
       }
-      if (/^[ \t]*private[ \t]*:[ \t]*(?:true|"true"|'true')(?=[ \t]*(?:#.*)?$)/i.test(line)) return true;
+      if (/^[ \t]*private[ \t]*:[ \t]*(?:true|"true"|'true')(?=[ \t]*(?:#.*)?$)/i.test(line)) {
+        return { isPrivate: true };
+      }
+      const fmMatch = /^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/.exec(line);
+      if (fmMatch) {
+        fields.set(fmMatch[1].toLowerCase(), fmMatch[2].trim().replace(/^["']|["']$/g, ""));
+      }
       const trimmed = line.trim();
       if (!inTagsList) {
         const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
@@ -134,7 +145,7 @@ function isPrivateMarkdown(relPath, content) {
           if (rest === "" || rest.startsWith("#")) {
             inTagsList = true;
           } else if (inlineYamlTagsHasPrivate(rest)) {
-            return true;
+            return { isPrivate: true };
           }
         }
       } else if (/^[ \t]*-[ \t]+/.test(line)) {
@@ -143,75 +154,82 @@ function isPrivateMarkdown(relPath, content) {
           .replace(/[ \t]+#.*$/, "")
           .replace(/^["']|["']$/g, "")
           .trim();
-        if (/^#?private(?:\/.+)?$/i.test(item)) return true;
+        if (/^#?private(?:\/.+)?$/i.test(item)) return { isPrivate: true };
       } else if (trimmed.length > 0 && !trimmed.startsWith("#")) {
         inTagsList = false;
         const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
-        if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return true;
+        if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return { isPrivate: true };
       }
     }
   }
 
-  // Only skip CLOSED code fences so an unclosed backtick fence cannot mask `#private`
-  const closedFences = findClosedFenceLineRanges(lines, bodyStart);
-  for (let i = bodyStart; i < lines.length; i += 1) {
-    if (isLineInRanges(i, closedFences)) continue;
-    const withoutCode = lines[i].replace(/`[^`]*`/g, " ");
-    if (PRIVATE_TAG_RE.test(withoutCode)) return true;
+  // Only skip CLOSED code fences when `#private` actually appears in the content
+  if (/#private/i.test(content)) {
+    const closedFences = findClosedFenceLineRanges(lines, bodyStart);
+    for (let i = bodyStart; i < lines.length; i += 1) {
+      if (isLineInRanges(i, closedFences)) continue;
+      const line = lines[i];
+      if (!/#private/i.test(line)) continue;
+      const withoutCode = line.includes("`") ? line.replace(/`[^`]*`/g, " ") : line;
+      if (PRIVATE_TAG_RE.test(withoutCode)) return { isPrivate: true };
+    }
   }
-  return false;
-}
 
-function stripFrontmatterAndAiSubtrees(content) {
-  const lines = content.split(/\r?\n/);
-  let start = 0;
-  if (lines[0]?.replace(/^\uFEFF/, "") === "---") {
-    for (let i = 1; i < lines.length; i += 1) {
-      if (lines[i] === "---" || lines[i] === "...") {
-        start = i + 1;
+  let validMemory = true;
+  if (isMemory) {
+    const stateVal = (fields.get("state") ?? fields.get("status") ?? "").toLowerCase();
+    validMemory = stateVal === "有效" || stateVal === "valid" || stateVal === "approved";
+    if (!validMemory) {
+      return { isPrivate: false, validMemory: false, fields, body: "" };
+    }
+  }
+
+  const kept = [];
+  let skipIndent = null;
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    const line = lines[i];
+    let indent = 0;
+    let firstNonWs = 0;
+    while (firstNonWs < line.length) {
+      const ch = line.charCodeAt(firstNonWs);
+      if (ch === 32) {
+        indent += 1;
+        firstNonWs += 1;
+      } else if (ch === 9) {
+        indent += 4;
+        firstNonWs += 1;
+      } else {
         break;
       }
     }
-  }
-  const kept = [];
-  let skipIndent = null;
-  for (let i = start; i < lines.length; i += 1) {
-    const line = lines[i];
-    const ws = /^([ \t]*)/.exec(line)[1];
-    const indent = ws.replace(/\t/g, "    ").length;
+    const isBlank = firstNonWs === line.length;
     if (skipIndent !== null) {
-      if (line.trim() === "" || indent <= skipIndent) {
+      if (isBlank || indent <= skipIndent) {
         skipIndent = null;
       } else {
         continue;
       }
     }
-    if (AI_CHILD_MARKER_RE.test(line)) {
-      skipIndent = indent;
-      continue;
-    }
-    if (indent > 0 && line.includes("agent-deck://")) {
-      skipIndent = indent;
-      continue;
+    if (!isBlank) {
+      const firstChar = line.charCodeAt(firstNonWs);
+      if ((firstChar === 45 || firstChar === 43 || firstChar === 42) && AI_CHILD_MARKER_RE.test(line)) {
+        skipIndent = indent;
+        continue;
+      }
+      if (indent > 0 && line.includes("agent-deck://")) {
+        skipIndent = indent;
+        continue;
+      }
     }
     kept.push(line);
   }
-  return kept.join("\n").trim();
-}
 
-function parseFrontmatterFields(content) {
-  const fields = new Map();
-  const lines = content.split(/\r?\n/);
-  if (lines[0]?.replace(/^\uFEFF/, "") !== "---") return fields;
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (line === "---" || line === "...") break;
-    const m = /^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/.exec(line);
-    if (m) {
-      fields.set(m[1].toLowerCase(), m[2].trim().replace(/^["']|["']$/g, ""));
-    }
-  }
-  return fields;
+  return {
+    isPrivate: false,
+    validMemory,
+    fields,
+    body: kept.join("\n").trim(),
+  };
 }
 
 function walkVaultMarkdownStats(vaultDir, currentDir = vaultDir, results = [], visitedDirs = new Set()) {
@@ -282,7 +300,7 @@ function getOrCreateCacheState(vaultDir, memoryFolder) {
       ftsStmtInsert: null,
       ftsStmtQueryAll: null,
       ftsStmtQueryKind: null,
-      ftsIndexedPaths: new Set(),
+      ftsRowidByPath: new Map(),
     };
     corpusCacheByKey.set(cacheKey, state);
   }
@@ -322,9 +340,9 @@ function loadCachedVaultEntries(vaultDir, memoryFolder) {
     }
 
     addedOrModifiedPaths.push(item.relPath);
-    const isPrivate = isPrivateMarkdown(item.relPath, content);
     const isMemory = item.relPath.startsWith(cleanMemFolder);
-    if (isPrivate) {
+    const parsed = parseVaultNoteSinglePass(item.relPath, content, isMemory);
+    if (parsed.isPrivate) {
       entryMap.set(item.relPath, {
         mtimeMs: item.mtimeMs,
         size: item.size,
@@ -336,41 +354,47 @@ function loadCachedVaultEntries(vaultDir, memoryFolder) {
       continue;
     }
 
-    const fm = parseFrontmatterFields(content);
-    let validMemory = true;
-    if (isMemory) {
-      const stateVal = (fm.get("state") ?? fm.get("status") ?? "").toLowerCase();
-      validMemory = stateVal === "有效" || stateVal === "valid" || stateVal === "approved";
+    if (isMemory && !parsed.validMemory) {
+      entryMap.set(item.relPath, {
+        mtimeMs: item.mtimeMs,
+        size: item.size,
+        isPrivate: false,
+        isMemory: true,
+        validMemory: false,
+        doc: null,
+      });
+      continue;
     }
+
+    const fm = parsed.fields;
     const title = fm.get("title") || path.basename(item.relPath, ".md");
-    const body = stripFrontmatterAndAiSubtrees(content);
+    const body = parsed.body;
     const titleLower = title.toLowerCase();
     const hayLower = `${titleLower}\n${body.toLowerCase()}`;
-    const trigrams = buildTrigrams(hayLower.slice(0, 8000));
     entryMap.set(item.relPath, {
       mtimeMs: item.mtimeMs,
       size: item.size,
       isPrivate: false,
       isMemory,
-      validMemory,
+      validMemory: parsed.validMemory,
       doc: {
         path: item.relPath,
         kind: isMemory ? "memory" : "note",
         title,
         titleLower,
         hayLower,
-        trigrams,
         type: fm.get("type") || undefined,
         project: fm.get("project") || undefined,
         source: fm.get("source") || undefined,
         date: fm.get("date") || undefined,
-        body,
+        excerpt: body.slice(0, 320),
+        pendingFtsBody: body,
       },
     });
   }
 
   // Prune deleted files from cache
-  for (const key of [...entryMap.keys()]) {
+  for (const key of entryMap.keys()) {
     if (!activePaths.has(key)) {
       entryMap.delete(key);
       removedPaths.push(key);
@@ -379,7 +403,6 @@ function loadCachedVaultEntries(vaultDir, memoryFolder) {
 
   return {
     state,
-    entries: [...entryMap.values()],
     addedOrModifiedPaths,
     removedPaths,
     diskReads,
@@ -406,11 +429,19 @@ function prepareQueryFeatures(query) {
     ? qLower.split(/[\s,.;:!?/\\()[\]{}，。；：！？]+/).filter((t) => t.length >= 2)
     : [];
   const qGrams = qLower ? buildTrigrams(qLower) : new Set();
-  return { qLower, tokens, qGrams };
+  let qGramsHaveSpace = false;
+  for (const g of qGrams) {
+    if (g.includes(" ")) {
+      qGramsHaveSpace = true;
+      break;
+    }
+  }
+  const qGramsList = [...qGrams];
+  return { qLower, tokens, qGramsList, qGramsHaveSpace };
 }
 
 function scorePureTrigram(queryFeatures, doc) {
-  const { qLower, tokens, qGrams } = queryFeatures;
+  const { qLower, tokens, qGramsList, qGramsHaveSpace } = queryFeatures;
   if (!qLower) return 1;
   const titleLower = doc.titleLower;
   const hay = doc.hayLower;
@@ -421,7 +452,8 @@ function scorePureTrigram(queryFeatures, doc) {
     score += 20;
     hasDirectHit = true;
   }
-  if (hay.includes(qLower)) {
+  const directHayIdx = hay.indexOf(qLower);
+  if (directHayIdx >= 0) {
     score += 10;
     hasDirectHit = true;
   }
@@ -436,14 +468,21 @@ function scorePureTrigram(queryFeatures, doc) {
     }
   }
 
-  if (qGrams.size > 0) {
-    const hayGrams = doc.trigrams;
+  const gramCount = qGramsList.length;
+  if (gramCount > 0) {
     let overlap = 0;
-    for (const g of qGrams) {
-      if (hayGrams.has(g)) overlap += 1;
+    if (directHayIdx >= 0 && !qGramsHaveSpace && directHayIdx + qLower.length <= 8000) {
+      overlap = gramCount;
+    } else {
+      const slice = hay.length > 8000 ? hay.slice(0, 8000) : hay;
+      const target =
+        qGramsHaveSpace && /[\r\n\t]|  /.test(slice) ? slice.replace(/\s+/g, " ").trim() : slice;
+      for (let i = 0; i < gramCount; i += 1) {
+        if (target.includes(qGramsList[i])) overlap += 1;
+      }
     }
-    const ratio = overlap / qGrams.size;
-    if (hasDirectHit || qGrams.size < 3 || ratio >= MIN_FUZZY_TRIGRAM_OVERLAP_RATIO) {
+    const ratio = overlap / gramCount;
+    if (hasDirectHit || gramCount < 3 || ratio >= MIN_FUZZY_TRIGRAM_OVERLAP_RATIO) {
       score += ratio * 15;
     }
   }
@@ -464,14 +503,22 @@ async function syncAndQuerySqliteFts5(state, addedOrModifiedPaths, removedPaths,
   let ftsRebuilds = 0;
 
   if (state.ftsAvailable === false) {
+    for (const relPath of addedOrModifiedPaths) {
+      const entry = state.entries.get(relPath);
+      if (entry?.doc) entry.doc.pendingFtsBody = null;
+    }
     return { boostByPath: null, ftsInserts, ftsDeletes, ftsRebuilds };
   }
 
+  let inTx = false;
   try {
     if (!state.ftsInitialized) {
       const sqliteMod = await loadOptionalSqliteModule();
       if (!sqliteMod?.DatabaseSync) {
         state.ftsAvailable = false;
+        for (const entry of state.entries.values()) {
+          if (entry.doc) entry.doc.pendingFtsBody = null;
+        }
         return { boostByPath: null, ftsInserts, ftsDeletes, ftsRebuilds };
       }
       const db = new sqliteMod.DatabaseSync(":memory:");
@@ -480,7 +527,7 @@ async function syncAndQuerySqliteFts5(state, addedOrModifiedPaths, removedPaths,
       );
       state.ftsDb = db;
       state.ftsAvailable = true;
-      state.ftsStmtDelete = db.prepare("DELETE FROM docs WHERE path = ?");
+      state.ftsStmtDelete = db.prepare("DELETE FROM docs WHERE rowid = ?");
       state.ftsStmtInsert = db.prepare("INSERT INTO docs (path, kind, title, body) VALUES (?, ?, ?, ?)");
       state.ftsStmtQueryAll = db.prepare(
         "SELECT path, bm25(docs) AS rank FROM docs WHERE docs MATCH ? ORDER BY rank LIMIT 50",
@@ -488,41 +535,72 @@ async function syncAndQuerySqliteFts5(state, addedOrModifiedPaths, removedPaths,
       state.ftsStmtQueryKind = db.prepare(
         "SELECT path, bm25(docs) AS rank FROM docs WHERE docs MATCH ? AND kind = ? ORDER BY rank LIMIT 50",
       );
+      db.exec("BEGIN IMMEDIATE");
+      inTx = true;
       for (const [relPath, entry] of state.entries.entries()) {
         if (!isIndexableEntry(entry)) continue;
-        state.ftsStmtInsert.run(entry.doc.path, entry.doc.kind, entry.doc.title, entry.doc.body);
-        state.ftsIndexedPaths.add(relPath);
+        const body = entry.doc.pendingFtsBody ?? entry.doc.excerpt;
+        const info = state.ftsStmtInsert.run(entry.doc.path, entry.doc.kind, entry.doc.title, body);
+        state.ftsRowidByPath.set(relPath, Number(info.lastInsertRowid));
+        entry.doc.pendingFtsBody = null;
         ftsInserts += 1;
       }
+      db.exec("COMMIT");
+      inTx = false;
       state.ftsInitialized = true;
       ftsRebuilds = 1;
-    } else {
+    } else if (removedPaths.length > 0 || addedOrModifiedPaths.length > 0) {
+      state.ftsDb.exec("BEGIN IMMEDIATE");
+      inTx = true;
       for (const relPath of removedPaths) {
-        if (state.ftsIndexedPaths.has(relPath)) {
-          state.ftsStmtDelete.run(relPath);
-          state.ftsIndexedPaths.delete(relPath);
+        const rowid = state.ftsRowidByPath.get(relPath);
+        if (rowid !== undefined) {
+          state.ftsStmtDelete.run(rowid);
+          state.ftsRowidByPath.delete(relPath);
           ftsDeletes += 1;
         }
       }
       for (const relPath of addedOrModifiedPaths) {
-        if (state.ftsIndexedPaths.has(relPath)) {
-          state.ftsStmtDelete.run(relPath);
-          state.ftsIndexedPaths.delete(relPath);
+        const existingRowid = state.ftsRowidByPath.get(relPath);
+        if (existingRowid !== undefined) {
+          state.ftsStmtDelete.run(existingRowid);
+          state.ftsRowidByPath.delete(relPath);
           ftsDeletes += 1;
         }
         const entry = state.entries.get(relPath);
         if (isIndexableEntry(entry)) {
-          state.ftsStmtInsert.run(entry.doc.path, entry.doc.kind, entry.doc.title, entry.doc.body);
-          state.ftsIndexedPaths.add(relPath);
+          const body = entry.doc.pendingFtsBody ?? entry.doc.excerpt;
+          const info = state.ftsStmtInsert.run(entry.doc.path, entry.doc.kind, entry.doc.title, body);
+          state.ftsRowidByPath.set(relPath, Number(info.lastInsertRowid));
+          entry.doc.pendingFtsBody = null;
           ftsInserts += 1;
         }
       }
+      state.ftsDb.exec("COMMIT");
+      inTx = false;
     }
-
-    if (!query.trim() || state.ftsIndexedPaths.size === 0) {
-      return { boostByPath: new Map(), ftsInserts, ftsDeletes, ftsRebuilds };
+  } catch {
+    if (inTx && state.ftsDb) {
+      try {
+        state.ftsDb.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
     }
+    closeCacheStateDb(state);
+    state.ftsAvailable = false;
+    for (const entry of state.entries.values()) {
+      if (entry.doc) entry.doc.pendingFtsBody = null;
+    }
+    return { boostByPath: null, ftsInserts: 0, ftsDeletes: 0, ftsRebuilds: 0 };
+  }
 
+  if (!query.trim() || state.ftsRowidByPath.size === 0) {
+    return { boostByPath: new Map(), ftsInserts, ftsDeletes, ftsRebuilds };
+  }
+
+  // Isolate per-query errors so an unusual query syntax never disables the healthy FTS5 index.
+  try {
     const q = `"${query.replaceAll('"', '""')}"`;
     const rows =
       mode === "memories"
@@ -538,10 +616,22 @@ async function syncAndQuerySqliteFts5(state, addedOrModifiedPaths, removedPaths,
     }
     return { boostByPath, ftsInserts, ftsDeletes, ftsRebuilds };
   } catch {
-    closeCacheStateDb(state);
-    state.ftsAvailable = false;
-    return { boostByPath: null, ftsInserts: 0, ftsDeletes: 0, ftsRebuilds: 0 };
+    return { boostByPath: new Map(), ftsInserts, ftsDeletes, ftsRebuilds };
   }
+}
+
+function formatResultItem(doc, score) {
+  return {
+    path: doc.path,
+    kind: doc.kind,
+    title: doc.title,
+    ...(doc.type ? { type: doc.type } : {}),
+    ...(doc.project ? { project: doc.project } : {}),
+    ...(doc.source ? { source: doc.source } : {}),
+    ...(doc.date ? { date: doc.date } : {}),
+    excerpt: doc.excerpt,
+    score,
+  };
 }
 
 export async function queryVaultContext({
@@ -551,12 +641,12 @@ export async function queryVaultContext({
   mode = "all",
   memoryFolder = "记忆",
 }) {
-  const { state, entries, addedOrModifiedPaths, removedPaths, diskReads, cacheHits } =
+  const { state, addedOrModifiedPaths, removedPaths, diskReads, cacheHits } =
     loadCachedVaultEntries(vaultDir, memoryFolder);
-  const docs = [];
-  let skippedPrivateCount = 0;
 
-  for (const entry of entries) {
+  let indexedCount = 0;
+  let skippedPrivateCount = 0;
+  for (const entry of state.entries.values()) {
     if (entry.isPrivate) {
       skippedPrivateCount += 1;
       continue;
@@ -564,37 +654,61 @@ export async function queryVaultContext({
     if (mode === "memories" && !entry.isMemory) continue;
     if (mode === "notes" && entry.isMemory) continue;
     if (entry.isMemory && !entry.validMemory) continue;
-    if (entry.doc) docs.push(entry.doc);
+    if (entry.doc) indexedCount += 1;
   }
 
   const fts = await syncAndQuerySqliteFts5(state, addedOrModifiedPaths, removedPaths, mode, query);
-  const queryFeatures = prepareQueryFeatures(query);
-  const ranked = docs
-    .map((doc) => {
-      const base = scorePureTrigram(queryFeatures, doc);
-      const boost = fts.boostByPath?.get(doc.path) ?? 0;
-      const score = Number((base + boost).toFixed(3));
-      return {
-        path: doc.path,
-        kind: doc.kind,
-        title: doc.title,
-        ...(doc.type ? { type: doc.type } : {}),
-        ...(doc.project ? { project: doc.project } : {}),
-        ...(doc.source ? { source: doc.source } : {}),
-        ...(doc.date ? { date: doc.date } : {}),
-        excerpt: doc.body.slice(0, 320),
-        score,
-      };
-    })
-    .filter((item) => item.score > 0 || !query.trim())
-    .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path))
-    .slice(0, Math.max(1, Math.min(50, limit)));
+  const cap = Math.max(1, Math.min(50, limit));
+  const queryTrimmed = query.trim();
+
+  let ranked;
+  if (!queryTrimmed) {
+    const allDocs = [];
+    for (const entry of state.entries.values()) {
+      if (entry.isPrivate || !entry.doc) continue;
+      if (mode === "memories" && !entry.isMemory) continue;
+      if (mode === "notes" && entry.isMemory) continue;
+      if (entry.isMemory && !entry.validMemory) continue;
+      allDocs.push(entry.doc);
+    }
+    allDocs.sort((a, b) => a.path.localeCompare(b.path));
+    ranked = allDocs.slice(0, cap).map((doc) => formatResultItem(doc, 1));
+  } else {
+    const queryFeatures = prepareQueryFeatures(query);
+    const useFtsCandidatesOnly = Boolean(fts.boostByPath && fts.boostByPath.size >= cap);
+    const scored = [];
+    if (useFtsCandidatesOnly) {
+      for (const [relPath, boost] of fts.boostByPath.entries()) {
+        const entry = state.entries.get(relPath);
+        if (!entry || entry.isPrivate || !entry.doc) continue;
+        if (mode === "memories" && !entry.isMemory) continue;
+        if (mode === "notes" && entry.isMemory) continue;
+        if (entry.isMemory && !entry.validMemory) continue;
+        const base = scorePureTrigram(queryFeatures, entry.doc);
+        const score = Number((base + boost).toFixed(3));
+        if (score > 0) scored.push(formatResultItem(entry.doc, score));
+      }
+    } else {
+      for (const entry of state.entries.values()) {
+        if (entry.isPrivate || !entry.doc) continue;
+        if (mode === "memories" && !entry.isMemory) continue;
+        if (mode === "notes" && entry.isMemory) continue;
+        if (entry.isMemory && !entry.validMemory) continue;
+        const base = scorePureTrigram(queryFeatures, entry.doc);
+        const boost = fts.boostByPath?.get(entry.doc.path) ?? 0;
+        const score = Number((base + boost).toFixed(3));
+        if (score > 0) scored.push(formatResultItem(entry.doc, score));
+      }
+    }
+    scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+    ranked = scored.slice(0, cap);
+  }
 
   return {
     vaultDir,
     query,
     mode,
-    indexedCount: docs.length,
+    indexedCount,
     skippedPrivateCount,
     diskReads,
     cacheHits,

@@ -139,7 +139,7 @@ export class MenubarBridge {
   #unsubscribe: (() => void) | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
-  #lastSerialized = "";
+  #lastSemanticSignature = "";
 
   constructor(deps: MenubarBridgeDependencies) {
     this.#deps = deps;
@@ -190,10 +190,13 @@ export class MenubarBridge {
       ...(locale ? { locale } : {}),
       resolvedLines,
     });
+    // Exclude volatile `updatedAt` timestamp so identical idle polls perform zero disk writes
+    const { updatedAt: _ignoredUpdatedAt, ...semanticBody } = payload;
+    const semanticSignature = JSON.stringify(semanticBody);
+    if (semanticSignature === this.#lastSemanticSignature) return false;
     const json = `${JSON.stringify(payload, null, 2)}\n`;
-    if (json === this.#lastSerialized) return false;
     const written = await this.#deps.host.writeTextAtomic(this.#statePath, json);
-    if (written) this.#lastSerialized = json;
+    if (written) this.#lastSemanticSignature = semanticSignature;
     return written;
   }
 

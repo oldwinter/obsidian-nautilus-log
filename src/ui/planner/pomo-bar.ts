@@ -88,6 +88,7 @@ export interface V2HeaderStackOptions {
 export interface RenderedV2HeaderStack {
   readonly element: HTMLElement;
   updateHoveredSpan(span: PackedInnerTrackSpan | null): void;
+  updatePomodoroCountdown?(projection: PomodoroProjection): void;
   readonly cleanup: () => void;
 }
 
@@ -179,14 +180,19 @@ export function renderV2HeaderStack(
   // 3. Compact Pomodoro Preset / Active Countdown Bar
   const pomoBar = el(doc, "div", "spiral-day-v2__pomo-bar");
   pomoBar.dataset.active = String(options.pomodoro.active);
+  let activeCountdownEl: HTMLSpanElement | undefined;
+  const formatActiveCountdownText = (pomo: PomodoroProjection): string => {
+    const endLabel = pomo.plannedEndMinutesOfDay !== null
+      ? formatClockHHMM(pomo.plannedEndMinutesOfDay)
+      : "--:--";
+    const taskPart = pomo.boundTask ? ` · ${pomo.boundTask.title}` : "";
+    return `🍅 ${pomo.countdownLabel} → ${endLabel}${taskPart}`;
+  };
 
   if (options.pomodoro.active) {
     const status = el(doc, "span", "spiral-day-v2__pomo-countdown");
-    const endLabel = options.pomodoro.plannedEndMinutesOfDay !== null
-      ? formatClockHHMM(options.pomodoro.plannedEndMinutesOfDay)
-      : "--:--";
-    const taskPart = options.pomodoro.boundTask ? ` · ${options.pomodoro.boundTask.title}` : "";
-    status.textContent = `🍅 ${options.pomodoro.countdownLabel} → ${endLabel}${taskPart}`;
+    status.textContent = formatActiveCountdownText(options.pomodoro);
+    activeCountdownEl = status;
     pomoBar.append(status);
 
     if (options.pomodoro.overlappingFixedEvents.length > 0) {
@@ -307,6 +313,11 @@ export function renderV2HeaderStack(
   return Object.freeze({
     element: stack,
     updateHoveredSpan,
+    updatePomodoroCountdown: (nextPomo: PomodoroProjection) => {
+      if (activeCountdownEl) {
+        activeCountdownEl.textContent = formatActiveCountdownText(nextPomo);
+      }
+    },
     cleanup: () => {
       detailCleanup?.();
       detailCleanup = undefined;

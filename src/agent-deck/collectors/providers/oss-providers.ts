@@ -6,6 +6,7 @@ import type {
   CollectorScanResult,
   ProviderCatalogEntry,
 } from "../collector-types";
+import { IncrementalJsonlCursorStore } from "../jsonl-cursor";
 import {
   asEpochMs,
   asRecord,
@@ -14,9 +15,10 @@ import {
   createDirectorySessionCollector,
   createSqliteSessionCollector,
   DEFAULT_SQLITE_SESSION_QUERIES,
+  mapWithConcurrency,
   normalizeLocalWorkspacePath,
+  refreshSessionStatusForNow,
   summarizeText,
-  yieldToEventLoop,
 } from "./provider-helpers";
 
 export const OSS_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freeze([
@@ -160,30 +162,63 @@ export const grokBotCollector: AgentCollector = Object.freeze({
     const sessions: CollectedSession[] = [...legacyRes.sessions];
     let scannedFiles = legacyRes.scannedFiles;
 
+    const store = options.cursorStore instanceof IncrementalJsonlCursorStore ? options.cursorStore : undefined;
     for (const root of existingRoots) {
       const blobs = await host.listFilesRecursive(root, {
         extensions: [".blob"],
         maxDepth: 2,
         ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
       });
-      for (const blobPath of blobs) {
+      const blobResults = await mapWithConcurrency(blobs, 8, async (blobPath) => {
         const stat = await host.stat(blobPath);
-        if (!stat || !stat.isFile || stat.sizeBytes === 0 || stat.sizeBytes > 1_000_000) continue;
-        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
+        if (!stat || !stat.isFile || stat.sizeBytes === 0 || stat.sizeBytes > 1_000_000) return [];
+        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) return [];
         scannedFiles += 1;
-        if (scannedFiles % 16 === 0) await yieldToEventLoop();
+
+        const cached = store?.getSessionEntry(blobPath);
+        if (cached && cached.mtimeMs === stat.mtimeMs && cached.sizeBytes === stat.sizeBytes && cached.sessions) {
+          const out: CollectedSession[] = [];
+          for (const s of cached.sessions) {
+            const refreshed = refreshSessionStatusForNow(s, options.nowEpochMs);
+            if (options.sinceEpochMs === undefined || refreshed.lastActiveAtEpochMs >= options.sinceEpochMs) {
+              out.push(refreshed);
+            }
+          }
+          return out;
+        }
+
         const rawText = await host.readText(blobPath);
-        if (!rawText || !rawText.includes('"rows"')) continue;
+        if (!rawText || !rawText.includes('"rows"')) {
+          store?.setSessionEntry(blobPath, {
+            mtimeMs: stat.mtimeMs,
+            sizeBytes: stat.sizeBytes,
+            sessions: Object.freeze([]),
+          });
+          return [];
+        }
         let parsed: unknown;
         try {
           parsed = JSON.parse(rawText) as unknown;
         } catch {
-          continue;
+          store?.setSessionEntry(blobPath, {
+            mtimeMs: stat.mtimeMs,
+            sizeBytes: stat.sizeBytes,
+            sessions: Object.freeze([]),
+          });
+          return [];
         }
         const rootObj = asRecord(parsed);
         const valueObj = asRecord(rootObj?.value);
         const rows = Array.isArray(valueObj?.rows) ? valueObj.rows : undefined;
-        if (!rows || rows.length === 0) continue;
+        if (!rows || rows.length === 0) {
+          store?.setSessionEntry(blobPath, {
+            mtimeMs: stat.mtimeMs,
+            sizeBytes: stat.sizeBytes,
+            sessions: Object.freeze([]),
+          });
+          return [];
+        }
+        const allBuilt: CollectedSession[] = [];
         for (const rawRow of rows) {
           const row = asRecord(rawRow);
           if (!row) continue;
@@ -210,11 +245,18 @@ export const grokBotCollector: AgentCollector = Object.freeze({
             stat.mtimeMs,
             options.nowEpochMs,
           );
-          if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
-            sessions.push(built);
-          }
+          if (built) allBuilt.push(built);
         }
-      }
+        store?.setSessionEntry(blobPath, {
+          mtimeMs: stat.mtimeMs,
+          sizeBytes: stat.sizeBytes,
+          sessions: Object.freeze(allBuilt),
+        });
+        return allBuilt.filter(
+          (built) => options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs,
+        );
+      });
+      for (const batch of blobResults) sessions.push(...batch);
     }
 
     return Object.freeze({

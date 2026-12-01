@@ -1,5 +1,5 @@
-import type { LocalHostPort } from "../host/host-port";
-import type { FileByteCursor, IncrementalCursorPort } from "./collector-types";
+import type { HostFileStat, LocalHostPort } from "../host/host-port";
+import type { CollectedSession, FileByteCursor, IncrementalCursorPort } from "./collector-types";
 
 export interface IncrementalJsonlResult {
   readonly changed: boolean;
@@ -9,13 +9,48 @@ export interface IncrementalJsonlResult {
   readonly cursor: FileByteCursor | undefined;
 }
 
+export interface ScanJsonlIncrementalOptions {
+  /** Reuse a stat already obtained by the caller to avoid double-stat I/O. */
+  readonly stat?: HostFileStat;
+  /**
+   * When `false`, skips storing raw JSONL objects in `#cachedRecords` (used by
+   * incremental session accumulators so retained heap stays O(sessions) instead of O(raw logs)).
+   * Defaults to `true` for backwards-compatible raw-record callers.
+   */
+  readonly retainRawRecords?: boolean;
+}
+
+export interface CachedSessionEntry {
+  readonly mtimeMs: number;
+  readonly sizeBytes: number;
+  readonly auxStamp?: string;
+  readonly session?: CollectedSession;
+  readonly sessions?: readonly CollectedSession[];
+  readonly accumulator?: unknown;
+  readonly rawStatus?: unknown;
+  readonly hasPendingQuestion?: boolean;
+  readonly sessionRawStatuses?: readonly Readonly<{
+    readonly rawStatus?: unknown;
+    readonly hasPendingQuestion?: boolean;
+  }>[];
+}
+
+interface AuxCacheEntry {
+  readonly stamp: string;
+  readonly mtimeMs: number;
+  readonly value: unknown;
+}
+
 /**
- * In-memory byte-offset + mtimeMs cursor store for sub-80ms incremental JSONL scans.
- * Also retains parsed records per file so incremental rescans append cleanly without re-reading history.
+ * In-memory byte-offset + mtimeMs cursor store for sub-25ms incremental collector scans.
+ * Stores compact parsed-session caches & incremental accumulators by `(mtimeMs, sizeBytes)`
+ * so warm polls avoid re-reading and re-parsing unchanged transcripts, JSON, `.zstd`, and SQLite files.
  */
 export class IncrementalJsonlCursorStore implements IncrementalCursorPort {
   readonly #cursors = new Map<string, FileByteCursor>();
   readonly #cachedRecords = new Map<string, Readonly<Record<string, unknown>>[]>();
+  readonly #sessionCache = new Map<string, CachedSessionEntry>();
+  readonly #auxCache = new Map<string, AuxCacheEntry>();
 
   get(path: string): FileByteCursor | undefined {
     return this.#cursors.get(path);
@@ -28,11 +63,15 @@ export class IncrementalJsonlCursorStore implements IncrementalCursorPort {
   delete(path: string): void {
     this.#cursors.delete(path);
     this.#cachedRecords.delete(path);
+    this.#sessionCache.delete(path);
+    this.#auxCache.delete(path);
   }
 
   clear(): void {
     this.#cursors.clear();
     this.#cachedRecords.clear();
+    this.#sessionCache.clear();
+    this.#auxCache.clear();
   }
 
   cachedRecordsFor(path: string): readonly Readonly<Record<string, unknown>>[] {
@@ -43,9 +82,79 @@ export class IncrementalJsonlCursorStore implements IncrementalCursorPort {
     this.#cachedRecords.set(path, records);
   }
 
-  get size(): number {
-    return this.#cursors.size;
+  getSessionEntry(key: string): CachedSessionEntry | undefined {
+    return this.#sessionCache.get(key);
   }
+
+  setSessionEntry(key: string, entry: CachedSessionEntry): void {
+    this.#sessionCache.set(key, entry);
+  }
+
+  deleteSessionEntry(key: string): void {
+    this.#sessionCache.delete(key);
+  }
+
+  getAuxCache<T>(key: string, stamp: string): T | undefined {
+    const entry = this.#auxCache.get(key);
+    if (!entry || entry.stamp !== stamp) return undefined;
+    return entry.value as T;
+  }
+
+  setAuxCache(key: string, stamp: string, value: unknown, mtimeMs: number): void {
+    this.#auxCache.set(key, { stamp, value, mtimeMs });
+  }
+
+  /**
+   * Prunes cached cursors, raw records, and parsed-session entries whose `mtimeMs`
+   * fell outside the active history window so long-running sessions stay bounded in memory.
+   */
+  pruneStale(cutoffEpochMs: number): number {
+    let removed = 0;
+    for (const [key, cursor] of this.#cursors) {
+      if (cursor.mtimeMs < cutoffEpochMs) {
+        this.#cursors.delete(key);
+        this.#cachedRecords.delete(key);
+        removed += 1;
+      }
+    }
+    for (const [key, entry] of this.#sessionCache) {
+      if (entry.mtimeMs < cutoffEpochMs) {
+        this.#sessionCache.delete(key);
+        removed += 1;
+      }
+    }
+    for (const [key, entry] of this.#auxCache) {
+      if (entry.mtimeMs < cutoffEpochMs) {
+        this.#auxCache.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  get size(): number {
+    return Math.max(this.#cursors.size, this.#sessionCache.size);
+  }
+}
+
+function detachCarryString(str: string): string {
+  const len = str.length;
+  if (len === 0) return "";
+  if (len <= 4_096) {
+    const codes = new Array<number>(len);
+    for (let i = 0; i < len; i += 1) codes[i] = str.charCodeAt(i);
+    return String.fromCharCode(...codes);
+  }
+  let out = "";
+  const chunk = new Array<number>(4_096);
+  for (let offset = 0; offset < len; offset += 4_096) {
+    const end = Math.min(len, offset + 4_096);
+    const size = end - offset;
+    chunk.length = size;
+    for (let i = 0; i < size; i += 1) chunk[i] = str.charCodeAt(offset + i);
+    out += String.fromCharCode(...chunk);
+  }
+  return out;
 }
 
 function parseJsonLines(
@@ -108,8 +217,9 @@ export async function scanJsonlIncremental(
   host: LocalHostPort,
   filePath: string,
   cursorStore?: IncrementalCursorPort,
+  options?: ScanJsonlIncrementalOptions,
 ): Promise<IncrementalJsonlResult> {
-  const stat = await host.stat(filePath);
+  const stat = options?.stat ?? (await host.stat(filePath));
   if (!stat || !stat.isFile) {
     cursorStore?.delete(filePath);
     return Object.freeze({
@@ -184,11 +294,11 @@ export async function scanJsonlIncremental(
     byteOffset: offset,
     mtimeMs: latestMtimeMs,
     sizeBytes: latestTotalSize,
-    carryLine: carry,
+    carryLine: carry.length > 0 ? detachCarryString(carry) : "",
   });
   cursorStore?.set(nextCursor);
 
-  if (cursorStore instanceof IncrementalJsonlCursorStore) {
+  if (options?.retainRawRecords !== false && cursorStore instanceof IncrementalJsonlCursorStore) {
     const existing = wasTruncated ? [] : [...cursorStore.cachedRecordsFor(filePath)];
     existing.push(...frozenRecords);
     cursorStore.setCachedRecords(filePath, existing);

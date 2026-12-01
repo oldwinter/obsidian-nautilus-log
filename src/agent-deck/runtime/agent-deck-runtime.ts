@@ -319,6 +319,7 @@ export class AgentDeckRuntime {
       const metrics = computeAgentDeckDayMetrics(sessions, {
         dayStartEpochMs: dayStart,
         dayEndEpochMs: dayEnd,
+        includeHourlyBuckets: false,
       });
       days.push(
         Object.freeze({
@@ -468,6 +469,10 @@ export class AgentDeckRuntime {
     );
 
     if (this.#disposed) return this.#snapshot;
+
+    // Prune cursor/session entries older than the active history window to keep long-lived heap bounded
+    const pruneCutoffMs = this.#shiftDay(todayStartEpochMs, -(effectiveHistoryWindow + 1));
+    this.#cursorStore.pruneStale(pruneCutoffMs);
 
     const rawSessions = results.flatMap((r) => [...r.sessions]);
     const warnings = results

@@ -579,3 +579,94 @@ test("NEW-P1-1 & P2 #6: night-owl (10:00–26:00) renders without RangeError, cu
 
   surface.destroy();
 });
+
+test("Wave 3 incremental v2 patching skips full SVG rebuild on unchanged notifies and patches active Pomodoro 1s ticks in place", () => {
+  const doc = new MiniDocument();
+  const root = doc.createElement("div");
+  const date: LogicalDate = { year: 2026, month: 12, day: 1 };
+  const bounds = validatePlannerTimeBounds({ startMinutes: 6 * 60, endMinutes: 23 * 60 });
+  const nowMs = new Date(2026, 11, 1, 14, 0, 0).getTime();
+  const journal = parseJournalDocument(
+    "2026-12-01.md",
+    [
+      "# 2026-12-01",
+      "- TODO 14:10-14:40 Architecture sync ^blk-sync",
+      "- TODO Deep work 45m ^blk-deep",
+    ].join("\n"),
+  );
+  const activePomo = startPomodoro(createIdlePomodoroState(), {
+    preset: 25,
+    startedAtEpochMs: nowMs,
+    startMinutesOfDay: 14 * 60,
+  });
+
+  let currentNowMs = nowMs + 60_000; // 24:00 remaining
+  let triggerV2: (() => void) | undefined;
+  const runtime: PlannerRuntimePort = {
+    state: "ready",
+    connect(ctx, listener) {
+      const rev = createProjectionRevision({
+        generation: 1,
+        path: "2026-12-01.md",
+        sourceFingerprint: "missing",
+        settingsVersion: 1,
+        logicalDate: ctx.logicalDate,
+        minuteBucket: 1,
+        timeZone: "UTC",
+        grammarVersion: "v1",
+      });
+      listener(missingSnapshot(rev));
+      return {
+        setContext() {},
+        setVisible() {},
+        refresh() {},
+        disconnect() {},
+      };
+    },
+  };
+
+  const surface = mountPlannerSurface(
+    root as unknown as HTMLElement,
+    runtime,
+    { logicalDate: date, bounds, hostContext: "main" },
+    {
+      locale: "en",
+      v2: {
+        getSnapshot: (): PlannerV2Snapshot => ({
+          journal,
+          innerTracks: [],
+          pomodoroState: activePomo,
+          nowEpochMs: currentNowMs,
+          defaultDurationMinutes: 25,
+          defaultCustomPomodoroMinutes: 25,
+          journalModeEnabled: true,
+        }),
+        subscribe: (listener) => {
+          triggerV2 = listener;
+          return () => {
+            triggerV2 = undefined;
+          };
+        },
+      },
+    },
+  );
+
+  const initialSvg = root.findAll((n) => n.tagName === "svg")[0];
+  assert.ok(initialSvg, "Expected initial SVG");
+  const countdownEl = root.findAll((n) => n.className.includes("spiral-day-v2__pomo-countdown"))[0];
+  assert.ok(countdownEl, "Expected Pomodoro countdown element");
+  assert.match(countdownEl.textContent, /24:00/);
+
+  // 1. Unchanged notify must NOT rebuild the SVG
+  triggerV2?.();
+  assert.equal(root.findAll((n) => n.tagName === "svg")[0], initialSvg);
+  assert.match(countdownEl.textContent, /24:00/);
+
+  // 2. 1-second Pomodoro tick patches countdown in place without tearing down SVG
+  currentNowMs = nowMs + 61_000;
+  triggerV2?.();
+  assert.equal(root.findAll((n) => n.tagName === "svg")[0], initialSvg, "SVG instance must stay intact across 1s tick");
+  assert.match(countdownEl.textContent, /23:59/);
+
+  surface.destroy();
+});

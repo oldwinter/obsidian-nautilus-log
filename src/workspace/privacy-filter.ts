@@ -41,8 +41,11 @@ export function isAiChildMarkerLine(line: string): boolean {
   return AI_CHILD_MARKER_RE.test(line);
 }
 
-function extractFrontmatter(content: string): { readonly frontmatter: string; readonly bodyStartLine: number } {
-  const lines = content.split(/\r?\n/);
+const PRIVATE_TAG_SUBSTR_RE = /#private/i;
+
+function extractFrontmatterFromLines(
+  lines: readonly string[],
+): { readonly frontmatter: string; readonly bodyStartLine: number } {
   if (lines[0]?.replace(/^\uFEFF/, "") !== "---") {
     return { frontmatter: "", bodyStartLine: 0 };
   }
@@ -52,6 +55,10 @@ function extractFrontmatter(content: string): { readonly frontmatter: string; re
     }
   }
   return { frontmatter: "", bodyStartLine: 0 };
+}
+
+function hasFrontmatterStart(content: string): boolean {
+  return content.startsWith("---") || content.startsWith("\uFEFF---");
 }
 
 function inlineYamlTagsHasPrivate(rawValue: string): boolean {
@@ -147,10 +154,18 @@ export function isNoteLevelPrivate(
   const normalizedPath = notePath.replaceAll("\\", "/").replace(/^\/+/, "");
   if (PRIVATE_PATH_SEGMENT_RE.test(normalizedPath)) return true;
   if (matchesAnyGlob(notePath, excludeGlobs)) return true;
-  const { frontmatter, bodyStartLine } = extractFrontmatter(content);
-  if (hasPrivateFrontmatterTag(frontmatter)) return true;
+
+  const hasFm = hasFrontmatterStart(content);
+  const mayHavePrivateBody = PRIVATE_TAG_SUBSTR_RE.test(content) || PRIVATE_BLOCK_MARKER_RE.test(content);
+  if (!hasFm && !mayHavePrivateBody) return false;
 
   const lines = content.split(/\r?\n/);
+  const { frontmatter, bodyStartLine } = hasFm
+    ? extractFrontmatterFromLines(lines)
+    : { frontmatter: "", bodyStartLine: 0 };
+  if (hasPrivateFrontmatterTag(frontmatter)) return true;
+  if (!mayHavePrivateBody) return false;
+
   const closedFences = findClosedFenceLineRanges(lines, bodyStartLine);
   for (let i = bodyStartLine; i < lines.length; i += 1) {
     if (isLineInRanges(i, closedFences)) continue;
@@ -173,16 +188,26 @@ export function isPrivateNote(
   const normalizedPath = notePath.replaceAll("\\", "/").replace(/^\/+/, "");
   if (PRIVATE_PATH_SEGMENT_RE.test(normalizedPath)) return true;
   if (matchesAnyGlob(notePath, excludeGlobs)) return true;
-  const { frontmatter, bodyStartLine } = extractFrontmatter(content);
-  if (hasPrivateFrontmatterTag(frontmatter)) return true;
   if (PRIVATE_BLOCK_MARKER_RE.test(content)) return true;
 
-  // Scan body outside CLOSED code fences for `#private` / `#private/*`
+  const hasFm = hasFrontmatterStart(content);
+  const hasPrivateTagSubstr = PRIVATE_TAG_SUBSTR_RE.test(content);
+  if (!hasFm && !hasPrivateTagSubstr) return false;
+
   const lines = content.split(/\r?\n/);
+  const { frontmatter, bodyStartLine } = hasFm
+    ? extractFrontmatterFromLines(lines)
+    : { frontmatter: "", bodyStartLine: 0 };
+  if (hasPrivateFrontmatterTag(frontmatter)) return true;
+  if (!hasPrivateTagSubstr) return false;
+
+  // Scan body outside CLOSED code fences for `#private` / `#private/*`
   const closedFences = findClosedFenceLineRanges(lines, bodyStartLine);
   for (let i = bodyStartLine; i < lines.length; i += 1) {
     if (isLineInRanges(i, closedFences)) continue;
-    const withoutInlineCode = lines[i]!.replace(/`[^`]*`/g, " ");
+    const line = lines[i]!;
+    if (!PRIVATE_TAG_SUBSTR_RE.test(line)) continue;
+    const withoutInlineCode = line.includes("`") ? line.replace(/`[^`]*`/g, " ") : line;
     if (PRIVATE_TAG_RE.test(withoutInlineCode)) return true;
   }
   return false;
