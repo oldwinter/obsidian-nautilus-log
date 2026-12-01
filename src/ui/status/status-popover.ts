@@ -1,4 +1,5 @@
 import type { AgentDeckRuntime } from "../../agent-deck/runtime/agent-deck-runtime";
+import { menubarProviderColorHex } from "../../agent-deck/runtime/menubar-bridge";
 import type { DeduplicatedSession } from "../../core/dedup";
 import { formatMetricTokens } from "../../core/metrics";
 import { formatDurationCompact } from "../../core/pomo-rail";
@@ -16,6 +17,7 @@ export interface StatusPopoverOptions {
   readonly onOpenDeck: () => void | Promise<void>;
   readonly onRescan: () => void | Promise<void>;
   readonly onSelectSession: (session: DeduplicatedSession) => void | Promise<void>;
+  readonly onFocusSession?: (sessionId: string) => void | Promise<void>;
 }
 
 export interface StatusBarPopoverController {
@@ -171,7 +173,22 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
       pinned = !pinned;
       renderPopover();
     });
-    header.append(kpiLine, pinBtn);
+
+    const deltaChip = el(doc, "span", "spiral-day-status-popover__counter");
+    deltaChip.dataset.counter = "delta";
+    if (m.sevenDayDeltaPercent !== null) {
+      const delta = m.sevenDayDeltaPercent;
+      deltaChip.dataset.trend = delta >= 0 ? "up" : "down";
+      deltaChip.textContent = `${delta >= 0 ? "▲" : "▼"} ${Math.abs(delta)}%`;
+      deltaChip.style.color = delta >= 0 ? "#16a34a" : "#d97706";
+      deltaChip.style.border = "1px solid currentColor";
+      deltaChip.style.borderRadius = "999px";
+      deltaChip.style.padding = "0 6px";
+      deltaChip.style.fontSize = "0.75em";
+      header.append(kpiLine, deltaChip, pinBtn);
+    } else {
+      header.append(kpiLine, pinBtn);
+    }
 
     // Drag header to reposition popover away from Right sidebar
     const win = doc.defaultView;
@@ -228,9 +245,29 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
     waitChip.textContent = `${messages.t("insights", "popover.waiting")} ${effectiveWaitingCount()}`;
     counters.append(doingChip, waitChip);
 
+    if (m.hitLimitCount > 0) {
+      const hitLimitChip = el(doc, "span", "spiral-day-status-popover__counter");
+      hitLimitChip.dataset.counter = "hitlimit";
+      hitLimitChip.textContent = `HITLIMIT ${m.hitLimitCount}`;
+      hitLimitChip.style.color = "#e11d48";
+      counters.append(hitLimitChip);
+    }
+
     for (const p of m.providers.slice(0, 5)) {
       const chip = el(doc, "span", "spiral-day-status-popover__agent-chip");
-      chip.textContent = `${providerVisualMeta(p.provider).label} ${formatDurationCompact(p.dedupActiveMinutes)}`;
+      chip.dataset.provider = p.provider;
+      const dot = el(doc, "span", "spiral-day-status-popover__dot");
+      dot.dataset.provider = p.provider;
+      dot.setAttribute("aria-hidden", "true");
+      dot.style.display = "inline-block";
+      dot.style.width = "6px";
+      dot.style.height = "6px";
+      dot.style.borderRadius = "50%";
+      dot.style.marginRight = "4px";
+      dot.style.backgroundColor = menubarProviderColorHex(p.provider);
+      const label = el(doc, "span");
+      label.textContent = `${providerVisualMeta(p.provider).label} ${formatDurationCompact(p.dedupActiveMinutes)}`;
+      chip.append(dot, label);
       counters.append(chip);
     }
     popoverEl.append(counters);
@@ -268,10 +305,21 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
       dot.dataset.status = s.status;
       dot.setAttribute("aria-hidden", "true");
       const label = el(doc, "span", "spiral-day-status-popover__session-text");
-      label.textContent = `[${providerVisualMeta(s.provider).label}] ${s.title}${groupMode !== "project" && s.projectName ? ` · ${s.projectName}` : ""}`;
+      const currentAction = s.progress?.currentAction?.trim();
+      const approvalTool = currentAction ? "" : s.progress?.pendingApprovalTool?.trim();
+      const actionSuffix = currentAction
+        ? ` · ${currentAction}`
+        : approvalTool
+          ? ` · NEEDOK ${approvalTool}`
+          : "";
+      label.textContent = `[${providerVisualMeta(s.provider).label}] ${s.title}${groupMode !== "project" && s.projectName ? ` · ${s.projectName}` : ""}${actionSuffix}`;
       card.append(dot, label);
       bindPop(card, "click", () => {
-        void options.onSelectSession(s);
+        if (!s.boundNotePath && options.onFocusSession) {
+          void options.onFocusSession(s.sessionId);
+        } else {
+          void options.onSelectSession(s);
+        }
         if (!pinned) {
           open = false;
           renderPopover();
