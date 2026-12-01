@@ -5,7 +5,8 @@ export type SpiralDayProtocolIntent =
   | Readonly<{ readonly action: "rescan" }>
   | Readonly<{ readonly action: "open-dashboard" }>
   | Readonly<{ readonly action: "open-workbench" }>
-  | Readonly<{ readonly action: "jump"; readonly file: string; readonly line: number }>;
+  | Readonly<{ readonly action: "jump"; readonly file: string; readonly line: number }>
+  | Readonly<{ readonly action: "focus-session"; readonly sessionId: string }>;
 
 export interface SpiralDayProtocolHandlers {
   readonly openDeck: () => void | Promise<void>;
@@ -13,7 +14,18 @@ export interface SpiralDayProtocolHandlers {
   readonly openDashboard: () => void | Promise<void>;
   readonly openWorkbench: () => void | Promise<void>;
   readonly jumpToLine: (file: string, line: number) => void | Promise<void>;
+  readonly onFocusSession?: (sessionId: string) => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
+}
+
+const SESSION_ID_PATTERN = /^[A-Za-z0-9._:@/-]{1,128}$/;
+
+/**
+ * A session id is opaque but constrained: printable path-safe ASCII only, bounded
+ * length, and no `..` segment that could be mistaken for traversal.
+ */
+export function isValidProtocolSessionId(value: string): boolean {
+  return SESSION_ID_PATTERN.test(value) && !value.includes("..");
 }
 
 /**
@@ -28,6 +40,11 @@ export function parseSpiralDayProtocolParams(
   if (action === "rescan") return Object.freeze({ action: "rescan" });
   if (action === "open-dashboard") return Object.freeze({ action: "open-dashboard" });
   if (action === "open-workbench") return Object.freeze({ action: "open-workbench" });
+  if (action === "focus-session") {
+    const sessionId = params.sessionId ?? "";
+    if (!isValidProtocolSessionId(sessionId)) return undefined;
+    return Object.freeze({ action: "focus-session", sessionId });
+  }
   if (action === "jump") {
     const file = (params.file ?? "").trim();
     if (!file || file.includes("\0")) return undefined;
@@ -61,6 +78,8 @@ export async function dispatchSpiralDayProtocolIntent(
     await handlers.openWorkbench();
   } else if (intent.action === "jump") {
     await handlers.jumpToLine(intent.file, intent.line);
+  } else if (intent.action === "focus-session") {
+    await handlers.onFocusSession?.(intent.sessionId);
   }
 }
 
