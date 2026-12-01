@@ -3,16 +3,18 @@ import type { MessageFunction } from "../../types";
 export const enAgentDeck = Object.freeze({
   "view.title": "Agent Deck",
   "search.placeholder": "Search sessions…",
+  "search.clear": "Clear search",
+  "search.noMatches": "No matching sessions.",
   "action.refresh": "Refresh sessions",
   "action.workbench": "Open Workbench",
   "action.dashboard": "Open Dashboard",
   "action.settings": "Settings",
-  "pill.organizeLayout": "Organize journal layout",
-  "pill.archiveCompleted": "Archive completed AI tasks…",
+  "pill.organizeLayout": "Organize journal",
+  "pill.archiveCompleted": "Archive done AI",
   "pill.jumpDoing": "Jump to Doing",
   "kpi.collabDuration": "Collab Time",
   "kpi.sevenDayDelta": (({ sign, percent }: { readonly sign: string; readonly percent: number }) =>
-    `${sign}${percent}% vs 7d avg`) as MessageFunction<{ sign: string; percent: number }>,
+    `vs 7d ${sign}${percent}%`) as MessageFunction<{ sign: string; percent: number }>,
   "kpi.sevenDayBaselineNone": "Building 7d baseline",
   "kpi.tokens": "Total Tokens",
   "kpi.tokensUnavailable": "Usage unavailable",
@@ -69,6 +71,17 @@ export const enAgentDeck = Object.freeze({
   "matrix.title": "Agents Matrix",
   "matrix.primaryHint": "Star up to 2 primary agents for full-history scans",
   "matrix.starPrimary": "Toggle primary agent",
+  "matrix.primaryReplaced": (({ removed, added }: { readonly removed: string; readonly added: string }) =>
+    `Primary slot full: replaced ${removed} with ${added}.`) as MessageFunction<{
+    removed: string;
+    added: string;
+  }>,
+  "session.unboundNotice": (({ workspace }: { readonly workspace: string }) =>
+    `Unbound session (${workspace}). Link it to a task to open directly in your Daily Note.`) as MessageFunction<{
+    workspace: string;
+  }>,
+  "reply.recordedNotice": "Reply recorded in Daily Note.",
+  "reply.resumedNotice": "Reply sent to Agent and resumed.",
   "matrix.notInstalled": "Not detected",
   "matrix.addCustomAcp": "+ Custom ACP",
   "matrix.acpSlugPlaceholder": "slug (e.g. kiro)",

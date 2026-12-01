@@ -26,6 +26,7 @@ export interface PomodoroArcSegment {
 
 export interface PomodoroProjection {
   readonly active: boolean;
+  readonly paused?: boolean;
   readonly elapsedMs: number;
   readonly elapsedMinutes: number;
   readonly remainingMs: number;
@@ -91,9 +92,49 @@ export function startPomodoro(
     plannedDurationMinutes,
     startedAtEpochMs: input.startedAtEpochMs,
     startMinutesOfDay: input.startMinutesOfDay,
+    paused: false,
+    pausedAtEpochMs: null,
+    pausedAccumulatedMs: 0,
     ...(input.boundTask ? { boundTask: Object.freeze({ ...input.boundTask }) } : {}),
     completedArcs: previous.completedArcs,
   });
+}
+
+export function pausePomodoro(
+  state: PomodoroReservationState,
+  nowEpochMs: number,
+): PomodoroReservationState {
+  if (!state.active || state.paused) return state;
+  return Object.freeze({
+    ...state,
+    paused: true,
+    pausedAtEpochMs: nowEpochMs,
+    pausedAccumulatedMs: state.pausedAccumulatedMs ?? 0,
+  });
+}
+
+export function resumePomodoro(
+  state: PomodoroReservationState,
+  nowEpochMs: number,
+): PomodoroReservationState {
+  if (!state.active || !state.paused) return state;
+  const pausedDelta = state.pausedAtEpochMs != null
+    ? Math.max(0, nowEpochMs - state.pausedAtEpochMs)
+    : 0;
+  return Object.freeze({
+    ...state,
+    paused: false,
+    pausedAtEpochMs: null,
+    pausedAccumulatedMs: (state.pausedAccumulatedMs ?? 0) + pausedDelta,
+  });
+}
+
+function effectivePausedMs(state: PomodoroReservationState, nowEpochMs: number): number {
+  const accumulated = state.pausedAccumulatedMs ?? 0;
+  if (state.paused && state.pausedAtEpochMs != null) {
+    return accumulated + Math.max(0, nowEpochMs - state.pausedAtEpochMs);
+  }
+  return accumulated;
 }
 
 export function formatCountdownMMSS(milliseconds: number): string {
@@ -136,6 +177,7 @@ export function projectPomodoro(
   if (!state.active || state.startedAtEpochMs === null || state.startMinutesOfDay === null) {
     return Object.freeze({
       active: false,
+      paused: false,
       elapsedMs: 0,
       elapsedMinutes: 0,
       remainingMs: 0,
@@ -150,16 +192,18 @@ export function projectPomodoro(
     });
   }
 
+  const paused = Boolean(state.paused);
+  const pausedMs = effectivePausedMs(state, nowEpochMs);
   const totalMs = state.plannedDurationMinutes * 60_000;
-  const elapsedMs = Math.max(0, nowEpochMs - state.startedAtEpochMs);
+  const elapsedMs = Math.max(0, nowEpochMs - state.startedAtEpochMs - pausedMs);
   const clampedElapsedMs = Math.min(totalMs, elapsedMs);
   const remainingMs = Math.max(0, totalMs - elapsedMs);
   const elapsedMinutes = clampedElapsedMs / 60_000;
   const remainingMinutes = remainingMs / 60_000;
   const startMinutesOfDay = state.startMinutesOfDay;
-  const plannedEndMinutesOfDay = startMinutesOfDay + state.plannedDurationMinutes;
+  const plannedEndMinutesOfDay = startMinutesOfDay + state.plannedDurationMinutes + pausedMs / 60_000;
   const currentMinutesOfDay = Math.min(plannedEndMinutesOfDay, startMinutesOfDay + elapsedMinutes);
-  const finished = elapsedMs >= totalMs;
+  const finished = !paused && elapsedMs >= totalMs;
 
   const clipStart = bounds?.startMinutes ?? 0;
   const clipEnd = bounds?.endMinutes ?? 24 * 60;
@@ -190,6 +234,7 @@ export function projectPomodoro(
 
   return Object.freeze({
     active: true,
+    paused,
     elapsedMs,
     elapsedMinutes,
     remainingMs,
@@ -227,7 +272,10 @@ export function settlePomodoro(
     });
   }
 
-  const rawElapsedMs = Math.max(0, stoppedAtEpochMs - state.startedAtEpochMs);
+  const rawElapsedMs = Math.max(
+    0,
+    stoppedAtEpochMs - state.startedAtEpochMs - effectivePausedMs(state, stoppedAtEpochMs),
+  );
   const shouldWriteBack = rawElapsedMs >= MIN_SETTLE_ELAPSED_MS;
   const elapsedMinutes = Math.max(1, Math.round(rawElapsedMs / 60_000));
   const startMinutes = Math.floor(state.startMinutesOfDay);

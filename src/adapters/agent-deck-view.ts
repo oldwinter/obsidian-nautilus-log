@@ -1,11 +1,15 @@
 import {
   ItemView,
+  setIcon,
   type App,
   type IconName,
   type WorkspaceLeaf,
 } from "obsidian";
+import { createMessages } from "../i18n/resolver";
 import {
+  agentDeckNamespace,
   mountAgentDeckSurface,
+  type AgentDeckMessages,
   type AgentDeckSurface,
   type AgentDeckSurfaceOptions,
 } from "../ui/deck/deck-view";
@@ -42,7 +46,11 @@ export class AgentDeckItemView extends ItemView {
   }
 
   override getDisplayText(): string {
-    return "Agent Deck";
+    const messages = createMessages({
+      locale: this.#deps.locale?.() ?? "zh-CN",
+      namespaces: { agentDeck: agentDeckNamespace },
+    }) as unknown as AgentDeckMessages;
+    return messages.t("agentDeck", "view.title");
   }
 
   override getIcon(): IconName {
@@ -58,9 +66,11 @@ export class AgentDeckItemView extends ItemView {
     this.#surface = mountAgentDeckSurface(root, {
       ...this.#deps,
       locale: this.#deps.locale?.() ?? "zh-CN",
+      renderIcon: (btn, icon) => setIcon(btn, icon),
     });
     this.#localeUnsubscribe = this.#deps.subscribeLocale?.((locale) => {
       this.#surface?.setLocale(locale);
+      (this.leaf as unknown as { updateHeader?: () => void }).updateHeader?.();
     });
     this.#settingsUnsubscribe = this.#deps.subscribeSettings?.(() => {
       this.#surface?.rerender();

@@ -85,9 +85,47 @@ export function renderReplyInboxSection(
     textarea.dataset.replyInputId = item.id;
     textarea.placeholder = messages.t("kanban", "reply.placeholder");
     textarea.value = options.drafts?.get(item.id) ?? "";
+
+    const actions = doc.createElement("div");
+    actions.className = "spiral-day-reply-inbox__actions";
+
+    const recordBtn = doc.createElement("button");
+    recordBtn.type = "button";
+    recordBtn.className = "spiral-day-reply-inbox__btn";
+    recordBtn.dataset.replyAction = "record-only";
+    recordBtn.textContent = messages.t("kanban", "reply.recordOnly");
+
+    const sendBtn = doc.createElement("button");
+    sendBtn.type = "button";
+    sendBtn.className = "spiral-day-reply-inbox__btn spiral-day-reply-inbox__btn--primary mod-cta";
+    sendBtn.dataset.replyAction = "send-and-resume";
+    sendBtn.textContent = messages.t("kanban", "reply.sendAndResume");
+
+    const syncButtonsDisabled = (): void => {
+      const empty = textarea.value.trim().length === 0;
+      recordBtn.disabled = empty;
+      sendBtn.disabled = empty;
+    };
+
+    const submit = (mode: ReplyActionMode): void => {
+      const answer = textarea.value.trim();
+      if (!answer) return;
+      options.drafts?.delete(item.id);
+      textarea.value = "";
+      syncButtonsDisabled();
+      void options.onSubmitReply?.(item, answer, mode);
+    };
+
     textarea.addEventListener("input", () => {
       options.drafts?.set(item.id, textarea.value);
       options.onDraftChange?.(item.id, textarea.value);
+      syncButtonsDisabled();
+    });
+    textarea.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        submit("send-and-resume");
+      }
     });
 
     if (item.quickOptions.length > 0) {
@@ -103,6 +141,7 @@ export function renderReplyInboxSection(
           textarea.value = opt;
           options.drafts?.set(item.id, opt);
           options.onDraftChange?.(item.id, opt);
+          syncButtonsDisabled();
         });
         pills.append(pill);
       }
@@ -111,34 +150,9 @@ export function renderReplyInboxSection(
 
     card.append(textarea);
 
-    const actions = doc.createElement("div");
-    actions.className = "spiral-day-reply-inbox__actions";
-
-    const recordBtn = doc.createElement("button");
-    recordBtn.type = "button";
-    recordBtn.className = "spiral-day-reply-inbox__btn";
-    recordBtn.dataset.replyAction = "record-only";
-    recordBtn.textContent = messages.t("kanban", "reply.recordOnly");
-    recordBtn.addEventListener("click", () => {
-      const answer = textarea.value.trim();
-      if (!answer) return;
-      options.drafts?.delete(item.id);
-      textarea.value = "";
-      void options.onSubmitReply?.(item, answer, "record-only");
-    });
-
-    const sendBtn = doc.createElement("button");
-    sendBtn.type = "button";
-    sendBtn.className = "spiral-day-reply-inbox__btn spiral-day-reply-inbox__btn--primary";
-    sendBtn.dataset.replyAction = "send-and-resume";
-    sendBtn.textContent = messages.t("kanban", "reply.sendAndResume");
-    sendBtn.addEventListener("click", () => {
-      const answer = textarea.value.trim();
-      if (!answer) return;
-      options.drafts?.delete(item.id);
-      textarea.value = "";
-      void options.onSubmitReply?.(item, answer, "send-and-resume");
-    });
+    recordBtn.addEventListener("click", () => submit("record-only"));
+    sendBtn.addEventListener("click", () => submit("send-and-resume"));
+    syncButtonsDisabled();
 
     actions.append(recordBtn, sendBtn);
     card.append(actions);

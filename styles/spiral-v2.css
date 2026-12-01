@@ -137,6 +137,10 @@ body.theme-dark,
 }
 
 .spiral-day-v2__mainline-next {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
   height: auto;
   box-shadow: none;
   background: var(--background-primary, transparent);
@@ -158,10 +162,29 @@ body.theme-dark,
   background: var(--background-modifier-hover, rgba(127, 127, 127, 0.12));
 }
 
-.spiral-day-v2__mainline-warn,
-.spiral-day-v2__pomo-overlap-badge {
+.spiral-day-v2__mainline-warn {
   color: var(--spiral-day-v2-needok);
   font-weight: 600;
+}
+
+.spiral-day-v2__pomo-overlap-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--spiral-day-v2-needok) 14%, transparent);
+  color: var(--spiral-day-v2-needok);
+  font-size: 0.85em;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.spiral-day-v2__pomo-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+  flex-shrink: 0;
 }
 
 .spiral-day-v2__collab-agents {
@@ -202,12 +225,17 @@ body.theme-dark,
 
 .spiral-day-v2__pomo-preset[data-selected="true"],
 .spiral-day-v2__playback-btn[data-active="true"] {
-  border-color: var(--spiral-day-v2-pomo);
+  background: color-mix(in srgb, var(--interactive-accent, #2563eb) 16%, transparent);
+  border-color: var(--interactive-accent, var(--spiral-day-v2-pomo));
   font-weight: 600;
 }
 
+.spiral-day-v2__pomo-btn--pause {
+  border-color: var(--background-modifier-border);
+  color: var(--text-normal);
+}
+
 .spiral-day-v2__pomo-btn--stop {
-  margin-inline-start: auto;
   border-color: var(--spiral-day-v2-needok);
   color: var(--spiral-day-v2-needok);
 }
@@ -220,14 +248,28 @@ body.theme-dark,
   font: inherit;
 }
 
+.spiral-day-v2__playback-bar {
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 4px 6px;
+}
+
+.spiral-day-v2__playback-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 6px;
+}
+
 .spiral-day-v2__playback-scrubber {
-  flex: 1 1 120px;
-  min-width: 80px;
+  flex: 1 1 52px;
+  min-width: 44px;
 }
 
 .spiral-day-v2__playback-time {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Grouped lower lists */
@@ -426,6 +468,54 @@ body.theme-dark,
 .spiral-day-v2__context-menu-item:focus-visible {
   background: var(--background-modifier-hover, rgba(127, 127, 127, 0.14));
   outline: none;
+}
+
+/* Dark-mode contrast polish for Spiral SVG hour labels & center clock */
+body.theme-dark .spiral-day-planner__hour,
+.theme-dark .spiral-day-planner__hour {
+  fill: var(--text-normal, #d1d5db);
+  opacity: 0.86;
+}
+
+body.theme-dark .spiral-day-planner__center-time,
+.theme-dark .spiral-day-planner__center-time {
+  fill: #f87171;
+  font-weight: 600;
+}
+
+/* Narrow sidebar ergonomics (<= 260px) */
+@container spiral-day-planner (max-width: 260px) {
+  .spiral-day-planner__header {
+    padding: 6px 4px;
+    gap: 4px;
+  }
+
+  .spiral-day-planner__controls {
+    grid-auto-columns: 24px;
+    gap: 2px;
+    height: 26px;
+  }
+
+  .spiral-day-planner__icon-button {
+    width: 24px;
+    height: 26px;
+  }
+
+  .spiral-day-planner__icon-button svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .spiral-day-v2__mainline-strip,
+  .spiral-day-v2__collab-strip,
+  .spiral-day-v2__pomo-bar {
+    gap: 4px;
+    padding: 4px 6px;
+  }
+
+  .spiral-day-v2__collab-agents {
+    margin-inline-start: 0;
+  }
 }
 
 @media (forced-colors: active) {

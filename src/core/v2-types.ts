@@ -255,6 +255,9 @@ export interface PomodoroReservationState {
   readonly plannedDurationMinutes: number;
   readonly startedAtEpochMs: number | null;
   readonly startMinutesOfDay: number | null;
+  readonly paused?: boolean;
+  readonly pausedAtEpochMs?: number | null;
+  readonly pausedAccumulatedMs?: number;
   readonly boundTask?: PomodoroBoundTask;
   readonly completedArcs: readonly CompletedPomodoroArc[];
 }

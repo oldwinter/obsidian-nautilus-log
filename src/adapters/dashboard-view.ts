@@ -4,6 +4,11 @@ import {
   type IconName,
   type WorkspaceLeaf,
 } from "obsidian";
+import { createMessages } from "../i18n/resolver";
+import {
+  insightsNamespace,
+  type InsightsMessages,
+} from "../ui/dreaming/memory-review-modal";
 import {
   mountDashboardSurface,
   type DashboardSurface,
@@ -34,7 +39,11 @@ export class CollaborationDashboardItemView extends ItemView {
   }
 
   override getDisplayText(): string {
-    return "AI Collaboration Review";
+    const messages = createMessages({
+      locale: this.#deps.locale?.() ?? "zh-CN",
+      namespaces: { insights: insightsNamespace },
+    }) as unknown as InsightsMessages;
+    return messages.t("insights", "dashboard.title");
   }
 
   override getIcon(): IconName {
@@ -53,6 +62,7 @@ export class CollaborationDashboardItemView extends ItemView {
     });
     this.#localeUnsubscribe = this.#deps.subscribeLocale?.((locale) => {
       this.#surface?.setLocale(locale);
+      (this.leaf as unknown as { updateHeader?: () => void }).updateHeader?.();
     });
     this.#settingsUnsubscribe = this.#deps.subscribeSettings?.(() => {
       this.#surface?.rerender();

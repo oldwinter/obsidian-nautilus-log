@@ -31,6 +31,7 @@ export interface InlineProgressStripModel {
   readonly lineNumber: number;
   readonly text: string;
   readonly status: "running" | "waiting-reply" | "review" | "failed";
+  readonly badgeLabel: string;
   readonly step: string;
   readonly tokens?: number;
   readonly cylinders: number;
@@ -38,6 +39,35 @@ export interface InlineProgressStripModel {
   readonly jobId?: string;
   readonly canCancel: boolean;
   readonly canRetry: boolean;
+  readonly canDismiss: boolean;
+}
+
+const METADATA_CHILD_LINE_RE =
+  /^[-+*][ \t]+(?:⏱|🔗|✍️|⬆️|❓|🤖|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t]|!\[\[|LOGBOOK::|CLOCK:)/i;
+
+const TRAILING_BLOCK_ID_RE = /[ \t]+\^[A-Za-z0-9-]+$/;
+
+export function nextCycledTaskStatus(current: V2TaskStatus): V2TaskStatus {
+  if (current === "TODO") return "DOING";
+  if (current === "DOING") return "TOREVIEW";
+  if (current === "TOREVIEW") return "DONE";
+  if (current === "DONE" || current === "SUSPENDED" || current === "CANCELLED") return "TODO";
+  return "DOING";
+}
+
+function isSourceMode(state: EditorState, livePreviewField?: StateField<boolean>): boolean {
+  if (!livePreviewField) return false;
+  return state.field(livePreviewField, false) === false;
+}
+
+function stripBadgeLabel(
+  m: KanbanMessages,
+  status: "running" | "waiting-reply" | "review" | "failed",
+): string {
+  if (status === "running") return m.t("kanban", "inline.badgeRunning");
+  if (status === "waiting-reply") return m.t("kanban", "inline.badgeWaiting");
+  if (status === "review") return m.t("kanban", "inline.badgeReview");
+  return m.t("kanban", "inline.badgeError");
 }
 
 export interface InlineLineDecorationModel {
@@ -172,6 +202,7 @@ function collectTaskInlineModels(
         lineNumber: task.lineNumber,
         text: formatAsciiProgressStripWithMessages(m, stripStatus, step, tokens, cylinders),
         status: stripStatus,
+        badgeLabel: stripBadgeLabel(m, stripStatus),
         step,
         ...(tokens !== undefined ? { tokens } : {}),
         cylinders,
@@ -179,6 +210,7 @@ function collectTaskInlineModels(
         jobId: matchedJob.jobId,
         canCancel: matchedJob.state === "running" || matchedJob.state === "queued",
         canRetry: matchedJob.state === "failed" || matchedJob.state === "cancelled",
+        canDismiss: matchedJob.state === "failed" || matchedJob.state === "cancelled",
       });
     } else if (
       matchedSession
@@ -194,12 +226,14 @@ function collectTaskInlineModels(
         lineNumber: task.lineNumber,
         text: formatAsciiProgressStripWithMessages(m, stripStatus, step, tokens, cylinders),
         status: stripStatus,
+        badgeLabel: stripBadgeLabel(m, stripStatus),
         step,
         ...(tokens !== undefined ? { tokens } : {}),
         cylinders,
         hoverBreakdown,
         canCancel: false,
         canRetry: false,
+        canDismiss: false,
       });
     } else if (task.status === "TOREVIEW" || task.status === "NEEDOK?") {
       const stripStatus = task.status === "NEEDOK?" ? "waiting-reply" : "review";
@@ -213,12 +247,14 @@ function collectTaskInlineModels(
         lineNumber: task.lineNumber,
         text: formatAsciiProgressStripWithMessages(m, stripStatus, step, tokens, cylinders),
         status: stripStatus,
+        badgeLabel: stripBadgeLabel(m, stripStatus),
         step,
         ...(tokens !== undefined ? { tokens } : {}),
         cylinders,
         hoverBreakdown: buildHoverBreakdown(matchedSession, tokens, m),
         canCancel: false,
         canRetry: false,
+        canDismiss: false,
       });
     }
 
@@ -232,7 +268,7 @@ function collectTaskInlineModels(
         ...(task.priority ? { priority: task.priority } : {}),
         title: task.title,
         ...(task.blockId ? { blockId: task.blockId } : {}),
-        showDispatchHandle: true,
+        showDispatchHandle: task.status !== "DONE" && task.status !== "CANCELLED",
         isWritebackLine: false,
         ...(progressStrip ? { progressStrip } : {}),
       }),
@@ -267,7 +303,11 @@ export function collectInlineDecorationsModel(
     const trimmed = raw.trim();
     if (!trimmed) continue;
     const isWriteback = /^[-+*]\s+💬/.test(trimmed) || trimmed.startsWith("💬");
-    const isActiveParagraph = options.activeCursorLine === i && !/^#{1,6}\s/.test(trimmed) && !/^---$/.test(trimmed);
+    const isActiveParagraph =
+      options.activeCursorLine === i
+      && !/^#{1,6}\s/.test(trimmed)
+      && !/^---$/.test(trimmed)
+      && !METADATA_CHILD_LINE_RE.test(trimmed);
     if (!isWriteback && !isActiveParagraph) continue;
     modelsByLine.set(
       i,
@@ -313,8 +353,15 @@ export interface InlineWidgetsExtensionDependencies {
   readonly getDispatchJobs: () => readonly DispatchJobRecord[];
   readonly getLocale?: () => string;
   readonly onDispatchLine: (payload: TaskDragPayload, shiftKey?: boolean) => void | Promise<void>;
+  readonly onCycleStatus?: (
+    path: string,
+    lineNumber: number,
+    currentStatus: V2TaskStatus,
+    nextStatus: V2TaskStatus,
+  ) => void | Promise<void>;
   readonly onCancelJob?: (jobId: string) => void;
   readonly onRetryJob?: (jobId: string) => void | Promise<void>;
+  readonly onDismissJob?: (jobId: string) => void;
   readonly onSessionDroppedOnLine?: (
     path: string,
     lineNumber: number,
@@ -322,29 +369,54 @@ export interface InlineWidgetsExtensionDependencies {
     altKey: boolean,
   ) => void | Promise<void>;
   readonly journalDocField?: StateField<JournalDocument>;
+  readonly livePreviewField?: StateField<boolean>;
   readonly subscribeExternal?: (onChange: () => void) => () => void;
 }
 
 class StatusBadgeWidget extends WidgetType {
+  readonly #path: string;
+  readonly #lineNumber: number;
   readonly #status: V2TaskStatus;
   readonly #tone: string;
   readonly #icon: string;
   readonly #priority: TaskPriority | undefined;
+  readonly #tooltip: string;
+  readonly #onCycleStatus: InlineWidgetsExtensionDependencies["onCycleStatus"];
 
-  constructor(status: V2TaskStatus, tone: string, icon: string, priority?: TaskPriority) {
+  constructor(
+    path: string,
+    lineNumber: number,
+    status: V2TaskStatus,
+    tone: string,
+    icon: string,
+    tooltip: string,
+    priority?: TaskPriority,
+    onCycleStatus?: InlineWidgetsExtensionDependencies["onCycleStatus"],
+  ) {
     super();
+    this.#path = path;
+    this.#lineNumber = lineNumber;
     this.#status = status;
     this.#tone = tone;
     this.#icon = icon;
+    this.#tooltip = tooltip;
     this.#priority = priority;
+    this.#onCycleStatus = onCycleStatus;
   }
 
   override eq(other: StatusBadgeWidget): boolean {
     return (
-      other.#status === this.#status
+      other.#path === this.#path
+      && other.#lineNumber === this.#lineNumber
+      && other.#status === this.#status
       && other.#tone === this.#tone
       && other.#priority === this.#priority
+      && other.#tooltip === this.#tooltip
     );
+  }
+
+  override ignoreEvent(): boolean {
+    return true;
   }
 
   override toDOM(view: EditorView): HTMLElement {
@@ -352,10 +424,43 @@ class StatusBadgeWidget extends WidgetType {
     const wrap = doc.createElement("span");
     wrap.className = "spiral-day-cm-badges";
 
-    const statusBadge = doc.createElement("span");
-    statusBadge.className = "spiral-day-cm-status-badge";
+    const statusBadge = doc.createElement("button");
+    statusBadge.type = "button";
+    statusBadge.className = "spiral-day-cm-status-badge spiral-day-cm-status-badge--interactive";
+    statusBadge.setAttribute("role", "button");
     statusBadge.dataset.tone = this.#tone;
+    statusBadge.dataset.status = this.#status;
+    statusBadge.title = this.#tooltip;
+    statusBadge.setAttribute("aria-label", this.#tooltip);
     statusBadge.textContent = `${this.#icon} ${this.#status}`;
+    const triggerCycle = (event: Event): void => {
+      event.preventDefault();
+      event.stopPropagation();
+      const nextStatus = nextCycledTaskStatus(this.#status);
+      if (this.#onCycleStatus) {
+        void this.#onCycleStatus(this.#path, this.#lineNumber, this.#status, nextStatus);
+        return;
+      }
+      const oneBased = this.#lineNumber + 1;
+      if (!view.state || oneBased < 1 || oneBased > view.state.doc.lines) return;
+      const line = view.state.doc.line(oneBased);
+      const tokenMatch = CM_STATUS_TOKEN_RE.exec(line.text);
+      if (!tokenMatch?.[1] || !tokenMatch[2]) return;
+      const statusStart = line.from + tokenMatch[1].length;
+      if (!line.text.slice(tokenMatch[1].length).startsWith(this.#status)) return;
+      view.dispatch({
+        changes: {
+          from: statusStart,
+          to: statusStart + this.#status.length,
+          insert: nextStatus,
+        },
+      });
+    };
+    statusBadge.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    statusBadge.addEventListener("click", triggerCycle);
     wrap.append(statusBadge);
 
     if (this.#priority) {
@@ -424,22 +529,28 @@ class ProgressStripWidget extends WidgetType {
   readonly #strip: InlineProgressStripModel;
   readonly #cancelLabel: string;
   readonly #retryLabel: string;
+  readonly #dismissLabel: string;
   readonly #onCancel: ((jobId: string) => void) | undefined;
   readonly #onRetry: ((jobId: string) => void | Promise<void>) | undefined;
+  readonly #onDismiss: ((jobId: string) => void) | undefined;
 
   constructor(
     strip: InlineProgressStripModel,
     cancelLabel: string,
     retryLabel: string,
+    dismissLabel: string,
     onCancel?: (jobId: string) => void,
     onRetry?: (jobId: string) => void | Promise<void>,
+    onDismiss?: (jobId: string) => void,
   ) {
     super();
     this.#strip = strip;
     this.#cancelLabel = cancelLabel;
     this.#retryLabel = retryLabel;
+    this.#dismissLabel = dismissLabel;
     this.#onCancel = onCancel;
     this.#onRetry = onRetry;
+    this.#onDismiss = onDismiss;
   }
 
   override eq(other: ProgressStripWidget): boolean {
@@ -449,6 +560,7 @@ class ProgressStripWidget extends WidgetType {
       && other.#strip.jobId === this.#strip.jobId
       && other.#cancelLabel === this.#cancelLabel
       && other.#retryLabel === this.#retryLabel
+      && other.#dismissLabel === this.#dismissLabel
     );
   }
 
@@ -459,10 +571,28 @@ class ProgressStripWidget extends WidgetType {
     bar.dataset.status = this.#strip.status;
     bar.title = this.#strip.hoverBreakdown;
 
-    const code = doc.createElement("code");
-    code.className = "spiral-day-cm-progress-text";
-    code.textContent = this.#strip.text;
-    bar.append(code);
+    const pill = doc.createElement("span");
+    pill.className = "spiral-day-cm-progress-pill";
+    pill.dataset.status = this.#strip.status;
+    const dot = doc.createElement("span");
+    dot.className = "spiral-day-cm-progress-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const label = doc.createElement("span");
+    label.textContent = this.#strip.badgeLabel;
+    pill.append(dot, label);
+    bar.append(pill);
+
+    const stepEl = doc.createElement("span");
+    stepEl.className = "spiral-day-cm-progress-step";
+    stepEl.textContent = this.#strip.step;
+    bar.append(stepEl);
+
+    if (this.#strip.tokens !== undefined && this.#strip.tokens > 0) {
+      const tokEl = doc.createElement("span");
+      tokEl.className = "spiral-day-cm-progress-tokens";
+      tokEl.textContent = formatMetricTokens(this.#strip.tokens);
+      bar.append(tokEl);
+    }
 
     if (this.#strip.jobId && this.#strip.canCancel && this.#onCancel) {
       const cancelBtn = doc.createElement("button");
@@ -487,6 +617,20 @@ class ProgressStripWidget extends WidgetType {
         void this.#onRetry?.(this.#strip.jobId!);
       });
       bar.append(retryBtn);
+    }
+    if (this.#strip.jobId && this.#strip.canDismiss && this.#onDismiss) {
+      const dismissBtn = doc.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "spiral-day-cm-strip-action spiral-day-cm-strip-dismiss";
+      dismissBtn.textContent = "×";
+      dismissBtn.title = this.#dismissLabel;
+      dismissBtn.setAttribute("aria-label", this.#dismissLabel);
+      dismissBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.#onDismiss?.(this.#strip.jobId!);
+      });
+      bar.append(dismissBtn);
     }
 
     return bar;
@@ -650,6 +794,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
     const delegateAria = m.t("kanban", "inline.delegateAria");
     const cancelLabel = m.t("kanban", "inline.cancel");
     const retryLabel = m.t("kanban", "inline.retry");
+    const dismissLabel = m.t("kanban", "inline.dismiss");
     const doc = parsedDoc ?? parseJournalDocumentCached(path, state.doc.toString());
     const modelsByLine = collectTaskInlineModels(doc, sessions, jobs, m);
 
@@ -685,6 +830,11 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
 
       let badgeDecos: Array<{ readonly from: number; readonly to: number; readonly dec: Decoration }> | undefined;
       if (item.status && item.statusTone && item.statusIcon) {
+        const nextStatus = nextCycledTaskStatus(item.status);
+        const cycleTooltip = m.t("kanban", "inline.cycleStatusTitle", {
+          current: item.status,
+          next: nextStatus,
+        });
         const tokenMatch = CM_STATUS_TOKEN_RE.exec(line.text);
         if (tokenMatch?.[1] && tokenMatch[2]) {
           const tokenFrom = line.from + tokenMatch[1].length;
@@ -694,7 +844,16 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
               from: tokenFrom,
               to: tokenTo,
               dec: Decoration.replace({
-                widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
+                widget: new StatusBadgeWidget(
+                  path,
+                  item.lineNumber,
+                  item.status,
+                  item.statusTone,
+                  item.statusIcon,
+                  cycleTooltip,
+                  item.priority,
+                  deps.onCycleStatus,
+                ),
               }),
             },
           ];
@@ -717,11 +876,36 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
               from: line.from,
               to: line.from,
               dec: Decoration.widget({
-                widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
+                widget: new StatusBadgeWidget(
+                  path,
+                  item.lineNumber,
+                  item.status,
+                  item.statusTone,
+                  item.statusIcon,
+                  cycleTooltip,
+                  item.priority,
+                  deps.onCycleStatus,
+                ),
                 side: -1,
               }),
             },
           ];
+        }
+        // Subtly dim trailing `^block-id` in Live Preview when cursor is away from the line
+        if (item.blockId && line.text.includes("^")) {
+          const blkMatch = TRAILING_BLOCK_ID_RE.exec(line.text);
+          if (blkMatch && blkMatch.index >= 0) {
+            const blkFrom = line.from + blkMatch.index;
+            const blkTo = blkFrom + blkMatch[0].length;
+            const lastTo = badgeDecos[badgeDecos.length - 1]?.to ?? -1;
+            if (blkFrom >= lastTo) {
+              badgeDecos.push({
+                from: blkFrom,
+                to: blkTo,
+                dec: Decoration.mark({ class: "spiral-day-cm-block-id" }),
+              });
+            }
+          }
         }
       }
 
@@ -747,7 +931,15 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
           from: line.to,
           to: line.to,
           dec: Decoration.widget({
-            widget: new ProgressStripWidget(item.progressStrip, cancelLabel, retryLabel, deps.onCancelJob, deps.onRetryJob),
+            widget: new ProgressStripWidget(
+              item.progressStrip,
+              cancelLabel,
+              retryLabel,
+              dismissLabel,
+              deps.onCancelJob,
+              deps.onRetryJob,
+              deps.onDismissJob,
+            ),
             side: 2,
             block: true,
           }),
@@ -779,6 +971,9 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
   };
 
   const buildDecorations = (state: EditorState, forceRebuild = false): DecorationSet => {
+    if (isSourceMode(state, deps.livePreviewField)) {
+      return Decoration.none;
+    }
     const base = getOrBuildBase(state, forceRebuild);
     const cursorPos = state.selection.main.head;
     const activeCursorLine = state.doc.lineAt(cursorPos).number - 1;
@@ -789,7 +984,12 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
     if (!base.coveredLines.has(activeCursorLine) && activeCursorLine >= 0 && activeCursorLine < state.doc.lines) {
       const cursorLineObj = state.doc.line(activeCursorLine + 1);
       const trimmed = cursorLineObj.text.trim();
-      if (trimmed && !/^#{1,6}\s/.test(trimmed) && !/^---$/.test(trimmed)) {
+      if (
+        trimmed
+        && !/^#{1,6}\s/.test(trimmed)
+        && !/^---$/.test(trimmed)
+        && !METADATA_CHILD_LINE_RE.test(trimmed)
+      ) {
         const payload: TaskDragPayload = Object.freeze({
           path: base.path,
           lineNumber: activeCursorLine,
@@ -835,12 +1035,19 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       return buildDecorations(state, true);
     },
     update(decorations, tr) {
-      const needsEffectRefresh = tr.effects.some(
-        (effect) =>
-          effect.is(refreshInlineWidgetsEffect)
-          || effect.is(refreshJournalWidgetsEffect)
-          || effect.is(setJournalPathEffect),
-      );
+      const wasSource = isSourceMode(tr.startState, deps.livePreviewField);
+      const nowSource = isSourceMode(tr.state, deps.livePreviewField);
+      if (nowSource) {
+        return wasSource ? decorations : Decoration.none;
+      }
+      const needsEffectRefresh =
+        wasSource !== nowSource
+        || tr.effects.some(
+          (effect) =>
+            effect.is(refreshInlineWidgetsEffect)
+            || effect.is(refreshJournalWidgetsEffect)
+            || effect.is(setJournalPathEffect),
+        );
       if (tr.docChanged || needsEffectRefresh) {
         return buildDecorations(tr.state, true);
       }

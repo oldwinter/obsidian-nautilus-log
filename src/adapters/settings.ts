@@ -22,7 +22,8 @@ import {
   type SettingsOnboardingKind,
 } from "./settings-onboarding";
 import { SCHEDULE_PRESETS } from "../core/spiral-v2";
-import type { SchedulePresetId, TimingWriteStyle, V2Settings } from "../core/v2-types";
+import type { RecordViewMode, SchedulePresetId, TimingWriteStyle, V2Settings } from "../core/v2-types";
+import { kanbanNamespace, type KanbanMessages } from "../editor/fractal-kanban";
 import { createMessages } from "../i18n/resolver";
 import { agentDeckNamespace, type AgentDeckMessages } from "../ui/deck/deck-view";
 import { insightsNamespace, type InsightsMessages } from "../ui/dreaming/memory-review-modal";
@@ -441,6 +442,48 @@ export class SpiralDaySettingTab extends PluginSettingTab {
       locale: this.#dependencies.messages.locale,
       namespaces: { insights: insightsNamespace },
     }) as unknown as InsightsMessages;
+    const kanbanMessages = createMessages({
+      locale: this.#dependencies.messages.locale,
+      namespaces: { kanban: kanbanNamespace },
+    }) as unknown as KanbanMessages;
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.defaultRecordView"))
+      .setDesc(insightMessages.t("insights", "settings.defaultRecordViewDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          outline: kanbanMessages.t("kanban", "records.viewOutline"),
+          table: kanbanMessages.t("kanban", "records.viewTable"),
+          cards: kanbanMessages.t("kanban", "records.viewCards"),
+          timeline: kanbanMessages.t("kanban", "records.viewTimeline"),
+        })
+        .setValue(current.defaultRecordView)
+        .onChange((value) => this.#run(generation, async () => {
+          const next: RecordViewMode =
+            value === "table" || value === "cards" || value === "timeline" ? value : "outline";
+          await v2.update({ defaultRecordView: next });
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.defaultPomoMinutes"))
+      .setDesc(insightMessages.t("insights", "settings.defaultPomoMinutesDesc"))
+      .addText((text) => text
+        .setValue(String(current.defaultPomodoroMinutes))
+        .onChange((value) => this.#run(generation, async () => {
+          const mins = Number.parseInt(value.trim(), 10);
+          if (Number.isFinite(mins) && mins >= 1 && mins <= 180) {
+            await v2.update({ defaultPomodoroMinutes: mins });
+          }
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.unboundInsertHeading"))
+      .setDesc(insightMessages.t("insights", "settings.unboundInsertHeadingDesc"))
+      .addText((text) => text
+        .setValue(current.unboundInsertHeading)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ unboundInsertHeading: value.trim() });
+        })));
 
     new Setting(containerEl)
       .setName(insightMessages.t("insights", "settings.dreamingEnabled"))
@@ -497,7 +540,22 @@ export class SpiralDaySettingTab extends PluginSettingTab {
     for (const item of snippets) {
       const details = containerEl.ownerDocument.createElement("details");
       const summary = containerEl.ownerDocument.createElement("summary");
-      summary.textContent = `${item.client} (${item.configPathHint})`;
+      summary.className = "spiral-day-ext-access__summary";
+      const summaryLabel = containerEl.ownerDocument.createElement("span");
+      summaryLabel.textContent = `${item.client} (${item.configPathHint})`;
+      const copyBtn = containerEl.ownerDocument.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "spiral-day-ext-access__copy-btn";
+      copyBtn.textContent = insightMessages.t("insights", "settings.copySnippet");
+      copyBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const clip = containerEl.ownerDocument.defaultView?.navigator?.clipboard;
+        void Promise.resolve(clip?.writeText(item.snippet)).then(() => {
+          new Notice(insightMessages.t("insights", "settings.snippetCopied"), 2_500);
+        });
+      });
+      summary.append(summaryLabel, copyBtn);
       const pre = containerEl.ownerDocument.createElement("pre");
       pre.className = "spiral-day-ext-access__code";
       pre.textContent = item.snippet;
@@ -514,13 +572,17 @@ export class SpiralDaySettingTab extends PluginSettingTab {
   }
 
   #appendOnboarding(container: HTMLElement): void {
+    const kind = settingsOnboardingKind(this.#dependencies.planSnapshot?.());
+    this.#onboardingKind = kind;
+    // In v2 Journal Mode, pure daily Markdown works without legacy HTML plan markers.
+    if (kind === "missing" && this.#dependencies.v2?.settings().journalModeEnabled !== false) {
+      return;
+    }
     const card = container.ownerDocument.createElement("section");
     card.className = "spiral-day-settings-onboarding";
     const title = container.ownerDocument.createElement("h3");
     title.textContent = this.#dependencies.messages.t("execution", "settings.onboardingTitle");
     card.append(title);
-    const kind = settingsOnboardingKind(this.#dependencies.planSnapshot?.());
-    this.#onboardingKind = kind;
     const intro = this.#dependencies.messages.t("execution", "settings.onboardingDetail");
     if (kind === "ready") {
       const detail = container.ownerDocument.createElement("p");

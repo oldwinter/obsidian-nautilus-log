@@ -755,6 +755,8 @@ async function createLifecycleBundle() {
           export const Decoration = {
             none: { __ranges: [], map() { return this; } },
             line(spec) { return { __block: false, spec, range(from) { return { from, value: this }; } }; },
+            mark(spec) { return { __block: false, spec, range(from, to) { return { from, to, value: this }; } }; },
+            replace(spec) { return { __block: Boolean(spec && spec.block), spec, range(from, to) { return { from, to, value: this }; } }; },
             widget(spec) { return { __block: Boolean(spec && spec.block), spec, range(from) { return { from, value: this }; } }; },
             set(ranges) { return { __ranges: Array.isArray(ranges) ? ranges : [], map() { return this; } }; },
           };
@@ -793,6 +795,12 @@ async function createLifecycleBundle() {
         contents: `
           const classList = () => ({ add() {}, remove() {} });
           export const editorInfoField = { spec: {} };
+          export const editorLivePreviewField = { spec: {} };
+          export class MarkdownRenderChild {
+            constructor(containerEl) { this.containerEl = containerEl; }
+            onload() {}
+            onunload() {}
+          }
           export class TFile {}
           export class MarkdownView {}
           export class ItemView {}

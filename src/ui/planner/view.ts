@@ -14,6 +14,7 @@ import {
 } from "../../core/spiral-v2";
 import { V2_STATUS_META } from "../../core/task-state";
 import type {
+  CollaborationDaySummary,
   InnerTrackSpan,
   JournalDocument,
   JournalTaskNode,
@@ -79,6 +80,7 @@ import {
   renderPomodoroRailLayer,
 } from "./inner-tracks";
 import {
+  PLANNER_PLAYBACK_DURATION_MILLISECONDS,
   createPlannerPlayback,
   type PlannerPlaybackController,
   type PlannerPlaybackFrame,
@@ -131,6 +133,7 @@ export type PlannerIconRenderer = (element: HTMLElement, icon: PlannerIconName) 
 export interface PlannerV2Snapshot {
   readonly journal: JournalDocument;
   readonly innerTracks: readonly InnerTrackSpan[];
+  readonly collaborationSummary?: CollaborationDaySummary;
   readonly pomodoroState: PomodoroReservationState;
   readonly nowEpochMs: number;
   readonly defaultDurationMinutes: number;
@@ -149,6 +152,7 @@ export interface PlannerV2SurfaceOptions {
     customMinutes?: number,
     boundTask?: PomodoroBoundTask,
   ) => void | Promise<void>;
+  readonly onTogglePausePomodoro?: () => void | Promise<void>;
   readonly onStopPomodoro?: () => void | Promise<void>;
   readonly onJumpToLine?: (path: string, lineNumber: number) => void | Promise<void>;
   readonly onCycleStatus?: (task: JournalTaskNode, nextStatus: V2TaskStatus) => void | Promise<void>;
@@ -652,12 +656,15 @@ interface RenderedIncrementalState {
   readonly showCompleted: boolean;
   readonly debugEnabled: boolean;
   readonly playbackRunning: boolean;
+  readonly playbackHeld: boolean;
   readonly playbackPaused: boolean;
   readonly playbackSpeed: number;
   readonly boundsStart: number;
   readonly boundsEnd: number;
   readonly v2Journal: JournalDocument | undefined;
   readonly v2InnerTracks: readonly InnerTrackSpan[] | undefined;
+  readonly v2CollabDedupMinutes: number | undefined;
+  readonly v2CollabTotalTokens: number | null | undefined;
   readonly v2JournalModeEnabled: boolean | undefined;
   readonly v2SchedulePreset: SchedulePresetId | undefined;
   readonly v2DayCutoffHour: number | undefined;
@@ -665,6 +672,8 @@ interface RenderedIncrementalState {
   readonly v2DefaultCustomPomodoroMinutes: number | undefined;
   readonly v2HistoricalBiasMinutes: number | undefined;
   readonly v2PomoActive: boolean | undefined;
+  readonly v2PomoPaused: boolean | undefined;
+  readonly v2PomoPausedAccumulatedMs: number | undefined;
   readonly v2PomoStartMinutesOfDay: number | null | undefined;
   readonly v2PomoDurationMinutes: number | undefined;
   readonly v2PomoStartedAtEpochMs: number | null | undefined;
@@ -784,6 +793,7 @@ class PlannerSurfaceController implements PlannerSurface {
   #motionPreference: MediaQueryList | undefined;
   #motionPreferenceListener: ((event: MediaQueryListEvent) => void) | undefined;
   #playbackFrame: PlannerPlaybackFrame | null = null;
+  #playbackHeldFrame: PlannerPlaybackFrame | null = null;
   readonly #renderCleanups: Array<() => void> = [];
   #destroyCleanupActions: Array<() => void> | undefined;
   #measureCanvas: HTMLCanvasElement | null = null;
@@ -855,6 +865,7 @@ class PlannerSurfaceController implements PlannerSurface {
       this.#playback = createPlannerPlayback({
         reducedMotion,
         onStart: () => {
+          this.#playbackHeldFrame = null;
           this.#controls.startPlayback();
           this.#live.announce(this.#messages.t("planner", "announcement.playbackStarted"));
         },
@@ -863,6 +874,13 @@ class PlannerSurfaceController implements PlannerSurface {
           this.#onPlaybackFrame(frame);
         },
         onFinish: (reason) => {
+          this.#playbackHeldFrame = reason === "completed" && this.#v2
+            ? Object.freeze({
+                elapsedMilliseconds: PLANNER_PLAYBACK_DURATION_MILLISECONDS,
+                minute: this.#context.bounds.endMinutes,
+                progress: 1,
+              })
+            : null;
           this.#playbackFrame = null;
           this.#controls.finishPlayback();
           if (reason === "completed") {
@@ -880,6 +898,7 @@ class PlannerSurfaceController implements PlannerSurface {
       this.#motionPreference?.addEventListener("change", this.#motionPreferenceListener);
       this.#localeUnsubscribe = this.#messages.subscribe(() => {
         this.#root.setAttribute("aria-label", this.#messages.t("planner", "surface.name"));
+        this.#live.clear();
         this.#render();
       });
       acquisitions.push(() => this.#localeUnsubscribe?.());
@@ -1010,7 +1029,10 @@ class PlannerSurfaceController implements PlannerSurface {
       nextSnapshot = undefined;
     }
 
-    if (contextChanged) this.#playback.cancel("cancelled");
+    if (contextChanged) {
+      this.#playbackHeldFrame = null;
+      this.#playback.cancel("cancelled");
+    }
     const wasReplica = previous.hostContext === "replica";
     const hostChanged = validated.hostContext !== previous.hostContext;
     this.#context = validated;
@@ -1333,12 +1355,15 @@ class PlannerSurfaceController implements PlannerSurface {
       && prev.showCompleted === controls.showCompleted
       && prev.debugEnabled === controls.debugEnabled
       && prev.playbackRunning === controls.playbackRunning
+      && prev.playbackHeld === (this.#playbackHeldFrame !== null)
       && prev.playbackPaused === this.#playback.paused
       && prev.playbackSpeed === this.#playback.speed
       && prev.boundsStart === this.#context.bounds.startMinutes
       && prev.boundsEnd === this.#context.bounds.endMinutes
       && prev.v2Journal === v2Snap?.journal
       && sameInnerTracks(prev.v2InnerTracks, v2Snap?.innerTracks)
+      && prev.v2CollabDedupMinutes === v2Snap?.collaborationSummary?.dedupActiveMinutes
+      && prev.v2CollabTotalTokens === v2Snap?.collaborationSummary?.totalTokens
       && prev.v2JournalModeEnabled === v2Snap?.journalModeEnabled
       && prev.v2SchedulePreset === v2Snap?.schedulePreset
       && prev.v2DayCutoffHour === v2Snap?.dayCutoffHour
@@ -1346,6 +1371,8 @@ class PlannerSurfaceController implements PlannerSurface {
       && prev.v2DefaultCustomPomodoroMinutes === v2Snap?.defaultCustomPomodoroMinutes
       && prev.v2HistoricalBiasMinutes === v2Snap?.historicalBiasMinutes
       && prev.v2PomoActive === pomo?.active
+      && prev.v2PomoPaused === pomo?.paused
+      && prev.v2PomoPausedAccumulatedMs === pomo?.pausedAccumulatedMs
       && prev.v2PomoStartMinutesOfDay === pomo?.startMinutesOfDay
       && prev.v2PomoDurationMinutes === pomo?.plannedDurationMinutes
       && prev.v2PomoStartedAtEpochMs === pomo?.startedAtEpochMs
@@ -1357,14 +1384,14 @@ class PlannerSurfaceController implements PlannerSurface {
   #onV2Updated(): void {
     if (this.#destroyed || !this.#visible) return;
     const prev = this.#lastRendered;
-    if (prev && this.#playbackFrame === null) {
+    if (prev && this.#playbackFrame === null && this.#playbackHeldFrame === null) {
       const nextLayout = plannerLayoutForWidth(
         plannerContainerWidth(this.#root),
         this.#context.hostContext,
       );
       const v2Snap = this.#v2?.getSnapshot(this.#context.logicalDate);
       if (this.#matchesStructuralState(prev, v2Snap, nextLayout)) {
-        if (!v2Snap?.pomodoroState.active || v2Snap.nowEpochMs === prev.nowEpochMs) {
+        if (!v2Snap?.pomodoroState.active || v2Snap.pomodoroState.paused || v2Snap.nowEpochMs === prev.nowEpochMs) {
           return;
         }
         // Fast incremental Pomodoro 1s tick patch: update only countdown text & Pomodoro SVG layer
@@ -1497,7 +1524,9 @@ class PlannerSurfaceController implements PlannerSurface {
     if (this.#snapshot.state !== "confirmed") {
       const v2Snap = this.#v2?.getSnapshot(this.#context.logicalDate);
       if (
-        this.#snapshot.state === "missing"
+        (this.#snapshot.state === "missing"
+          || this.#snapshot.state === "stale"
+          || this.#snapshot.state === "loading")
         && v2Snap
         && v2Snap.journalModeEnabled !== false
         && (v2Snap.journal.tasks.length > 0
@@ -1712,7 +1741,8 @@ class PlannerSurfaceController implements PlannerSurface {
       return;
     }
 
-    const playbackMinute = this.#playbackFrame?.minute;
+    const activePlaybackFrame = this.#playbackFrame ?? this.#playbackHeldFrame;
+    const playbackMinute = activePlaybackFrame?.minute;
     this.#syncMeasureFont();
     const displayedProjection = playbackMinute === undefined
       ? projection
@@ -1838,7 +1868,8 @@ class PlannerSurfaceController implements PlannerSurface {
     const v2Snapshot = v2SnapshotOverride ?? this.#v2?.getSnapshot(this.#context.logicalDate);
     let v2HeaderStack: RenderedV2HeaderStack | undefined;
     if (this.#v2 && v2Snapshot) {
-      const collabSummary = summarizeAgentCollaboration(v2Snapshot.innerTracks);
+      const collabSummary = v2Snapshot.collaborationSummary
+        ?? summarizeAgentCollaboration(v2Snapshot.innerTracks);
       const pomoProjection = projectPomodoro(
         v2Snapshot.pomodoroState,
         v2Snapshot.nowEpochMs,
@@ -1855,6 +1886,9 @@ class PlannerSurfaceController implements PlannerSurface {
         ...(this.#v2.onStartPomodoro
           ? { onStartPomodoro: (preset, custom) => void this.#v2?.onStartPomodoro?.(preset, custom) }
           : {}),
+        ...(this.#v2.onTogglePausePomodoro
+          ? { onTogglePausePomodoro: () => void this.#v2?.onTogglePausePomodoro?.() }
+          : {}),
         ...(this.#v2.onStopPomodoro
           ? { onStopPomodoro: () => void this.#v2?.onStopPomodoro?.() }
           : {}),
@@ -1870,8 +1904,9 @@ class PlannerSurfaceController implements PlannerSurface {
     let playbackBarRefs:
       | Readonly<{ readonly bar: HTMLElement; readonly scrubber: HTMLInputElement; readonly clockLabel: HTMLSpanElement }>
       | undefined;
-    if (this.#v2 && this.#playback.running && this.#playbackFrame) {
-      playbackBarRefs = this.#renderV2PlaybackBar(this.#playbackFrame);
+    if (this.#v2 && activePlaybackFrame) {
+      const heldAtEnd = !this.#playback.running && this.#playbackHeldFrame !== null;
+      playbackBarRefs = this.#renderV2PlaybackBar(activePlaybackFrame, heldAtEnd);
       this.#content.append(playbackBarRefs.bar);
     }
     if (projection.items.length === 0) {
@@ -1885,7 +1920,10 @@ class PlannerSurfaceController implements PlannerSurface {
     }
     const spiralRender = this.#renderSpiral(spiral, projection, lookupMaps, v2Snapshot, v2HeaderStack);
     this.#content.append(spiralRender.svg);
-    if (this.#layout.showCompactSchedule) {
+    const suppressLegacySchedule = Boolean(
+      this.#v2 && v2Snapshot && v2Snapshot.journalModeEnabled !== false,
+    );
+    if (this.#layout.showCompactSchedule && !suppressLegacySchedule) {
       this.#content.append(this.#renderSchedule(spiral, projection, lookupMaps));
     }
     this.#appendDiagnostics(displayedProjection);
@@ -1947,12 +1985,15 @@ class PlannerSurfaceController implements PlannerSurface {
       showCompleted: controlsState.showCompleted,
       debugEnabled: controlsState.debugEnabled,
       playbackRunning: controlsState.playbackRunning,
+      playbackHeld: this.#playbackHeldFrame !== null,
       playbackPaused: this.#playback.paused,
       playbackSpeed: this.#playback.speed,
       boundsStart: this.#context.bounds.startMinutes,
       boundsEnd: this.#context.bounds.endMinutes,
       v2Journal: v2Snapshot?.journal,
       v2InnerTracks: v2Snapshot?.innerTracks,
+      v2CollabDedupMinutes: v2Snapshot?.collaborationSummary?.dedupActiveMinutes,
+      v2CollabTotalTokens: v2Snapshot?.collaborationSummary?.totalTokens,
       v2JournalModeEnabled: v2Snapshot?.journalModeEnabled,
       v2SchedulePreset: v2Snapshot?.schedulePreset,
       v2DayCutoffHour: v2Snapshot?.dayCutoffHour,
@@ -1960,6 +2001,8 @@ class PlannerSurfaceController implements PlannerSurface {
       v2DefaultCustomPomodoroMinutes: v2Snapshot?.defaultCustomPomodoroMinutes,
       v2HistoricalBiasMinutes: v2Snapshot?.historicalBiasMinutes,
       v2PomoActive: v2Snapshot?.pomodoroState.active,
+      v2PomoPaused: v2Snapshot?.pomodoroState.paused,
+      v2PomoPausedAccumulatedMs: v2Snapshot?.pomodoroState.pausedAccumulatedMs,
       v2PomoStartMinutesOfDay: v2Snapshot?.pomodoroState.startMinutesOfDay,
       v2PomoDurationMinutes: v2Snapshot?.pomodoroState.plannedDurationMinutes,
       v2PomoStartedAtEpochMs: v2Snapshot?.pomodoroState.startedAtEpochMs,
@@ -2192,21 +2235,31 @@ class PlannerSurfaceController implements PlannerSurface {
     }
   }
 
-  #renderV2PlaybackBar(frame: PlannerPlaybackFrame): Readonly<{
+  #renderV2PlaybackBar(
+    frame: PlannerPlaybackFrame,
+    heldAtEnd = false,
+  ): Readonly<{
     readonly bar: HTMLElement;
     readonly scrubber: HTMLInputElement;
     readonly clockLabel: HTMLSpanElement;
   }> {
     const doc = this.#root.ownerDocument;
     const bar = element(doc, "div", "spiral-day-v2__playback-bar");
+    bar.dataset.held = String(heldAtEnd);
 
     const toggleBtn = element(doc, "button", "spiral-day-v2__playback-btn");
     toggleBtn.type = "button";
-    toggleBtn.dataset.playbackControl = "toggle-pause";
-    toggleBtn.textContent = this.#playback.paused
-      ? this.#messages.t("planner", "v2.playbackResume")
-      : this.#messages.t("planner", "v2.playbackPause");
+    toggleBtn.dataset.playbackControl = heldAtEnd ? "replay" : "toggle-pause";
+    toggleBtn.textContent = heldAtEnd
+      ? this.#messages.t("planner", "v2.playbackReplay")
+      : this.#playback.paused
+        ? this.#messages.t("planner", "v2.playbackResume")
+        : this.#messages.t("planner", "v2.playbackPause");
     const onToggle = (): void => {
+      if (heldAtEnd) {
+        this.#startPlayback();
+        return;
+      }
       if (this.#playback.paused) this.#playback.resume();
       else this.#playback.pause();
       this.#render();
@@ -2232,7 +2285,19 @@ class PlannerSurfaceController implements PlannerSurface {
     scrubber.setAttribute("aria-label", this.#messages.t("planner", "v2.playbackScrub"));
     const onScrub = (): void => {
       const value = Number.parseInt(scrubber.value, 10);
-      if (Number.isFinite(value)) this.#playback.seekProgress(value / 1000);
+      if (!Number.isFinite(value)) return;
+      const ratio = Math.max(0, Math.min(1, value / 1000));
+      if (heldAtEnd) {
+        const { startMinutes, endMinutes } = this.#context.bounds;
+        this.#playbackHeldFrame = Object.freeze({
+          elapsedMilliseconds: Math.round(ratio * PLANNER_PLAYBACK_DURATION_MILLISECONDS),
+          minute: startMinutes + ratio * (endMinutes - startMinutes),
+          progress: ratio,
+        });
+        this.#render();
+        return;
+      }
+      this.#playback.seekProgress(ratio);
     };
     scrubber.addEventListener("input", onScrub);
 
@@ -2244,6 +2309,11 @@ class PlannerSurfaceController implements PlannerSurface {
     stopBtn.dataset.playbackControl = "stop";
     stopBtn.textContent = this.#messages.t("planner", "v2.playbackStop");
     const onStop = (): void => {
+      if (heldAtEnd) {
+        this.#playbackHeldFrame = null;
+        this.#render();
+        return;
+      }
       this.#playback.cancel("cancelled");
     };
     stopBtn.addEventListener("click", onStop);
@@ -2384,7 +2454,8 @@ class PlannerSurfaceController implements PlannerSurface {
     let pomoLayer: SVGGElement | undefined;
     let displayPomoState: PomodoroReservationState | undefined;
     if (this.#v2 && v2Snapshot) {
-      const playbackMinute = this.#playbackFrame?.minute;
+      const activePlaybackFrame = this.#playbackFrame ?? this.#playbackHeldFrame;
+    const playbackMinute = activePlaybackFrame?.minute;
       const preset = v2Snapshot.schedulePreset ?? "standard";
       const cutoffCfg = resolveDayCutoffConfig(preset, {
         startHour: Math.floor(model.geometry.bounds.startMinutes / 60),

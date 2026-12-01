@@ -13,7 +13,7 @@ import { formatDurationCompact } from "./pomo-rail";
 import { resolveEffectiveLogicalDate } from "./spiral-v2";
 import type { AgentProviderId } from "./v2-types";
 
-export type DashboardRangePreset = "7d" | "30d" | "90d" | "365d" | "custom";
+export type DashboardRangePreset = "today" | "7d" | "30d" | "90d" | "365d" | "custom";
 
 export type ProjectSortField = "tokens" | "duration" | "sessions" | "name";
 export type SortDirection = "asc" | "desc";
@@ -255,13 +255,15 @@ export function buildCollaborationDashboard(
     }
   } else {
     const days =
-      options.preset === "7d"
-        ? 7
-        : options.preset === "30d"
-          ? 30
-          : options.preset === "90d"
-            ? 90
-            : 365;
+      options.preset === "today"
+        ? 1
+        : options.preset === "7d"
+          ? 7
+          : options.preset === "30d"
+            ? 30
+            : options.preset === "90d"
+              ? 90
+              : 365;
     startCal = shiftCalendarDay(todayLogical, -(days - 1));
     endCal = todayLogical;
   }

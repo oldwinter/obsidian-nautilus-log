@@ -579,6 +579,15 @@ export class AcpDispatcher {
     return Object.freeze({ ok: true, job: finalJob });
   }
 
+  dismiss(jobId: string): boolean {
+    if (!this.#jobs.has(jobId)) return false;
+    this.#jobs.delete(jobId);
+    this.#requests.delete(jobId);
+    this.#cancelled.delete(jobId);
+    this.#emit();
+    return true;
+  }
+
   cancel(jobId: string): boolean {
     const existing = this.#jobs.get(jobId);
     if (!existing || existing.state === "completed" || existing.state === "cancelled") return false;

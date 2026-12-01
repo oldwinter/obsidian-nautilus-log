@@ -195,12 +195,15 @@ export type PlannerCatalog = Readonly<{
   "v2.noticePassiveAutoLogOff": string;
   "v2.noticePassiveAutoLogOn": string;
   "v2.noticePomodoroCancelledShort": string;
+  "v2.noticePomodoroPaused": string;
+  "v2.noticePomodoroResumed": string;
   "v2.noticePomodoroStarted": MessageFunction<{ minutes: number }>;
   "v2.noticePomodoroStopped": MessageFunction<{ minutes: number }>;
   "v2.noticeReviewConfirmed": string;
   "v2.noticeReviewNotFound": string;
   "v2.noticeWriteConflict": string;
   "v2.playbackPause": string;
+  "v2.playbackReplay": string;
   "v2.playbackResume": string;
   "v2.playbackScrub": string;
   "v2.playbackStop": string;
@@ -208,6 +211,8 @@ export type PlannerCatalog = Readonly<{
   "v2.pomoCustomMinutes": string;
   "v2.pomoOverlapDetail": MessageFunction<{ titles: string }>;
   "v2.pomoOverlapWarning": MessageFunction<{ count: number }>;
+  "v2.pomoPause": string;
+  "v2.pomoResume": string;
   "v2.pomoStart": string;
   "v2.pomoStop": string;
   "v2.tokensUnavailable": string;

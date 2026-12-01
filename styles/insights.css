@@ -75,6 +75,12 @@
   background: var(--background-secondary);
 }
 
+.spiral-day-memory-review__statement p {
+  margin: 6px 0 0;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
 .spiral-day-memory-review__source-btn,
 .spiral-day-memory-health__jump-btn {
   padding: 2px 8px;
@@ -89,13 +95,14 @@
 }
 
 .spiral-day-memory-review__helper {
-  margin: 4px 0 0;
+  margin: 2px 0 0;
   font-size: 11px;
   color: var(--text-muted);
 }
 
 .spiral-day-memory-review__actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
 }
@@ -106,12 +113,25 @@
   border: 1px solid var(--background-modifier-border);
   background: var(--background-secondary);
   cursor: pointer;
+  font-size: 12px;
 }
 
+button.spiral-day-memory-review__btn.spiral-day-memory-review__btn--primary,
 .spiral-day-memory-review__btn--primary {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
   border-color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+button.spiral-day-memory-review__btn.spiral-day-memory-review__btn--danger {
+  border-color: rgba(185, 28, 28, 0.45);
+  color: var(--spiral-day-v2-needok, #b91c1c);
+}
+
+button.spiral-day-memory-review__btn.spiral-day-memory-review__btn--subtle {
+  background: transparent;
+  color: var(--text-muted);
 }
 
 .spiral-day-memory-health__list {
@@ -210,11 +230,65 @@
   cursor: pointer;
 }
 
+button.spiral-day-dashboard__pill[data-active="true"],
+button.spiral-day-dashboard__btn.spiral-day-dashboard__btn--primary,
 .spiral-day-dashboard__pill[data-active="true"],
 .spiral-day-dashboard__btn--primary {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
   border-color: var(--interactive-accent);
+  font-weight: 600;
+}
+
+.spiral-day-dashboard__rhythm-meta-wrap {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.spiral-day-dashboard__rhythm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.spiral-day-dashboard__legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.spiral-day-dashboard__legend-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.spiral-day-dashboard__legend-swatch--active {
+  background: var(--spiral-day-v2-done, #15803d);
+}
+
+.spiral-day-dashboard__legend-swatch--parallel {
+  background: var(--spiral-day-v2-delegated, #6d28d9);
+}
+
+.spiral-day-dashboard__project-search {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+  min-width: 140px;
+}
+
+.spiral-day-dashboard__show-all-btn {
+  margin-top: 8px;
+  width: 100%;
 }
 
 .spiral-day-dashboard__kpis {
@@ -353,15 +427,42 @@
 }
 
 .spiral-day-dashboard__dist-row {
-  padding: 5px 8px;
+  position: relative;
+  overflow: hidden;
+  padding: 6px 8px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 12px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.spiral-day-dashboard__dist-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  opacity: 0.16;
+  pointer-events: none;
+}
+
+.spiral-day-dashboard__dist-fill--model {
+  background: var(--interactive-accent);
+}
+
+.spiral-day-dashboard__dist-label {
+  position: relative;
+  z-index: 1;
 }
 
 .spiral-day-dashboard__dist-row[data-selected="true"] {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.spiral-day-dashboard__dist-row[data-selected="true"] .spiral-day-dashboard__dist-fill {
+  opacity: 0;
 }
 
 .spiral-day-dashboard__projects {
@@ -481,6 +582,23 @@
   gap: 6px;
 }
 
+.spiral-day-status-popover__header[data-drag-handle="true"] {
+  cursor: grab;
+  user-select: none;
+}
+
+.spiral-day-status-popover__header[data-drag-handle="true"]:active {
+  cursor: grabbing;
+}
+
+.spiral-day-status-popover__group-head {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding: 4px 4px 2px;
+  letter-spacing: 0.02em;
+}
+
 .spiral-day-status-popover__list {
   display: flex;
   flex-direction: column;
@@ -490,7 +608,9 @@
 }
 
 .spiral-day-status-popover__session {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   flex-shrink: 0;
   height: auto;
@@ -506,10 +626,29 @@
   color: var(--text-normal);
   font-size: 12px;
   cursor: pointer;
+}
+
+.spiral-day-status-popover__session-text {
+  min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.spiral-day-status-popover__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.spiral-day-status-popover__dot[data-status="running"] { background: var(--spiral-day-v2-doing, #1d4ed8); }
+.spiral-day-status-popover__dot[data-status="waiting-reply"] { background: var(--spiral-day-v2-needok, #b91c1c); }
+.spiral-day-status-popover__dot[data-status="completed"] { background: var(--spiral-day-v2-done, #15803d); }
+.spiral-day-status-popover__dot[data-status="unclaimed"] { background: var(--spiral-day-v2-toreview, #b45309); }
+.spiral-day-status-popover__dot[data-status="error"] { background: var(--spiral-day-v2-needok, #b91c1c); }
 
 .spiral-day-status-popover__session:hover {
   background: var(--background-modifier-hover);
@@ -559,11 +698,14 @@
   cursor: pointer;
 }
 
+button.spiral-day-status-popover__pin-btn[data-pinned="true"],
+button.spiral-day-status-popover__tab[data-active="true"],
 .spiral-day-status-popover__pin-btn[data-pinned="true"],
 .spiral-day-status-popover__tab[data-active="true"] {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
   border-color: var(--interactive-accent);
+  font-weight: 600;
 }
 
 .spiral-day-ext-access {
@@ -571,6 +713,33 @@
   flex-direction: column;
   gap: 8px;
   margin-top: 10px;
+}
+
+.spiral-day-ext-access__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  padding: 4px 2px;
+}
+
+button.spiral-day-ext-access__copy-btn {
+  height: auto;
+  line-height: 1.3;
+  box-shadow: none;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+button.spiral-day-ext-access__copy-btn:hover {
+  background: var(--background-modifier-hover);
 }
 
 .spiral-day-ext-access__code {

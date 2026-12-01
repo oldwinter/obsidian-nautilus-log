@@ -17,7 +17,10 @@ import {
 } from "../../src/core/security-rules.ts";
 import { V2SettingsStore } from "../../src/runtime/v2-settings.ts";
 import { mountDashboardSurface } from "../../src/ui/dashboard/dashboard-view.ts";
-import { writeSecurityAuditReport } from "../../src/ui/security/security-replay.ts";
+import {
+  renderSecurityAuditMarkdown,
+  writeSecurityAuditReport,
+} from "../../src/ui/security/security-replay.ts";
 import {
   BlockWriteQueue,
   MemoryJournalTextPort,
@@ -359,5 +362,107 @@ test("Redactor scrubs all secret patterns, Security Replay denoises build dirs &
   assert.equal(allowed.ok, true);
   assert.equal(spawnCount, 1);
 
+  dispatcher.dispose();
+});
+
+test("Wave 4: Dashboard Today preset, Name first-click asc sort, English security report with zero CJK, and AcpDispatcher.dismiss", async () => {
+  const now = new Date(2026, 11, 1, 15, 0).getTime();
+  const sessions: CollectedSession[] = [
+    {
+      sessionId: "s-zeta",
+      provider: "claude",
+      title: "Zeta work",
+      projectName: "Zeta",
+      status: "completed",
+      workspacePath: "/repo/Zeta",
+      startedAtEpochMs: now - 30 * 60_000,
+      lastActiveAtEpochMs: now - 10 * 60_000,
+      activeMinutes: 20,
+      usage: { inputTokens: 400, outputTokens: 600, totalTokens: 1000 },
+      rounds: [],
+      toolCalls: [],
+    },
+    {
+      sessionId: "s-alpha",
+      provider: "codex",
+      title: "Alpha work",
+      projectName: "Alpha",
+      status: "completed",
+      workspacePath: "/repo/Alpha",
+      startedAtEpochMs: now - 60 * 60_000,
+      lastActiveAtEpochMs: now - 50 * 60_000,
+      activeMinutes: 10,
+      usage: { inputTokens: 200, outputTokens: 300, totalTokens: 500 },
+      rounds: [],
+      toolCalls: [],
+    },
+  ];
+
+  // 1. Today preset produces 1-day heatmap
+  const todayReport = buildCollaborationDashboard(sessions, {
+    preset: "today",
+    nowEpochMs: now,
+    locale: "en",
+    projectSortField: "name",
+    projectSortDirection: "asc",
+  });
+  assert.equal(todayReport.heatmap.length, 1);
+  assert.equal(todayReport.projects[0]?.projectName, "Alpha");
+  assert.equal(todayReport.projects[1]?.projectName, "Zeta");
+
+  // 2. Dashboard UI "today" pill and "name" sort first click -> ascending
+  const host = new MemoryHostPort({ defaultMtimeMs: now });
+  const settingsStore = new V2SettingsStore();
+  const runtime = new AgentDeckRuntime({
+    host,
+    getSettings: () => settingsStore.settings,
+    now: () => now,
+  });
+  const fakeDoc = new FakeDocument();
+  const root = fakeDoc.createElement("div");
+  const surface = mountDashboardSurface(root as unknown as HTMLElement, {
+    runtime,
+    getSettings: () => settingsStore.settings,
+    locale: "en",
+    now: () => now,
+  });
+  const todayPill = root.findAll((n) => n.dataset.rangePreset === "today")[0];
+  assert.ok(todayPill, "Expected Today range preset pill");
+  todayPill.dispatch("click");
+  assert.equal(root.findAll((n) => n.className === "spiral-day-dashboard__heat-cell").length, 1);
+
+  const nameSortBtn = root.findAll((n) => n.dataset.sortField === "name")[0];
+  assert.ok(nameSortBtn, "Expected Name sort pill");
+  nameSortBtn.dispatch("click");
+  const updatedNameBtn = root.findAll((n) => n.dataset.sortField === "name")[0]!;
+  assert.match(updatedNameBtn.textContent, /↑/, "Name sort first click must default to ascending (A->Z)");
+  surface.destroy();
+  runtime.dispose();
+  settingsStore.dispose();
+
+  // 3. English security audit markdown has zero CJK characters
+  const auditSummary = replaySecurityAudit(sessions, { windowDays: 7, nowEpochMs: now });
+  const enAuditMd = renderSecurityAuditMarkdown(auditSummary, undefined, "en");
+  assert.match(enAuditMd, /# Agent Security Audit Report/);
+  assert.doesNotMatch(enAuditMd, /[\u4e00-\u9fff]/, "EN security audit report must not contain CJK text");
+
+  // 4. AcpDispatcher.dismiss removes completed/failed job from active jobs list
+  const queue = new BlockWriteQueue();
+  const port = new MemoryJournalTextPort({});
+  host.setSpawnHandler(() => ({ ok: true, exitCode: 0, stdout: "ok", stderr: "", timedOut: false }));
+  const dispatcher = new AcpDispatcher({ host, queue, textPort: port });
+  const dispatched = await dispatcher.dispatch({
+    provider: "claude",
+    permissionMode: "auto",
+    destination: "background",
+    prompt: "hello",
+    title: "Test dismiss",
+  });
+  assert.equal(dispatched.ok, true);
+  if (dispatched.ok) {
+    assert.equal(dispatcher.jobs.some((j) => j.jobId === dispatched.job.jobId), true);
+    assert.equal(dispatcher.dismiss(dispatched.job.jobId), true);
+    assert.equal(dispatcher.jobs.some((j) => j.jobId === dispatched.job.jobId), false);
+  }
   dispatcher.dispose();
 });

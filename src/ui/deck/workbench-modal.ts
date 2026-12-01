@@ -1,4 +1,5 @@
 import { Modal, type App } from "obsidian";
+import { isPlausibleWorkspaceDirPath } from "../../agent-deck/collectors/providers/provider-helpers";
 import {
   assignReadySquadRoles,
   detectBatchConflicts,
@@ -30,6 +31,7 @@ export interface WorkbenchDispatchSubmission {
 export interface WorkbenchModalMountOptions {
   readonly initialProjectName?: string;
   readonly initialCwd?: string;
+  readonly recentFolders?: readonly string[];
   readonly initialTargetNotePath: string;
   readonly initialGoal?: string;
   readonly initialPresetId?: SquadPresetId;
@@ -84,8 +86,13 @@ export function mountWorkbenchModalContent(
     namespaces: { kanban: kanbanNamespace },
   }) as unknown as KanbanMessages;
 
-  let projectName = options.initialProjectName ?? "Spiral Day";
-  let cwd = options.initialCwd ?? "";
+  const safeRecentFolders = (options.recentFolders ?? []).filter((f) =>
+    isPlausibleWorkspaceDirPath(f),
+  );
+  let projectName = options.initialProjectName?.trim() || "Spiral Day";
+  let cwd = (isPlausibleWorkspaceDirPath(options.initialCwd) ? options.initialCwd : undefined)
+    ?? safeRecentFolders[0]
+    ?? "";
   let targetNotePath = options.initialTargetNotePath;
   let goal = options.initialGoal ?? "";
   let presetId: SquadPresetId = options.initialPresetId ?? "fullstack";
@@ -137,7 +144,8 @@ export function mountWorkbenchModalContent(
       fieldId: string,
       value: string,
       onChange: (next: string) => void,
-    ): void => {
+      placeholder?: string,
+    ): HTMLInputElement => {
       const wrap = doc.createElement("label");
       wrap.className = "spiral-day-workbench-modal__field";
       const span = doc.createElement("span");
@@ -146,21 +154,46 @@ export function mountWorkbenchModalContent(
       input.type = "text";
       input.dataset.workbenchField = fieldId;
       input.value = value;
+      if (placeholder) input.placeholder = placeholder;
       input.addEventListener("input", () => onChange(input.value));
       wrap.append(span, input);
       metaGrid.append(wrap);
+      return input;
     };
 
     addField("workbench.projectLabel", "projectName", projectName, (v) => {
       projectName = v;
     });
-    addField("workbench.folderLabel", "cwd", cwd, (v) => {
-      cwd = v;
-    });
+    const cwdInput = addField(
+      "workbench.folderLabel",
+      "cwd",
+      cwd,
+      (v) => {
+        cwd = v;
+      },
+      messages.t("kanban", "workbench.workspacePlaceholder"),
+    );
     addField("workbench.targetNoteLabel", "targetNotePath", targetNotePath, (v) => {
       targetNotePath = v;
     });
     container.append(metaGrid);
+
+    if (safeRecentFolders.length > 0) {
+      const chips = doc.createElement("div");
+      chips.className = "spiral-day-dispatch-modal__folder-chips";
+      for (const recent of safeRecentFolders.slice(0, 4)) {
+        const chip = doc.createElement("button");
+        chip.type = "button";
+        chip.className = "spiral-day-dispatch-modal__chip";
+        chip.textContent = recent;
+        chip.addEventListener("click", () => {
+          cwd = recent;
+          cwdInput.value = recent;
+        });
+        chips.append(chip);
+      }
+      container.append(chips);
+    }
 
     // 5 Squad Preset Pills
     const presetSection = doc.createElement("div");
@@ -322,16 +355,19 @@ export function mountWorkbenchModalContent(
       aiBtn.className = "spiral-day-workbench-modal__btn";
       aiBtn.dataset.workbenchAction = "copilot-split";
       aiBtn.disabled = copilotInFlight;
-      aiBtn.textContent = messages.t("kanban", "workbench.copilotSplit");
+      aiBtn.textContent = copilotInFlight
+        ? messages.t("kanban", "workbench.aiBusy")
+        : messages.t("kanban", "workbench.copilotSplit");
       aiBtn.addEventListener("click", () => {
         if (copilotInFlight || destroyed) return;
         copilotInFlight = true;
-        aiBtn.disabled = true;
+        copilotError = undefined;
+        render();
         void (async () => {
           try {
             const raw = await options.onCopilotPlan?.(goal || projectName, presetId);
             if (destroyed) return;
-            if (raw) {
+            if (raw && raw.trim().length > 0) {
               const parsed = parseCopilotSquadPlanJson(raw, assigned.stewardProvider);
               if (parsed.ok) {
                 subtasks = [...parsed.subtasks];
@@ -340,6 +376,8 @@ export function mountWorkbenchModalContent(
               } else {
                 copilotError = parsed.error ?? "Invalid Copilot plan JSON";
               }
+            } else {
+              copilotError = messages.t("kanban", "workbench.aiUnavailable");
             }
           } catch (error) {
             if (destroyed) return;
@@ -497,7 +535,7 @@ export function mountWorkbenchModalContent(
 
     const dispatchBtn = doc.createElement("button");
     dispatchBtn.type = "button";
-    dispatchBtn.className = "spiral-day-workbench-modal__btn spiral-day-workbench-modal__btn--primary";
+    dispatchBtn.className = "spiral-day-workbench-modal__btn spiral-day-workbench-modal__btn--primary mod-cta";
     dispatchBtn.dataset.workbenchAction = "dispatch-all";
     dispatchBtn.disabled = submitting;
     dispatchBtn.textContent = messages.t("kanban", "workbench.dispatchAll", {

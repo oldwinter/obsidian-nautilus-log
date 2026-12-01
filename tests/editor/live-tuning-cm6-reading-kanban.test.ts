@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EditorSelection, EditorState, RangeSet } from "@codemirror/state";
+import { EditorSelection, EditorState, RangeSet, StateField } from "@codemirror/state";
 import { EditorView, type DecorationSet } from "@codemirror/view";
 import {
   createFractalKanbanExtension,
+  createFractalKanbanPostProcessor,
   KanbanBoardStateStore,
+  reassignKanbanCardAgentInMarkdown,
   refreshFractalKanbanEffect,
 } from "../../src/editor/fractal-kanban.ts";
 import {
@@ -16,9 +18,11 @@ import { sendReplyAndResume, type PendingReplyItem } from "../../src/agent-deck/
 import { MemoryHostPort } from "../../src/agent-deck/host/memory-host.ts";
 import {
   createRecordViewsExtension,
+  createRecordViewsPostProcessor,
   RecordViewStateStore,
   refreshRecordViewsEffect,
 } from "../../src/editor/record-views.ts";
+import { buildAtSuggestCandidates } from "../../src/editor/at-suggest.ts";
 import { ManualReplyWatcher, type DetectedManualReply } from "../../src/editor/reply-watcher.ts";
 import { BlockWriteQueue, MemoryJournalTextPort } from "../../src/workspace/block-write-queue.ts";
 
@@ -703,4 +707,196 @@ test("Reply Inbox record-only writeback suppresses ManualReplyWatcher send-and-r
   assert.equal(watcherEvents[1]?.answer, "Yes");
 
   watcher.dispose();
+});
+
+test("Wave 4: Source Mode suppresses all CM6 inline/kanban/record decorations; Live Preview hides ➤ on terminal/metadata lines and renders dimmed ^block-id", () => {
+  const path = "2026-12-01.md";
+  const markdown = [
+    "- TODO [#A] Ship release ^parent-1",
+    "  - DOING Subtask one @claude ^c1",
+    "  - DONE Subtask done ^c2",
+    "  - CANCELLED Subtask cancelled ^c3",
+    "  - ① Round one → ok · 10k tok",
+    "  - ❓ Any blockers?",
+    "  - ⏱ 09:00-09:25",
+  ].join("\n");
+
+  const journalDocField = createJournalDocField(() => path);
+  const kanbanStore = new KanbanBoardStateStore();
+  const recordStore = new RecordViewStateStore();
+
+  const makeLivePreviewField = (isLivePreview: boolean): StateField<boolean> =>
+    StateField.define<boolean>({
+      create: () => isLivePreview,
+      update: (v) => v,
+    });
+
+  // 1. Source Mode (`livePreviewField` = false) -> ZERO decorations from all 3 CM6 extensions!
+  const sourceField = makeLivePreviewField(false);
+  const sourceState = EditorState.create({
+    doc: markdown,
+    selection: { anchor: 0 },
+    extensions: [
+      sourceField,
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        livePreviewField: sourceField,
+        getActiveFilePath: () => path,
+        getActiveSessions: () => [],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+      }),
+      createFractalKanbanExtension({
+        journalDocField,
+        livePreviewField: sourceField,
+        stateStore: kanbanStore,
+        getActiveFilePath: () => path,
+        getLocale: () => "en",
+        onMoveCardStatus: () => undefined,
+        onQuickAddChild: () => undefined,
+        onBulkUpdateStatus: () => undefined,
+      }),
+      createRecordViewsExtension({
+        journalDocField,
+        livePreviewField: sourceField,
+        stateStore: recordStore,
+        getActiveFilePath: () => path,
+        getLocale: () => "en",
+        onTogglePin: () => undefined,
+      }),
+    ],
+  });
+  assert.equal(collectDecorations(sourceState).length, 0, "Source Mode must emit zero CM6 decorations");
+
+  // 2. Live Preview (`livePreviewField` = true) -> decorations active, ➤ omitted on DONE/CANCELLED/round/question/timing lines, ^block-id dimmed
+  const liveField = makeLivePreviewField(true);
+  const liveState = EditorState.create({
+    doc: markdown,
+    selection: { anchor: markdown.length },
+    extensions: [
+      liveField,
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        livePreviewField: liveField,
+        getActiveFilePath: () => path,
+        getActiveSessions: () => [],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+        onCycleStatus: () => undefined,
+      }),
+    ],
+  });
+
+  const doc = new MiniDocument();
+  const fakeView = { dom: doc.createElement("div") };
+  const origDoc = globalThis.document;
+  Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+  try {
+    const dispatchLines: number[] = [];
+    let blockIdMarks = 0;
+    for (const facetVal of liveState.facet(EditorView.decorations)) {
+      const decoSet = typeof facetVal === "function" ? undefined : facetVal;
+      if (!decoSet) continue;
+      const iter = decoSet.iter();
+      while (iter.value) {
+        const spec = iter.value.spec as {
+          class?: string;
+          widget?: { toDOM?: (v: unknown) => MiniElement };
+        };
+        if (spec.class?.includes("spiral-day-cm-block-id")) blockIdMarks += 1;
+        if (spec.widget?.toDOM) {
+          const dom = spec.widget.toDOM(fakeView);
+          if (dom.className.includes("spiral-day-cm-dispatch-handle")) {
+            dispatchLines.push(liveState.doc.lineAt(iter.from).number);
+          }
+        }
+        iter.next();
+      }
+    }
+    // Only line 1 (TODO) and line 2 (DOING) should carry ➤; lines 3..7 (DONE/CANCELLED/①/❓/⏱) must NOT!
+    assert.deepEqual(dispatchLines, [1, 2]);
+    assert.ok(blockIdMarks >= 4, "Expected dimmed ^block-id marks on anchored lines");
+  } finally {
+    Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true });
+  }
+});
+
+test("Wave 4: By-Agent Kanban drag-drop reassignment and Reading View live MarkdownRenderChild anchoring", () => {
+  const markdown = [
+    "- TODO Ship v2.0 ^parent-1",
+    "  - DOING Backend API @claude ^c1",
+    "  - TODO Frontend polish ^c2",
+    "  - ① Round one → Done · 50k tok",
+  ].join("\n");
+
+  // 1. Reassign @claude -> @codex, add @opencode to unassigned, then clear @codex
+  const r1 = reassignKanbanCardAgentInMarkdown(markdown, { blockId: "c1", lineNumber: 1 }, "codex");
+  assert.equal(r1.ok, true);
+  assert.match(r1.ok ? r1.markdown : "", /Backend API @codex \^c1/);
+
+  const r2 = reassignKanbanCardAgentInMarkdown(r1.ok ? r1.markdown : markdown, { blockId: "c2", lineNumber: 2 }, "opencode");
+  assert.equal(r2.ok, true);
+  assert.match(r2.ok ? r2.markdown : "", /Frontend polish @opencode \^c2/);
+
+  const r3 = reassignKanbanCardAgentInMarkdown(r2.ok ? r2.markdown : markdown, { blockId: "c1", lineNumber: 1 }, undefined);
+  assert.equal(r3.ok, true);
+  assert.match(r3.ok ? r3.markdown : "", /Backend API \^c1/);
+  assert.doesNotMatch(r3.ok ? r3.markdown : "", /@codex/);
+
+  // 2. Reading View Kanban + Records post-processors anchor inside parent <li> and react live to store changes
+  const kanbanStore = new KanbanBoardStateStore();
+  const recordStore = new RecordViewStateStore();
+  const childrenCreated: Array<{ load: () => void; unload: () => void }> = [];
+  const createRenderChild = (_el: HTMLElement, onLoad: () => void, onUnload: () => void) => {
+    const child = { load: onLoad, unload: onUnload };
+    childrenCreated.push(child);
+    return child as never;
+  };
+
+  const doc = new MiniDocument();
+  const container = doc.createElement("div");
+  const ul = doc.createElement("ul");
+  const parentLi = doc.createElement("li");
+  const childUl = doc.createElement("ul");
+  const childLi1 = doc.createElement("li");
+  childLi1.append(doc.createTextNode("DOING Backend API @claude"));
+  const childLiRound = doc.createElement("li");
+  childLiRound.append(doc.createTextNode("① Round one → Done · 50k tok"));
+  childUl.append(childLi1, childLiRound);
+  parentLi.append(doc.createTextNode("TODO Ship v2.0"), childUl);
+  ul.append(parentLi);
+  container.append(ul);
+
+  const ctx = {
+    sourcePath: "2026-12-01.md",
+    getSectionInfo: () => ({ text: markdown, lineStart: 0, lineEnd: 3 }),
+    addChild: (child: { load?: () => void }) => child.load?.(),
+  } as never;
+
+  const kanbanPP = createFractalKanbanPostProcessor(kanbanStore, () => "en", undefined, createRenderChild);
+  const recordPP = createRecordViewsPostProcessor(recordStore, () => "en", createRenderChild);
+  kanbanPP(container as unknown as HTMLElement, ctx);
+  recordPP(container as unknown as HTMLElement, ctx);
+
+  // Both hosts must be anchored inside parentLi (not dumped below the root list)
+  assert.equal(parentLi.querySelectorAll(".spiral-day-rv-kanban-host").length, 1);
+  assert.equal(parentLi.querySelectorAll(".spiral-day-rv-records-host").length, 1);
+  assert.equal(childrenCreated.length, 2);
+
+  // Expanding kanban via stateStore live-updates Reading View and hides task children while keeping round line
+  kanbanStore.toggleExpanded(KanbanBoardStateStore.keyFor("2026-12-01.md", { blockId: "parent-1", lineNumber: 0 }));
+  assert.ok(parentLi.querySelector(".spiral-day-kanban__board"), "Expanded Kanban board should re-render live in Reading View");
+  assert.equal(childLi1.className.includes("spiral-day-rv-hidden"), true);
+
+  // Unloading render children cleans up subscriptions without throwing
+  for (const child of childrenCreated) child.unload();
+
+  // 3. @suggest English badges have zero CJK characters
+  const enCandidates = buildAtSuggestCandidates([], [], "", "en");
+  assert.ok(enCandidates.length > 0);
+  for (const cand of enCandidates) {
+    assert.doesNotMatch(cand.badge ?? "", /[\u4e00-\u9fff]/, `Unexpected CJK in EN @suggest badge: ${cand.badge}`);
+  }
 });
