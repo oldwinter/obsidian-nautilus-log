@@ -1,9 +1,11 @@
 import type { PomodoroProjection } from "../../core/pomo-rail";
+import { formatCompactTokens } from "../../core/spiral-v2";
 import { formatClockHHMM } from "../../core/task-state";
 import type {
   AgentProviderId,
   CompletedPomodoroArc,
   PackedInnerTrackSpan,
+  V2TaskStatus,
 } from "../../core/v2-types";
 import {
   innerTrackRadialOffset,
@@ -21,23 +23,38 @@ export interface ProviderVisualMeta {
   readonly fallbackColor: string;
 }
 
+/**
+ * Calibrated provider palette shared by the Spiral inner rings, swimlane, 14-day chart and
+ * Agent Deck cards. `light` / `dark` values back the semantic `--sd-provider-*` CSS tokens.
+ */
+export const PROVIDER_PALETTE: Readonly<
+  Record<string, Readonly<{ readonly light: string; readonly dark: string }>>
+> = Object.freeze({
+  claude: Object.freeze({ light: "#ea6a3b", dark: "#f2835b" }),
+  codex: Object.freeze({ light: "#3b82f6", dark: "#60a5fa" }),
+  workbuddy: Object.freeze({ light: "#10b981", dark: "#34d399" }),
+  "deepseek-harness": Object.freeze({ light: "#6366f1", dark: "#818cf6" }),
+  qoder: Object.freeze({ light: "#8b5cf6", dark: "#a78bfa" }),
+  opencode: Object.freeze({ light: "#06b6d4", dark: "#22d3ee" }),
+});
+
 const PROVIDER_META: Readonly<Record<string, ProviderVisualMeta>> = Object.freeze({
-  claude: Object.freeze({ label: "Claude", colorVar: "--spiral-day-agent-claude", fallbackColor: "#d97757" }),
-  codex: Object.freeze({ label: "Codex", colorVar: "--spiral-day-agent-codex", fallbackColor: "#10a37f" }),
+  claude: Object.freeze({ label: "Claude", colorVar: "--sd-provider-claude", fallbackColor: "#ea6a3b" }),
+  codex: Object.freeze({ label: "Codex", colorVar: "--sd-provider-codex", fallbackColor: "#3b82f6" }),
   antigravity: Object.freeze({ label: "Antigravity", colorVar: "--spiral-day-agent-antigravity", fallbackColor: "#4285f4" }),
   cursor: Object.freeze({ label: "Cursor", colorVar: "--spiral-day-agent-cursor", fallbackColor: "#7c3aed" }),
   "gemini-cli": Object.freeze({ label: "Gemini", colorVar: "--spiral-day-agent-gemini", fallbackColor: "#1a73e8" }),
-  opencode: Object.freeze({ label: "OpenCode", colorVar: "--spiral-day-agent-opencode", fallbackColor: "#0ea5e9" }),
+  opencode: Object.freeze({ label: "OpenCode", colorVar: "--sd-provider-opencode", fallbackColor: "#06b6d4" }),
   hermes: Object.freeze({ label: "Hermes", colorVar: "--spiral-day-agent-hermes", fallbackColor: "#f59e0b" }),
   openclaw: Object.freeze({ label: "OpenClaw", colorVar: "--spiral-day-agent-default", fallbackColor: "#06b6d4" }),
   goose: Object.freeze({ label: "Goose", colorVar: "--spiral-day-agent-default", fallbackColor: "#6366f1" }),
   "grok-bot": Object.freeze({ label: "Grok Bot", colorVar: "--spiral-day-agent-default", fallbackColor: "#ec4899" }),
   "t3-code": Object.freeze({ label: "T3 Code", colorVar: "--spiral-day-agent-default", fallbackColor: "#14b8a6" }),
-  "deepseek-harness": Object.freeze({ label: "DeepSeek", colorVar: "--spiral-day-agent-default", fallbackColor: "#3b82f6" }),
+  "deepseek-harness": Object.freeze({ label: "DeepSeek", colorVar: "--sd-provider-deepseek-harness", fallbackColor: "#6366f1" }),
   "minimax-code": Object.freeze({ label: "MiniMax", colorVar: "--spiral-day-agent-default", fallbackColor: "#f97316" }),
   qwenwork: Object.freeze({ label: "QwenWork", colorVar: "--spiral-day-agent-default", fallbackColor: "#8b5cf6" }),
-  qoder: Object.freeze({ label: "Qoder", colorVar: "--spiral-day-agent-default", fallbackColor: "#22c55e" }),
-  workbuddy: Object.freeze({ label: "WorkBuddy", colorVar: "--spiral-day-agent-default", fallbackColor: "#eab308" }),
+  qoder: Object.freeze({ label: "Qoder", colorVar: "--sd-provider-qoder", fallbackColor: "#8b5cf6" }),
+  workbuddy: Object.freeze({ label: "WorkBuddy", colorVar: "--sd-provider-workbuddy", fallbackColor: "#10b981" }),
   "kimi-code": Object.freeze({ label: "Kimi Code", colorVar: "--spiral-day-agent-default", fallbackColor: "#0ea5e9" }),
   "doubao-work": Object.freeze({ label: "Doubao", colorVar: "--spiral-day-agent-default", fallbackColor: "#06b6d4" }),
   teleagent: Object.freeze({ label: "TeleAgent", colorVar: "--spiral-day-agent-default", fallbackColor: "#a855f7" }),
@@ -164,6 +181,12 @@ export function renderPomodoroRailLayer(
 export interface RenderInnerTracksOptions {
   readonly spans: readonly PackedInnerTrackSpan[];
   readonly playbackMinute?: number;
+  readonly locale?: string;
+  /**
+   * Binds a rich floating planner tooltip to an arc. When omitted, a native `<title>` fallback
+   * is rendered instead (used by the per-frame incremental playback path for 60fps swaps).
+   */
+  readonly bindTooltip?: (target: SVGElement, text: string) => void;
   readonly onHoverSpan?: (span: PackedInnerTrackSpan | null) => void;
   readonly onJumpToLine?: (path: string, lineNumber: number) => void;
   readonly onSelectSession?: (span: PackedInnerTrackSpan) => void;
@@ -172,6 +195,119 @@ export interface RenderInnerTracksOptions {
 export interface RenderedInnerTracksLayer {
   readonly group: SVGGElement;
   readonly cleanup: () => void;
+  /** Dims every other provider's arcs while a legend chip is hovered. */
+  readonly setHighlightedProvider: (provider: AgentProviderId | null) => void;
+}
+
+export interface RenderInnerTrackLegendOptions {
+  readonly spans: readonly PackedInnerTrackSpan[];
+  readonly locale?: string;
+  readonly onHighlight?: (provider: AgentProviderId | null) => void;
+}
+
+export interface RenderedInnerTrackLegend {
+  readonly element: HTMLElement;
+  readonly cleanup: () => void;
+}
+
+function isZhLocale(locale: string | undefined): boolean {
+  return (locale ?? "zh-CN").toLowerCase().startsWith("zh");
+}
+
+function statusLabel(status: V2TaskStatus, locale: string | undefined): string {
+  const zh = isZhLocale(locale);
+  switch (status) {
+    case "DOING":
+      return zh ? "进行中" : "running";
+    case "DELEGATED":
+      return zh ? "已委派" : "delegated";
+    case "NEEDOK?":
+      return zh ? "等你点允许" : "needs approval";
+    case "HITLIMIT":
+      return zh ? "撞限额" : "rate limited";
+    case "TOREVIEW":
+      return zh ? "等你回复" : "needs review";
+    case "DONE":
+      return zh ? "已完成" : "done";
+    case "PAUSED":
+      return zh ? "已暂停" : "paused";
+    case "WAITING":
+      return zh ? "等待中" : "waiting";
+    case "SUSPENDED":
+      return zh ? "已挂起" : "suspended";
+    case "CANCELLED":
+      return zh ? "已取消" : "cancelled";
+    default:
+      return zh ? "待办" : "todo";
+  }
+}
+
+function innerTrackTooltip(span: PackedInnerTrackSpan, locale: string | undefined): string {
+  const meta = providerVisualMeta(span.provider);
+  const durationMinutes = Math.max(1, Math.round(span.endMinutes - span.startMinutes));
+  const tokenPart = span.tokens !== undefined && Number.isFinite(span.tokens)
+    ? ` · ${formatCompactTokens(span.tokens)} tok`
+    : "";
+  return `${meta.label} · ${formatClockHHMM(span.startMinutes)}–${formatClockHHMM(span.endMinutes)} (${durationMinutes}m)${tokenPart} · ${statusLabel(span.status, locale)} · ${span.title}`;
+}
+
+/**
+ * Compact bottom legend under the spiral (`f_021`): one colored dash per provider active on the
+ * displayed day. Hovering or focusing a chip dims every other provider's arcs via opacity.
+ */
+export function renderInnerTrackLegend(
+  doc: Document,
+  options: RenderInnerTrackLegendOptions,
+): RenderedInnerTrackLegend | undefined {
+  const providers: AgentProviderId[] = [];
+  for (const span of options.spans) {
+    if (!providers.includes(span.provider)) providers.push(span.provider);
+  }
+  if (providers.length === 0) return undefined;
+
+  const legend = doc.createElement("div");
+  legend.className = "spiral-day-v2__inner-legend";
+  legend.setAttribute("role", "list");
+  const cleanups: Array<() => void> = [];
+
+  for (const provider of providers) {
+    const meta = providerVisualMeta(provider);
+    const item = doc.createElement("span");
+    item.className = "spiral-day-v2__inner-legend-item";
+    item.dataset.provider = provider;
+    item.setAttribute("role", "listitem");
+    item.tabIndex = 0;
+    const dash = doc.createElement("span");
+    dash.className = "spiral-day-v2__inner-legend-dash";
+    dash.style.backgroundColor = `var(${meta.colorVar}, ${meta.fallbackColor})`;
+    dash.setAttribute("aria-hidden", "true");
+    const name = doc.createElement("span");
+    name.className = "spiral-day-v2__inner-legend-name";
+    name.textContent = meta.label;
+    item.append(dash, name);
+
+    const highlight = (): void => options.onHighlight?.(provider);
+    const clear = (): void => options.onHighlight?.(null);
+    item.addEventListener("mouseenter", highlight);
+    item.addEventListener("mouseleave", clear);
+    item.addEventListener("focus", highlight);
+    item.addEventListener("blur", clear);
+    cleanups.push(() => {
+      item.removeEventListener("mouseenter", highlight);
+      item.removeEventListener("mouseleave", clear);
+      item.removeEventListener("focus", highlight);
+      item.removeEventListener("blur", clear);
+    });
+    legend.append(item);
+  }
+
+  return Object.freeze({
+    element: legend,
+    cleanup: () => {
+      for (const fn of cleanups.splice(0)) fn();
+      legend.replaceChildren();
+    },
+  });
 }
 
 /**
@@ -208,9 +344,13 @@ export function renderInnerAiTracksLayer(
     const durationMinutes = Math.max(1, Math.round(span.endMinutes - span.startMinutes));
     const aria = `${formatClockHHMM(span.startMinutes)}–${formatClockHHMM(span.endMinutes)} · ${durationMinutes}m · ${meta.label} · ${span.title}`;
     track.setAttribute("aria-label", aria);
-    const title = svgEl(doc, "title");
-    title.textContent = aria;
-    track.append(title);
+    if (options.bindTooltip) {
+      options.bindTooltip(track, innerTrackTooltip(span, options.locale));
+    } else {
+      const title = svgEl(doc, "title");
+      title.textContent = innerTrackTooltip(span, options.locale);
+      track.append(title);
+    }
 
     const onEnter = (): void => {
       track.classList.add("is-hovered");
@@ -260,6 +400,13 @@ export function renderInnerAiTracksLayer(
     group,
     cleanup: () => {
       for (const fn of cleanups.splice(0)) fn();
+    },
+    setHighlightedProvider: (provider: AgentProviderId | null) => {
+      if (provider === null) {
+        delete group.dataset.highlightProvider;
+      } else {
+        group.dataset.highlightProvider = provider;
+      }
     },
   });
 }

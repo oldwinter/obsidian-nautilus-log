@@ -78,6 +78,7 @@ import {
 } from "./focus";
 import {
   renderInnerAiTracksLayer,
+  renderInnerTrackLegend,
   renderPomodoroRailLayer,
 } from "./inner-tracks";
 import {
@@ -169,6 +170,7 @@ export interface PlannerSurfaceOptions {
   readonly locale?: string;
   readonly messages?: Messages;
   readonly onCopySummary?: (summary: string) => PlannerSummaryCopyOutcome | Promise<PlannerSummaryCopyOutcome>;
+  readonly onNavigateDate?: (target: -1 | 1 | "today") => void | Promise<void>;
   readonly onInsertPrimaryPlan?: () => void | Promise<void>;
   readonly onOpenPrimary?: (path: string) => void | Promise<void>;
   readonly onProgressIntent?: (intent: PlannerProgressIntent) => void | Promise<void>;
@@ -699,7 +701,17 @@ interface RenderedIncrementalState {
   readonly playbackScrubberEl: HTMLInputElement | undefined;
   readonly playbackClockEl: HTMLSpanElement | undefined;
   readonly debugEl: HTMLPreElement | undefined;
+  readonly headerMetricsEl: HTMLElement | undefined;
+  readonly overviewMetricsEl: HTMLElement | undefined;
+  readonly labelTargets: readonly Readonly<{
+    readonly el: SVGGElement;
+    readonly startMinutes: number;
+    readonly endMinutes: number;
+    readonly kind: PlannerTimelineItem["kind"];
+  }>[];
   pomoLayer: SVGGElement | undefined;
+  innerLayer: SVGGElement | undefined;
+  innerLayerCleanup: (() => void) | undefined;
   nowEpochMs: number | undefined;
   playbackMinute: number | undefined;
 }
@@ -765,6 +777,7 @@ class PlannerSurfaceController implements PlannerSurface {
   readonly #onCopySummary: PlannerSurfaceOptions["onCopySummary"];
   readonly #onInsertPrimaryPlan: PlannerSurfaceOptions["onInsertPrimaryPlan"];
   readonly #onOpenPrimary: PlannerSurfaceOptions["onOpenPrimary"];
+  readonly #onNavigateDate: PlannerSurfaceOptions["onNavigateDate"];
   readonly #onProgressIntent: ((intent: PlannerProgressIntent) => void | Promise<void>) | undefined;
   readonly #v2: PlannerV2SurfaceOptions | undefined;
   readonly #controls: PlannerControlsController;
@@ -823,6 +836,7 @@ class PlannerSurfaceController implements PlannerSurface {
     this.#onCopySummary = options.onCopySummary;
     this.#onInsertPrimaryPlan = options.onInsertPrimaryPlan;
     this.#onOpenPrimary = options.onOpenPrimary;
+    this.#onNavigateDate = options.onNavigateDate;
     this.#onProgressIntent = options.onProgressIntent;
     this.#v2 = options.v2;
     const acquisitions: Array<() => void> = [];
@@ -868,6 +882,15 @@ class PlannerSurfaceController implements PlannerSurface {
         reducedMotion,
         onStart: () => {
           this.#playbackHeldFrame = null;
+          // Seed the first frame so the playback bar/scrubber is part of the one full render at
+          // playback start; every later rAF tick then patches it in place at 60fps.
+          if (this.#playbackFrame === null) {
+            this.#playbackFrame = Object.freeze({
+              elapsedMilliseconds: 0,
+              minute: this.#context.bounds.startMinutes,
+              progress: 0,
+            });
+          }
           this.#controls.startPlayback();
           this.#live.announce(this.#messages.t("planner", "announcement.playbackStarted"));
         },
@@ -1483,16 +1506,21 @@ class PlannerSurfaceController implements PlannerSurface {
   #onPlaybackFrame(frame: PlannerPlaybackFrame): void {
     if (this.#destroyed || !this.#visible) return;
     const prev = this.#lastRendered;
-    if (prev && prev.playbackRunning && !prev.collapsed && !this.#v2) {
+    if (prev && prev.playbackRunning && !prev.collapsed) {
       const nextLayout = plannerLayoutForWidth(
         plannerContainerWidth(this.#root),
         this.#context.hostContext,
       );
-      if (this.#matchesStructuralState(prev, undefined, nextLayout)) {
+      const v2Snap = this.#v2?.getSnapshot(this.#context.logicalDate);
+      if (this.#matchesStructuralState(prev, v2Snap, nextLayout)) {
         const displayedProjection = this.#playbackProjection(prev.projection, frame.minute);
+        // The compact v1 schedule disclosure is the only minute-dependent surface we cannot
+        // patch in place, so it keeps the full-render fallback. V2 journal mode suppresses it.
+        const suppressLegacySchedule = Boolean(
+          this.#v2 && v2Snap && v2Snap.journalModeEnabled !== false,
+        );
         if (scheduleSlotsFingerprint(displayedProjection) === prev.scheduleFingerprint
-          && !this.#layout.showWideHeader
-          && !this.#layout.showCompactOverview) {
+          && (!nextLayout.showCompactSchedule || suppressLegacySchedule)) {
           const minute = frame.minute;
           const geom = prev.geometry;
           if (prev.needleEl) {
@@ -1521,6 +1549,23 @@ class PlannerSurfaceController implements PlannerSurface {
             target.el.dataset.past = String(isPast);
             target.el.dataset.current = String(isCurrent);
           }
+          for (let i = 0; i < prev.labelTargets.length; i += 1) {
+            const label = prev.labelTargets[i]!;
+            const isCurrent = label.kind === "task" && label.startMinutes <= minute && minute < label.endMinutes;
+            if (isCurrent) label.el.setAttribute("aria-current", "true");
+            else label.el.removeAttribute("aria-current");
+          }
+          if (prev.headerMetricsEl) {
+            prev.headerMetricsEl.replaceChildren();
+            appendMetrics(prev.headerMetricsEl, displayedProjection, this.#messages);
+          }
+          if (prev.overviewMetricsEl) {
+            prev.overviewMetricsEl.replaceChildren();
+            appendMetrics(prev.overviewMetricsEl, displayedProjection, this.#messages);
+          }
+          if (this.#v2 && v2Snap) {
+            this.#patchV2PlaybackLayers(prev, v2Snap, minute);
+          }
           if (prev.debugEl) {
             prev.debugEl.textContent = this.#messages.t("planner", "debug.geometry", {
               width: Math.round(geom.width),
@@ -1539,6 +1584,75 @@ class PlannerSurfaceController implements PlannerSurface {
       }
     }
     this.#render();
+  }
+
+  /**
+   * 60fps V2 playback fast path: swaps ONLY the Pomodoro rail and inner AI track `<g>` layers
+   * (clipped at `playbackMinute`) instead of rebuilding the whole Planner DOM. The SVG, header,
+   * scroll position, focus and listeners all stay intact.
+   */
+  #patchV2PlaybackLayers(
+    prev: RenderedIncrementalState,
+    v2Snap: PlannerV2Snapshot,
+    minute: number,
+  ): void {
+    const geom = prev.geometry;
+    const doc = this.#root.ownerDocument;
+    if (prev.pomoLayer && prev.displayPomoState) {
+      const pomoProjection = projectPomodoro(
+        prev.displayPomoState,
+        v2Snap.nowEpochMs,
+        prev.displayFixedEvents ?? v2Snap.journal.fixedEvents,
+        geom.bounds,
+      );
+      const nextPomoLayer = renderPomodoroRailLayer(doc, geom, {
+        projection: pomoProjection,
+        completedArcs: prev.displayPomoState.completedArcs,
+        playbackMinute: minute,
+        formatOverlapNote: (titles) =>
+          this.#messages.t("planner", "v2.pomoOverlapDetail", { titles }),
+      });
+      if (typeof prev.pomoLayer.replaceWith === "function") {
+        prev.pomoLayer.replaceWith(nextPomoLayer);
+      } else if (prev.pomoLayer.parentElement) {
+        prev.pomoLayer.parentElement.insertBefore(nextPomoLayer, prev.pomoLayer);
+        prev.pomoLayer.remove();
+      }
+      prev.pomoLayer = nextPomoLayer;
+    }
+
+    prev.innerLayerCleanup?.();
+    prev.innerLayerCleanup = undefined;
+    const packedTracks = packInnerAgentTracks(v2Snap.innerTracks, geom.bounds);
+    let nextInnerLayer: SVGGElement | undefined;
+    if (packedTracks.length > 0) {
+      const inner = renderInnerAiTracksLayer(doc, geom, {
+        spans: packedTracks,
+        playbackMinute: minute,
+        locale: this.#messages.locale,
+        onHoverSpan: (span) => prev.v2HeaderStack?.updateHoveredSpan(span),
+        ...(this.#v2?.onJumpToLine
+          ? { onJumpToLine: (path, line) => void this.#v2?.onJumpToLine?.(path, line) }
+          : {}),
+        ...(this.#v2?.onSelectSession ? { onSelectSession: this.#v2.onSelectSession } : {}),
+      });
+      nextInnerLayer = inner.group;
+      prev.innerLayerCleanup = inner.cleanup;
+    }
+    const previousInner = prev.innerLayer;
+    if (nextInnerLayer) {
+      if (previousInner && typeof previousInner.replaceWith === "function") {
+        previousInner.replaceWith(nextInnerLayer);
+      } else if (previousInner?.parentElement) {
+        previousInner.parentElement.insertBefore(nextInnerLayer, previousInner);
+        previousInner.remove();
+      } else {
+        prev.svg.append(nextInnerLayer);
+      }
+    } else if (previousInner) {
+      previousInner.remove();
+    }
+    prev.innerLayer = nextInnerLayer;
   }
 
   #render(): void {
@@ -1780,6 +1894,39 @@ class PlannerSurfaceController implements PlannerSurface {
     return button;
   }
 
+  #renderDateNavigator(): HTMLElement {
+    const doc = this.#root.ownerDocument;
+    const zh = this.#messages.locale.toLowerCase().startsWith("zh");
+    const nav = element(doc, "div", "spiral-day-planner__date-nav");
+    const makeButton = (
+      target: -1 | 1 | "today",
+      label: string,
+      glyph: string,
+      className: string,
+    ): HTMLButtonElement => {
+      const button = element(doc, "button", className);
+      button.type = "button";
+      button.dataset.dateNav = String(target);
+      button.setAttribute("aria-label", label);
+      button.textContent = glyph;
+      button.addEventListener("click", () => {
+        void Promise.resolve(this.#onNavigateDate?.(target)).catch(() => undefined);
+      });
+      return button;
+    };
+    const { year, month, day } = this.#context.logicalDate;
+    const value = element(doc, "span", "spiral-day-planner__date-value");
+    value.textContent = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    const todayLabel = zh ? "今天" : "Today";
+    nav.append(
+      makeButton(-1, zh ? "前一天" : "Previous day", "‹", "spiral-day-planner__date-step"),
+      value,
+      makeButton(1, zh ? "后一天" : "Next day", "›", "spiral-day-planner__date-step"),
+      makeButton("today", todayLabel, todayLabel, "spiral-day-planner__date-today"),
+    );
+    return nav;
+  }
+
   #renderConfirmed(projection: RuntimePlanProjection, v2SnapshotOverride?: PlannerV2Snapshot): void {
     const controlsState = this.#controls.state;
     if (controlsState.collapsed) {
@@ -1812,9 +1959,14 @@ class PlannerSurfaceController implements PlannerSurface {
     });
 
     const header = element(this.#root.ownerDocument, "header", "spiral-day-planner__header");
+    if (this.#onNavigateDate) {
+      header.append(this.#renderDateNavigator());
+    }
+    let headerMetricsEl: HTMLElement | undefined;
     if (this.#layout.showWideHeader) {
       const metrics = element(this.#root.ownerDocument, "div", "spiral-day-planner__metrics");
       appendMetrics(metrics, displayedProjection, this.#messages);
+      headerMetricsEl = metrics;
       header.append(metrics);
     }
     const headerEnd = element(this.#root.ownerDocument, "div", "spiral-day-planner__header-end");
@@ -1975,11 +2127,17 @@ class PlannerSurfaceController implements PlannerSurface {
       this.#content.append(empty);
     }
 
+    let overviewMetricsEl: HTMLElement | undefined;
     if (this.#layout.showCompactOverview) {
-      this.#content.append(this.#renderOverview(displayedProjection));
+      const overview = this.#renderOverview(displayedProjection);
+      overviewMetricsEl = overview.metrics;
+      this.#content.append(overview.element);
     }
     const spiralRender = this.#renderSpiral(spiral, projection, lookupMaps, v2Snapshot, v2HeaderStack);
     this.#content.append(spiralRender.svg);
+    if (spiralRender.innerLegend) {
+      this.#content.append(spiralRender.innerLegend);
+    }
     const suppressLegacySchedule = Boolean(
       this.#v2 && v2Snapshot && v2Snapshot.journalModeEnabled !== false,
     );
@@ -1991,7 +2149,9 @@ class PlannerSurfaceController implements PlannerSurface {
       const v2Schedule = scheduleV2Day({
         startMinutes: this.#context.bounds.startMinutes,
         endMinutes: this.#context.bounds.endMinutes,
-        nowMinutes: playbackMinute ?? projection.day.scheduleFromMinutes,
+        // Keep day-list scheduling anchored to the real plan during playback (matching the
+        // frozen spiral arcs) instead of sliding tasks with every playback frame.
+        nowMinutes: projection.day.scheduleFromMinutes,
         defaultDurationMinutes: v2Snapshot.defaultDurationMinutes,
         tasks: v2Snapshot.journal.tasks,
         fixedEvents: v2Snapshot.journal.fixedEvents,
@@ -2082,7 +2242,12 @@ class PlannerSurfaceController implements PlannerSurface {
       playbackScrubberEl: playbackBarRefs?.scrubber,
       playbackClockEl: playbackBarRefs?.clockLabel,
       debugEl,
+      headerMetricsEl,
+      overviewMetricsEl,
+      labelTargets: spiralRender.labelTargets,
       pomoLayer: spiralRender.pomoLayer,
+      innerLayer: spiralRender.innerLayer,
+      innerLayerCleanup: spiralRender.innerLayerCleanup,
       nowEpochMs: v2Snapshot?.nowEpochMs,
       playbackMinute,
     };
@@ -2129,6 +2294,12 @@ class PlannerSurfaceController implements PlannerSurface {
     }
   }
 
+  /**
+   * Playback replays the day as it was planned: only the day clock (elapsed band, needle and
+   * past/current flags) advances, while the schedule stays anchored. Re-planning flexible tasks
+   * every frame would slide their arcs along the spiral and force a full DOM rebuild — this keeps
+   * the schedule fingerprint stable so the 60fps incremental path can patch in place.
+   */
   #playbackProjection(
     projection: RuntimePlanProjection,
     playbackMinute: number,
@@ -2141,17 +2312,9 @@ class PlannerSurfaceController implements PlannerSurface {
       nowMinutes: playbackMinute,
       playbackMinutes: playbackMinute,
     });
-    const scheduleInput = {
-      startMinutes: this.#context.bounds.startMinutes,
-      endMinutes: this.#context.bounds.endMinutes,
-      nowMinutes: day.scheduleFromMinutes,
-      items: projection.items,
-    };
     return Object.freeze({
       ...projection,
       day,
-      schedule: schedulePlan(scheduleInput),
-      capacity: calculateCapacity(scheduleInput),
     });
   }
 
@@ -2177,7 +2340,10 @@ class PlannerSurfaceController implements PlannerSurface {
     return width;
   }
 
-  #renderOverview(projection: RuntimePlanProjection): HTMLDetailsElement {
+  #renderOverview(projection: RuntimePlanProjection): Readonly<{
+    readonly element: HTMLDetailsElement;
+    readonly metrics: HTMLElement;
+  }> {
     const details = element(this.#root.ownerDocument, "details", "spiral-day-planner__disclosure spiral-day-planner__overview");
     const summary = element(this.#root.ownerDocument, "summary", "spiral-day-planner__disclosure-summary");
     summary.textContent = this.#messages.t("planner", "disclosure.overview");
@@ -2194,7 +2360,7 @@ class PlannerSurfaceController implements PlannerSurface {
     body.append(metrics, legend);
     details.append(summary, body);
     this.#renderCleanups.push(bindPlannerDisclosure(details, "overview", this.#disclosures));
-    return details;
+    return Object.freeze({ element: details, metrics });
   }
 
   #renderSchedule(
@@ -2404,7 +2570,16 @@ class PlannerSurfaceController implements PlannerSurface {
     readonly needleEl: SVGPathElement | undefined;
     readonly elapsedEl: SVGPathElement | undefined;
     readonly centerTimeEl: SVGTextElement | undefined;
+    readonly innerLayer: SVGGElement | undefined;
+    readonly innerLayerCleanup: (() => void) | undefined;
+    readonly innerLegend: HTMLElement | undefined;
     readonly itemTargets: readonly Readonly<{
+      readonly el: SVGGElement;
+      readonly startMinutes: number;
+      readonly endMinutes: number;
+      readonly kind: PlannerTimelineItem["kind"];
+    }>[];
+    readonly labelTargets: readonly Readonly<{
       readonly el: SVGGElement;
       readonly startMinutes: number;
       readonly endMinutes: number;
@@ -2516,6 +2691,9 @@ class PlannerSurfaceController implements PlannerSurface {
     let pomoLayer: SVGGElement | undefined;
     let displayPomoState: PomodoroReservationState | undefined;
     let displayFixedEvents: readonly JournalFixedEvent[] | undefined;
+    let innerLayer: SVGGElement | undefined;
+    let innerLayerCleanup: (() => void) | undefined;
+    let innerLegend: HTMLElement | undefined;
     if (this.#v2 && v2Snapshot) {
       const activePlaybackFrame = this.#playbackFrame ?? this.#playbackHeldFrame;
       const playbackMinute = activePlaybackFrame?.minute;
@@ -2538,19 +2716,42 @@ class PlannerSurfaceController implements PlannerSurface {
       svg.append(pomoLayer);
       const packedTracks = packInnerAgentTracks(v2Snapshot.innerTracks, model.geometry.bounds);
       if (packedTracks.length > 0) {
-        const innerLayer = renderInnerAiTracksLayer(document, model.geometry, {
+        const renderedInner = renderInnerAiTracksLayer(document, model.geometry, {
           spans: packedTracks,
+          locale: this.#messages.locale,
           ...(playbackMinute !== undefined ? { playbackMinute } : {}),
+          // Styled floating tooltips only on the static path — the 60fps playback patch swaps
+          // `<g>` layers without allocating tooltips/listeners every frame.
+          ...(playbackMinute === undefined && this.#layout.mountHoverSurface
+            ? { bindTooltip: (target: SVGElement, text: string) => this.#bindTooltip(target, text) }
+            : {}),
           onHoverSpan: (span) => v2HeaderStack?.updateHoveredSpan(span),
           ...(this.#v2.onJumpToLine
             ? { onJumpToLine: (path, line) => void this.#v2?.onJumpToLine?.(path, line) }
             : {}),
           ...(this.#v2.onSelectSession ? { onSelectSession: this.#v2.onSelectSession } : {}),
         });
-        this.#renderCleanups.push(() => innerLayer.cleanup());
-        svg.append(innerLayer.group);
+        innerLayerCleanup = renderedInner.cleanup;
+        this.#renderCleanups.push(renderedInner.cleanup);
+        innerLayer = renderedInner.group;
+        svg.append(renderedInner.group);
+        const legend = renderInnerTrackLegend(document, {
+          spans: packedTracks,
+          locale: this.#messages.locale,
+          onHighlight: (provider) => renderedInner.setHighlightedProvider(provider),
+        });
+        if (legend) {
+          this.#renderCleanups.push(legend.cleanup);
+          innerLegend = legend.element;
+        }
       }
     }
+    const labelTargets: Array<{
+      readonly el: SVGGElement;
+      readonly startMinutes: number;
+      readonly endMinutes: number;
+      readonly kind: PlannerTimelineItem["kind"];
+    }> = [];
     for (const label of model.labels) {
       const connector = svgElement(document, "path", "spiral-day-planner__connector");
       connector.dataset.tone = label.timelineItem.tone;
@@ -2567,6 +2768,12 @@ class PlannerSurfaceController implements PlannerSurface {
       group.setAttribute("focusable", "true");
       group.dataset.plannerFocusKey = `label-${label.timelineItem.id}`;
       if (label.timelineItem.current) group.setAttribute("aria-current", "true");
+      labelTargets.push({
+        el: group,
+        startMinutes: label.timelineItem.startMinutes,
+        endMinutes: label.timelineItem.endMinutes,
+        kind: label.timelineItem.kind,
+      });
       const text = svgElement(document, "text");
       text.setAttribute("x", String(label.side === "left" ? label.box.x + label.box.width : label.box.x));
       text.setAttribute("y", String(label.box.y + label.box.height - 3));
@@ -2640,7 +2847,11 @@ class PlannerSurfaceController implements PlannerSurface {
       needleEl,
       elapsedEl,
       centerTimeEl,
+      innerLayer,
+      innerLayerCleanup,
+      innerLegend,
       itemTargets,
+      labelTargets,
     };
   }
 
