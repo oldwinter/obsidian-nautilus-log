@@ -13,7 +13,7 @@ export const zhCNAgentDeck = Object.freeze({
   "kpi.collabDuration": "协作时长",
   "kpi.sevenDayDelta": ({ sign, percent }) => `较 7 日均 ${sign}${percent}%`,
   "kpi.sevenDayBaselineNone": "正在积累 7 日基线",
-  "kpi.tokens": "产出 token",
+  "kpi.tokens": "总 Token",
   "kpi.tokensUnavailable": "用量未提供",
   "kpi.sessions": "会话数",
   "kpi.concurrencyTrack": "24 小时并行轨迹",

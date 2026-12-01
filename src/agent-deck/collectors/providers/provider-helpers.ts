@@ -1,3 +1,4 @@
+import { mergeTimeIntervals, sumUnionMinutes, type TimeRangeInterval } from "../../../core/metrics";
 import { redactText } from "../../../core/redactor";
 import type { AgentProviderId, SessionStatus, TokenUsage } from "../../../core/v2-types";
 import type { LocalHostPort } from "../../host/host-port";
@@ -81,6 +82,81 @@ export function summarizeToolInput(input: unknown): string | undefined {
 }
 
 const RUNNING_THRESHOLD_MS = 3 * 60_000;
+const MAX_ACTIVE_IDLE_GAP_MS = 60 * 60_000;
+const MIN_BURST_MS = 60_000;
+
+/**
+ * Clusters chronologically ordered event timestamps into bounded active work intervals,
+ * preventing multi-hour/multi-day idle gaps from inflating active duration or painting
+ * solid 24-hour blocks on the Spiral and Dashboard.
+ */
+export function clusterActiveIntervals(
+  timestamps: readonly number[],
+  maxIdleGapMs = MAX_ACTIVE_IDLE_GAP_MS,
+): readonly TimeRangeInterval[] {
+  const sorted = timestamps
+    .filter((ts) => Number.isFinite(ts) && ts > 0)
+    .sort((a, b) => a - b);
+  if (sorted.length === 0) return Object.freeze([]);
+
+  const intervals: TimeRangeInterval[] = [];
+  let start = sorted[0]!;
+  let prev = sorted[0]!;
+
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i]!;
+    if (cur - prev <= maxIdleGapMs) {
+      prev = cur;
+    } else {
+      intervals.push(Object.freeze({ startMs: start, endMs: Math.max(start + MIN_BURST_MS, prev) }));
+      start = cur;
+      prev = cur;
+    }
+  }
+  intervals.push(Object.freeze({ startMs: start, endMs: Math.max(start + MIN_BURST_MS, prev) }));
+  return mergeTimeIntervals(intervals);
+}
+
+/**
+ * Decodes `file://` workspace URIs (e.g. from Antigravity CLI `conversation_summaries.db`)
+ * into clean local filesystem paths without throwing on malformed percent encodings.
+ */
+export function normalizeLocalWorkspacePath(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw.trim();
+  if (!cleaned) return undefined;
+  if (cleaned.startsWith("file://")) {
+    cleaned = cleaned.replace(/^file:\/\//i, "");
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // keep raw path if percent-encoding is malformed
+    }
+    if (/^\/[A-Za-z]:\//.test(cleaned)) cleaned = cleaned.slice(1);
+  }
+  return cleaned;
+}
+
+export function parseJsonlText(text: string): readonly Readonly<Record<string, unknown>>[] {
+  const records: Readonly<Record<string, unknown>>[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        records.push(Object.freeze(parsed as Record<string, unknown>));
+      }
+    } catch {
+      // Skip malformed line
+    }
+  }
+  return Object.freeze(records);
+}
+
+export async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
 
 export function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
@@ -180,19 +256,27 @@ export function extractTokenUsageFromRecord(record: Readonly<Record<string, unkn
   const inputTokens =
     asNumber(usageObj.input_tokens)
     ?? asNumber(usageObj.inputTokens)
+    ?? asNumber(usageObj.tokens_input)
     ?? asNumber(usageObj.prompt_tokens)
     ?? asNumber(usageObj.promptTokens);
   const outputTokens =
     asNumber(usageObj.output_tokens)
     ?? asNumber(usageObj.outputTokens)
+    ?? asNumber(usageObj.tokens_output)
     ?? asNumber(usageObj.completion_tokens)
     ?? asNumber(usageObj.completionTokens);
   const cacheReadTokens =
     asNumber(usageObj.cache_read_input_tokens)
+    ?? asNumber(usageObj.cache_read_tokens)
+    ?? asNumber(usageObj.cached_input_tokens)
+    ?? asNumber(usageObj.tokens_cache_read)
     ?? asNumber(usageObj.cacheReadTokens)
     ?? asNumber(usageObj.cached_tokens);
   const cacheWriteTokens =
     asNumber(usageObj.cache_creation_input_tokens)
+    ?? asNumber(usageObj.cache_write_input_tokens)
+    ?? asNumber(usageObj.cache_write_tokens)
+    ?? asNumber(usageObj.tokens_cache_write)
     ?? asNumber(usageObj.cacheWriteTokens);
   const explicitTotal = asNumber(usageObj.total_tokens) ?? asNumber(usageObj.totalTokens);
   const summedParts = [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens].filter(
@@ -327,6 +411,7 @@ export function buildSessionFromTranscriptRecords(
   const cumulativeUsages: TokenUsage[] = [];
   const allToolCalls: CollectedToolCall[] = [];
   const rounds: CollectedRound[] = [];
+  const eventTimestamps: number[] = [];
 
   let currentPrompt: string | undefined;
   let currentRoundStart: number | undefined;
@@ -351,11 +436,12 @@ export function buildSessionFromTranscriptRecords(
     const recTitle = asString(record.title) ?? asString(record.summary) ?? asString(record.sessionTitle);
     if (recTitle && !title) title = recTitle;
 
-    const cwd =
+    const cwd = normalizeLocalWorkspacePath(
       asString(record.cwd)
       ?? asString(record.workspacePath)
       ?? asString(record.workspace)
-      ?? asString(record.projectPath);
+      ?? asString(record.projectPath),
+    );
     if (cwd && !workspacePath) workspacePath = cwd;
 
     const msgObj = asRecord(record.message);
@@ -379,6 +465,7 @@ export function buildSessionFromTranscriptRecords(
       ?? asEpochMs(record.time)
       ?? asEpochMs(record.ts);
     if (ts !== undefined) {
+      eventTimestamps.push(ts);
       if (ts < startedAtEpochMs) startedAtEpochMs = ts;
       if (ts > lastActiveAtEpochMs) lastActiveAtEpochMs = ts;
     }
@@ -409,6 +496,23 @@ export function buildSessionFromTranscriptRecords(
       });
       allToolCalls.push(tc);
       currentRoundTools.push(tc);
+    }
+    if (Array.isArray(record.tool_calls)) {
+      for (const rawTc of record.tool_calls) {
+        const tcRec = asRecord(rawTc);
+        const tcName = asString(tcRec?.name) ?? asString(asRecord(tcRec?.function)?.name);
+        if (!tcName) continue;
+        const summary = summarizeToolInput(
+          tcRec?.args ?? tcRec?.arguments ?? tcRec?.input ?? asRecord(tcRec?.function)?.arguments,
+        );
+        const tc: CollectedToolCall = Object.freeze({
+          name: tcName,
+          ...(summary ? { summary } : {}),
+          ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
+        });
+        allToolCalls.push(tc);
+        currentRoundTools.push(tc);
+      }
     }
     if (Array.isArray(msgObj?.content)) {
       for (const block of msgObj.content) {
@@ -489,7 +593,10 @@ export function buildSessionFromTranscriptRecords(
 
   if (!Number.isFinite(startedAtEpochMs)) startedAtEpochMs = fileMtimeMs;
   if (lastActiveAtEpochMs <= 0) lastActiveAtEpochMs = Math.max(startedAtEpochMs, fileMtimeMs);
-  const activeMinutes = Math.max(1, Math.round((lastActiveAtEpochMs - startedAtEpochMs) / 60_000));
+  const intervals = clusterActiveIntervals(
+    eventTimestamps.length > 0 ? eventTimestamps : [startedAtEpochMs, lastActiveAtEpochMs],
+  );
+  const activeMinutes = Math.max(1, sumUnionMinutes(intervals));
   const resolvedTitle = title ?? (firstPrompt ? summarizeText(firstPrompt, 56) : sessionId);
   const projectName = projectNameFromPath(workspacePath);
   const status = normalizeSessionStatus(rawStatus, lastActiveAtEpochMs, nowEpochMs, hasPendingQuestion);
@@ -517,6 +624,7 @@ export function buildSessionFromTranscriptRecords(
     startedAtEpochMs,
     lastActiveAtEpochMs,
     activeMinutes,
+    ...(intervals.length > 0 ? { intervals } : {}),
     usage: finalUsage,
     rounds: Object.freeze(rounds),
     toolCalls: Object.freeze(allToolCalls),
@@ -718,6 +826,7 @@ export interface DirectoryCollectorSpec {
   readonly resolveRoots: (host: LocalHostPort) => readonly string[];
   readonly extensions?: readonly string[];
   readonly maxDepth?: number;
+  readonly fileFilter?: (filePath: string) => boolean;
 }
 
 /**
@@ -768,16 +877,17 @@ export function createDirectorySessionCollector(spec: DirectoryCollectorSpec): A
           for (const filePath of found) fileSet.add(filePath);
         }
       }
-      const files = [...fileSet];
+      const files = spec.fileFilter ? [...fileSet].filter(spec.fileFilter) : [...fileSet];
 
       const sessions: CollectedSession[] = [];
       let scannedFiles = 0;
 
       for (const filePath of files) {
         const stat = await host.stat(filePath);
-        if (!stat || !stat.isFile) continue;
+        if (!stat || !stat.isFile || stat.sizeBytes === 0) continue;
         if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
         scannedFiles += 1;
+        if (scannedFiles % 16 === 0) await yieldToEventLoop();
 
         const base = host.basename(filePath).replace(/\.(jsonl|json)$/i, "");
         if (filePath.toLowerCase().endsWith(".jsonl")) {
@@ -824,6 +934,7 @@ export interface SqliteCollectorSpec {
   readonly resolveDbPaths: (host: LocalHostPort) => Promise<readonly string[]>;
   readonly queries: readonly SqliteCandidateQuery[];
   readonly fallbackJsonRoots?: (host: LocalHostPort) => readonly string[];
+  readonly fallbackExtensions?: readonly string[];
 }
 
 export const DEFAULT_SQLITE_SESSION_QUERIES: readonly SqliteCandidateQuery[] = Object.freeze([
@@ -894,7 +1005,7 @@ export function createSqliteSessionCollector(spec: SqliteCollectorSpec): AgentCo
         const jsonCollector = createDirectorySessionCollector({
           catalog: spec.catalog,
           resolveRoots: spec.fallbackJsonRoots,
-          extensions: [".json", ".jsonl"],
+          extensions: spec.fallbackExtensions ?? [".json", ".jsonl"],
         });
         const fallbackRes = await jsonCollector.scan(host, options);
         return Object.freeze({

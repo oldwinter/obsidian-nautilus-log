@@ -581,7 +581,7 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
         dec: Decoration.widget({
           widget: new RecordViewWidget(renderOpts, sig),
           side: 4,
-          block: st.mode !== "outline" || st.collapsed,
+          block: true,
         }),
       });
     }

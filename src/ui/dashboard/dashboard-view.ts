@@ -396,7 +396,9 @@ export function mountDashboardSurface(
       });
       rowHead.append(toggleBtn);
 
-      if (options.onOpenProjectPage) {
+      const isUnassigned =
+        proj.projectName === "Unassigned workspace" || proj.projectName === "未归属工作区";
+      if (options.onOpenProjectPage && !isUnassigned) {
         const openBtn = el(doc, "button", "spiral-day-dashboard__mini-btn");
         openBtn.type = "button";
         openBtn.dataset.openProject = proj.projectName;

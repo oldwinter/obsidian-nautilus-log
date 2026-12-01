@@ -312,6 +312,10 @@ export function renderFractalKanbanBoard(
   const key = KanbanBoardStateStore.keyFor(options.path, options.parentNode);
   const state = options.stateStore.get(key);
   const cards = buildKanbanCards(options.parentNode, options.resolvedMirrors ?? []);
+  const pendingMirrorCount = Math.max(
+    0,
+    options.parentNode.mirrorRefs.length - (options.resolvedMirrors?.length ?? 0),
+  );
   const doneCount = cards.filter((c) => c.lane === "DONE").length;
   const pct = cards.length > 0 ? Math.round((doneCount / cards.length) * 100) : 0;
 
@@ -328,7 +332,7 @@ export function renderFractalKanbanBoard(
   toggleBtn.dataset.kanbanAction = "toggle";
   toggleBtn.textContent = state.expanded
     ? messages.t("kanban", "kanban.backToOutline")
-    : messages.t("kanban", "kanban.toggleBoard", { count: cards.length });
+    : messages.t("kanban", "kanban.toggleBoard", { count: cards.length + pendingMirrorCount });
   toggleBtn.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();

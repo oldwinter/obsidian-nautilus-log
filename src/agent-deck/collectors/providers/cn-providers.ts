@@ -1,9 +1,24 @@
 import type { LocalHostPort } from "../../host/host-port";
-import type { AgentCollector, ProviderCatalogEntry } from "../collector-types";
+import type {
+  AgentCollector,
+  CollectedSession,
+  CollectorScanOptions,
+  CollectorScanResult,
+  ProviderCatalogEntry,
+} from "../collector-types";
 import {
+  asEpochMs,
+  asRecord,
+  asString,
+  buildSessionFromJsonDocument,
+  buildSessionFromTranscriptRecords,
   createDirectorySessionCollector,
   createSqliteSessionCollector,
   DEFAULT_SQLITE_SESSION_QUERIES,
+  normalizeLocalWorkspacePath,
+  parseJsonlText,
+  summarizeToolInput,
+  yieldToEventLoop,
 } from "./provider-helpers";
 
 export const CN_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freeze([
@@ -97,9 +112,145 @@ export const CN_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freez
   }),
 ]);
 
-export const deepseekHarnessCollector: AgentCollector = createDirectorySessionCollector({
+function normalizeDeepSeekHarnessRecords(
+  records: readonly Readonly<Record<string, unknown>>[],
+): readonly Readonly<Record<string, unknown>>[] {
+  const out: Readonly<Record<string, unknown>>[] = [];
+  for (const rec of records) {
+    const type = asString(rec.type);
+    const data = asRecord(rec.data);
+    const ts = rec.time ?? rec.createdAt ?? rec.timestamp;
+    if (type === "session") {
+      out.push(
+        Object.freeze({
+          ...(rec.id !== undefined ? { sessionId: rec.id } : {}),
+          ...(rec.cwd !== undefined ? { cwd: rec.cwd } : {}),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        }),
+      );
+      continue;
+    }
+    if (type === "session/title" && data) {
+      const title = asString(data.title);
+      if (title) out.push(Object.freeze({ title, ...(ts !== undefined ? { timestamp: ts } : {}) }));
+      continue;
+    }
+    if (type === "request/context" && data) {
+      const model = asString(data.model);
+      if (model) out.push(Object.freeze({ model, ...(ts !== undefined ? { timestamp: ts } : {}) }));
+      continue;
+    }
+    if (type === "user/message" && data) {
+      out.push(
+        Object.freeze({
+          role: "user",
+          content: data.content,
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        }),
+      );
+      continue;
+    }
+    if (type === "assistant/message" && data) {
+      out.push(
+        Object.freeze({
+          role: "assistant",
+          ...(data.message !== undefined ? { message: data.message } : {}),
+          ...(data.usage !== undefined ? { usage: data.usage } : {}),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        }),
+      );
+      continue;
+    }
+    if (type === "tool/call" && data) {
+      const toolName = asString(data.name);
+      const toolSummary = summarizeToolInput(data.arguments ?? data.input);
+      if (toolName) {
+        out.push(
+          Object.freeze({
+            toolName,
+            ...(toolSummary ? { toolSummary } : {}),
+            ...(ts !== undefined ? { timestamp: ts } : {}),
+          }),
+        );
+      }
+      continue;
+    }
+    if (type === "system/message" || type === "session/title-llm-request") {
+      if (ts !== undefined) out.push(Object.freeze({ timestamp: ts }));
+      continue;
+    }
+    out.push(rec);
+  }
+  return out;
+}
+
+export const deepseekHarnessCollector: AgentCollector = Object.freeze({
   catalog: CN_PROVIDER_CATALOG[0]!,
-  resolveRoots: (host) => [host.joinPath(host.homedir(), ".dsh", "sessions")],
+
+  async detect(host: LocalHostPort): Promise<boolean> {
+    return host.pathExists(host.joinPath(host.homedir(), ".dsh", "sessions"));
+  },
+
+  async scan(host: LocalHostPort, options: CollectorScanOptions): Promise<CollectorScanResult> {
+    const t0 = Date.now();
+    const root = host.joinPath(host.homedir(), ".dsh", "sessions");
+    if (!(await host.pathExists(root))) {
+      return Object.freeze({
+        provider: "deepseek-harness",
+        installed: false,
+        sessions: Object.freeze([]),
+        scannedFiles: 0,
+        durationMs: Date.now() - t0,
+      });
+    }
+
+    const legacyDelegate = createDirectorySessionCollector({
+      catalog: CN_PROVIDER_CATALOG[0]!,
+      resolveRoots: () => [root],
+      extensions: [".jsonl", ".json"],
+    });
+    const legacyRes = await legacyDelegate.scan(host, options);
+    const sessions: CollectedSession[] = [...legacyRes.sessions];
+    let scannedFiles = legacyRes.scannedFiles;
+
+    if (typeof host.readZstdText === "function") {
+      const zstdFiles = await host.listFilesRecursive(root, {
+        extensions: [".zstd"],
+        maxDepth: 5,
+        ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+      });
+      for (const filePath of zstdFiles) {
+        const stat = await host.stat(filePath);
+        if (!stat || !stat.isFile || stat.sizeBytes === 0) continue;
+        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
+        scannedFiles += 1;
+        if (scannedFiles % 12 === 0) await yieldToEventLoop();
+        const decompressed = await host.readZstdText(filePath);
+        if (!decompressed) continue;
+        const raw = parseJsonlText(decompressed);
+        if (raw.length === 0) continue;
+        const normalized = normalizeDeepSeekHarnessRecords(raw);
+        const fallbackId = host.basename(host.dirname(filePath)) || host.basename(filePath).replace(/\.zstd$/i, "");
+        const session = buildSessionFromTranscriptRecords(
+          "deepseek-harness",
+          filePath,
+          fallbackId,
+          normalized,
+          stat.mtimeMs,
+          options.nowEpochMs,
+        );
+        if (session) sessions.push(session);
+      }
+    }
+
+    return Object.freeze({
+      provider: "deepseek-harness",
+      installed: true,
+      sessions: Object.freeze(sessions),
+      scannedFiles,
+      durationMs: Date.now() - t0,
+    });
+  },
 });
 
 export const minimaxCodeCollector: AgentCollector = createDirectorySessionCollector({
@@ -180,12 +331,138 @@ export const cindyCollector: AgentCollector = createSqliteSessionCollector({
   queries: DEFAULT_SQLITE_SESSION_QUERIES,
 });
 
-export const orcaCollector: AgentCollector = createDirectorySessionCollector({
+function orcaDbCandidates(host: LocalHostPort): readonly string[] {
+  const home = host.homedir();
+  const appData = host.getEnv("APPDATA");
+  const candidates = [
+    host.joinPath(home, "Library", "Application Support", "orca", "agent-session-domain.db"),
+    host.joinPath(home, ".config", "orca", "agent-session-domain.db"),
+  ];
+  if (appData) {
+    candidates.push(host.joinPath(appData, "orca", "agent-session-domain.db"));
+  }
+  return candidates;
+}
+
+export const orcaCollector: AgentCollector = Object.freeze({
   catalog: CN_PROVIDER_CATALOG[9]!,
-  resolveRoots: (host) => [
-    host.joinPath(host.homedir(), ".orca", "sessions"),
-    host.joinPath(host.homedir(), ".orca"),
-  ],
+
+  async detect(host: LocalHostPort): Promise<boolean> {
+    if (await host.pathExists(host.joinPath(host.homedir(), ".orca", "sessions"))) return true;
+    for (const dbPath of orcaDbCandidates(host)) {
+      if (await host.pathExists(dbPath)) return true;
+    }
+    return host.pathExists(host.joinPath(host.homedir(), ".orca"));
+  },
+
+  async scan(host: LocalHostPort, options: CollectorScanOptions): Promise<CollectorScanResult> {
+    const t0 = Date.now();
+    const sessionsDir = host.joinPath(host.homedir(), ".orca", "sessions");
+    const dbPaths: string[] = [];
+    for (const dbPath of orcaDbCandidates(host)) {
+      if (await host.pathExists(dbPath)) dbPaths.push(dbPath);
+    }
+    const hasSessionsDir = await host.pathExists(sessionsDir);
+    const hasDotOrca = hasSessionsDir || (await host.pathExists(host.joinPath(host.homedir(), ".orca")));
+    if (!hasDotOrca && dbPaths.length === 0) {
+      return Object.freeze({
+        provider: "orca",
+        installed: false,
+        sessions: Object.freeze([]),
+        scannedFiles: 0,
+        durationMs: Date.now() - t0,
+      });
+    }
+
+    const sessions: CollectedSession[] = [];
+    let scannedFiles = 0;
+
+    if (hasSessionsDir) {
+      const legacyDelegate = createDirectorySessionCollector({
+        catalog: CN_PROVIDER_CATALOG[9]!,
+        resolveRoots: () => [sessionsDir],
+        extensions: [".jsonl", ".json"],
+      });
+      const legacyRes = await legacyDelegate.scan(host, options);
+      sessions.push(...legacyRes.sessions);
+      scannedFiles += legacyRes.scannedFiles;
+    }
+
+    for (const dbPath of dbPaths) {
+      scannedFiles += 1;
+      const res = await host.querySqliteReadOnly(
+        dbPath,
+        "SELECT session_id, record_json FROM agent_session_records LIMIT 300",
+      );
+      if (!res.ok) continue;
+      for (const row of res.rows) {
+        const rawJson = asString(row.record_json);
+        if (!rawJson) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawJson) as unknown;
+        } catch {
+          continue;
+        }
+        const rec = asRecord(parsed);
+        if (!rec) continue;
+        const sid = asString(rec.sessionId) ?? asString(row.session_id);
+        if (!sid) continue;
+        const createdAt = asEpochMs(rec.createdAt);
+        const updatedAt = asEpochMs(rec.updatedAt) ?? createdAt;
+        if (updatedAt === undefined) continue;
+        if (options.sinceEpochMs !== undefined && updatedAt < options.sinceEpochMs) continue;
+
+        const handleChain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
+        let nativeSessionId: string | undefined;
+        for (let idx = handleChain.length - 1; idx >= 0; idx -= 1) {
+          const entry = asRecord(handleChain[idx]);
+          const handleObj = asRecord(entry?.handle);
+          const h = asString(handleObj?.nativeId) ?? asString(entry?.handle);
+          if (h) {
+            nativeSessionId = h;
+            break;
+          }
+        }
+        const optionsRec = asRecord(rec.options);
+        const model = asString(optionsRec?.model);
+        const underlyingProvider = asString(rec.provider);
+        const conversationName = asString(rec.conversationName);
+        const locRec = asRecord(rec.location);
+        const rawWs = asString(locRec?.workspacePath) ?? asString(locRec?.cwd);
+        const workspacePath = normalizeLocalWorkspacePath(rawWs);
+        const safeStartedAt = createdAt !== undefined && updatedAt - createdAt > 4 * 3_600_000
+          ? Math.max(createdAt, updatedAt - 15 * 60_000)
+          : (createdAt ?? updatedAt);
+        const built = buildSessionFromJsonDocument(
+          "orca",
+          dbPath,
+          sid,
+          JSON.stringify({
+            sessionId: sid,
+            ...(nativeSessionId ? { nativeSessionId } : {}),
+            title: conversationName ?? (underlyingProvider ? `Orca (${underlyingProvider}) · ${sid.slice(0, 8)}` : sid),
+            ...(workspacePath ? { workspacePath } : {}),
+            ...(model ? { model } : {}),
+            startedAt: safeStartedAt,
+            updatedAt,
+          }),
+          updatedAt,
+          options.nowEpochMs,
+          true,
+        );
+        if (built) sessions.push(built);
+      }
+    }
+
+    return Object.freeze({
+      provider: "orca",
+      installed: true,
+      sessions: Object.freeze(sessions),
+      scannedFiles,
+      durationMs: Date.now() - t0,
+    });
+  },
 });
 
 export const traeCollector: AgentCollector = createDirectorySessionCollector({

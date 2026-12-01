@@ -421,6 +421,7 @@ const allowedDesktopBridgeNodeModules = new Set([
   "node:os",
   "node:child_process",
   "node:sqlite",
+  "node:zlib",
 ]);
 
 const allowedHostExternals = new Set([
@@ -687,7 +688,7 @@ async function createLifecycleBundle() {
   const hostPlugin = {
     name: "foundation-host-stub",
     setup(build) {
-      build.onResolve({ filter: /^node:(fs|fs\/promises|path|os|child_process|sqlite)$/ }, (args) => ({
+      build.onResolve({ filter: /^node:(fs|fs\/promises|path|os|child_process|sqlite|zlib)$/ }, (args) => ({
         path: args.path,
         namespace: "foundation-node-stub",
       }));

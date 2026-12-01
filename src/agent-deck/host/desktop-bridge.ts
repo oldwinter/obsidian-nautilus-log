@@ -55,10 +55,18 @@ export function interpolateSqliteParamsReadOnly(
 }
 
 const DEFAULT_READ_SLICE_MAX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_ZSTD_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const DEFAULT_SPAWN_TIMEOUT_MS = 15_000;
 const DEFAULT_SPAWN_MAX_OUTPUT_BYTES = 512 * 1024;
 const DEFAULT_MAX_DEPTH = 6;
 const DEFAULT_MAX_FILES = 2_000;
+
+interface ZlibModuleLike {
+  readonly zstdDecompressSync?: (
+    buffer: Uint8Array,
+    options?: Readonly<{ readonly maxOutputLength?: number }>,
+  ) => Buffer;
+}
 
 interface SqliteStatementLike {
   all(...params: readonly unknown[]): readonly Record<string, unknown>[];
@@ -157,6 +165,32 @@ export function createDesktopHostPort(): LocalHostPort {
     async readText(targetPath: string): Promise<string | undefined> {
       try {
         return await fsp.readFile(targetPath, "utf8");
+      } catch {
+        return undefined;
+      }
+    },
+
+    async readZstdText(
+      targetPath: string,
+      maxBytes = DEFAULT_ZSTD_MAX_OUTPUT_BYTES,
+    ): Promise<string | undefined> {
+      try {
+        const compressed = await fsp.readFile(targetPath);
+        let zlibMod: ZlibModuleLike | undefined;
+        try {
+          zlibMod = (await import("node:zlib")) as unknown as ZlibModuleLike;
+        } catch {
+          zlibMod = undefined;
+        }
+        if (typeof zlibMod?.zstdDecompressSync === "function") {
+          const out = zlibMod.zstdDecompressSync(compressed, { maxOutputLength: maxBytes });
+          return out.toString("utf8");
+        }
+        const cli = await port.spawnLocal("zstd", ["-dc", targetPath], {
+          timeoutMs: 5_000,
+          maxOutputBytes: maxBytes,
+        });
+        return cli.ok ? cli.stdout : undefined;
       } catch {
         return undefined;
       }

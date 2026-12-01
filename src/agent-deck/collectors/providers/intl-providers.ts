@@ -13,8 +13,11 @@ import {
   buildSessionFromJsonDocument,
   buildSessionFromTranscriptRecords,
   createDirectorySessionCollector,
+  normalizeLocalWorkspacePath,
+  projectNameFromPath,
   summarizeText,
   summarizeToolInput,
+  yieldToEventLoop,
 } from "./provider-helpers";
 
 export const INTL_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freeze([
@@ -40,7 +43,7 @@ export const INTL_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.fre
     displayName: "Antigravity",
     group: "intl",
     isContainerAggregator: false,
-    storageHint: "~/.gemini/antigravity/brain/*",
+    storageHint: "~/.gemini/{antigravity,antigravity-cli}/brain/*",
   }),
   Object.freeze({
     id: "cursor",
@@ -60,24 +63,41 @@ export const INTL_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.fre
   }),
 ]);
 
+const CLAUDE_IGNORED_RECORD_TYPES = new Set([
+  "api-request-shape",
+  "api-request-blob",
+  "atis-latch",
+  "queue-operation",
+  "tools-used",
+]);
+
 function normalizeClaudeRecords(
   records: readonly Readonly<Record<string, unknown>>[],
 ): readonly Readonly<Record<string, unknown>>[] {
-  return records.map((rec) => {
+  const out: Readonly<Record<string, unknown>>[] = [];
+  for (const rec of records) {
+    if (typeof rec.type === "string" && CLAUDE_IGNORED_RECORD_TYPES.has(rec.type)) {
+      continue;
+    }
     // Claude Code stores native title in `{ type: "summary", summary: "..." }`
     // and marks subagent logs with `isSidechain: true` + `parentSessionId` / `agentId`
     if (rec.type === "summary" && typeof rec.summary === "string") {
-      return Object.freeze({ ...rec, title: rec.summary });
+      out.push(Object.freeze({ ...rec, title: rec.summary }));
+      continue;
     }
     if (rec.isSidechain === true && typeof rec.sessionId === "string" && typeof rec.agentId === "string") {
-      return Object.freeze({
-        ...rec,
-        parentSessionId: rec.sessionId,
-        sessionId: `${rec.sessionId}:sub:${rec.agentId}`,
-      });
+      out.push(
+        Object.freeze({
+          ...rec,
+          parentSessionId: rec.sessionId,
+          sessionId: `${rec.sessionId}:sub:${rec.agentId}`,
+        }),
+      );
+      continue;
     }
-    return rec;
-  });
+    out.push(rec);
+  }
+  return out;
 }
 
 function normalizeCodexRecords(
@@ -86,7 +106,7 @@ function normalizeCodexRecords(
   const out: Readonly<Record<string, unknown>>[] = [];
   for (const rec of records) {
     const payload = asRecord(rec.payload);
-    if (rec.type === "session_meta" && payload) {
+    if ((rec.type === "session_meta" || rec.type === "turn_context") && payload) {
       out.push(
         Object.freeze({
           ...payload,
@@ -95,7 +115,33 @@ function normalizeCodexRecords(
       );
       continue;
     }
+    if (rec.type === "token_usage_record" && payload) {
+      const turnUsage = asRecord(payload.usage) ?? asRecord(payload.turn_token_usage);
+      const threadUsage = asRecord(payload.thread_token_usage);
+      if (turnUsage) {
+        out.push(
+          Object.freeze({
+            usage: turnUsage,
+            ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
+          }),
+        );
+      } else if (threadUsage) {
+        out.push(
+          Object.freeze({
+            cumulativeUsage: threadUsage,
+            ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
+          }),
+        );
+      }
+      continue;
+    }
     if (rec.type === "response_item" && payload) {
+      const role = asString(payload.role)?.toLowerCase();
+      if (role === "developer" || role === "system") {
+        // Keep timestamp only so system prompt boilerplate never becomes firstPrompt/title
+        if (rec.timestamp !== undefined) out.push(Object.freeze({ timestamp: rec.timestamp }));
+        continue;
+      }
       if (payload.type === "function_call" || payload.type === "custom_tool_call") {
         const toolName = asString(payload.name) ?? asString(payload.tool_name);
         const toolSummary = summarizeToolInput(payload.arguments ?? payload.input);
@@ -150,6 +196,129 @@ function normalizeCodexRecords(
   return out;
 }
 
+interface AntigravitySummaryRow {
+  readonly title?: string;
+  readonly workspacePath?: string;
+  readonly status?: string;
+  readonly parentSessionId?: string;
+}
+
+function parseWorkspaceUrisField(raw: unknown): string | undefined {
+  const str = asString(raw);
+  if (!str) return undefined;
+  if (str.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(str) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const candidate = normalizeLocalWorkspacePath(asString(item));
+          if (candidate) return candidate;
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return normalizeLocalWorkspacePath(str);
+}
+
+function normalizeAntigravityStatus(raw: unknown): string | undefined {
+  const s = asString(raw)?.toUpperCase();
+  if (!s) return undefined;
+  if (s.includes("RUNNING") || s.includes("ACTIVE") || s.includes("IN_PROGRESS")) return "running";
+  if (s.includes("WAITING") || s.includes("APPROVAL") || s.includes("PENDING")) return "waiting";
+  if (s.includes("ERROR") || s.includes("FAILED")) return "error";
+  if (s.includes("IDLE") || s.includes("COMPLETED") || s.includes("DONE")) return "completed";
+  return undefined;
+}
+
+async function loadAntigravitySummariesMap(
+  host: LocalHostPort,
+  baseDirs: readonly string[],
+): Promise<ReadonlyMap<string, AntigravitySummaryRow>> {
+  const map = new Map<string, AntigravitySummaryRow>();
+  for (const baseDir of baseDirs) {
+    const dbPath = host.joinPath(baseDir, "conversation_summaries.db");
+    if (!(await host.pathExists(dbPath))) continue;
+    const res = await host.querySqliteReadOnly(
+      dbPath,
+      "SELECT conversation_id, title, workspace_uris, status, parent_conversation_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 1200",
+    );
+    if (!res.ok) continue;
+    for (const row of res.rows) {
+      const id = asString(row.conversation_id);
+      if (!id || map.has(id)) continue;
+      const title = asString(row.title);
+      const workspacePath = parseWorkspaceUrisField(row.workspace_uris);
+      const status = normalizeAntigravityStatus(row.status);
+      const parentSessionId = asString(row.parent_conversation_id);
+      map.set(
+        id,
+        Object.freeze({
+          ...(title ? { title: summarizeText(title, 64) } : {}),
+          ...(workspacePath ? { workspacePath } : {}),
+          ...(status ? { status } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+        }),
+      );
+    }
+  }
+  return map;
+}
+
+function normalizeAntigravityRecords(
+  records: readonly Readonly<Record<string, unknown>>[],
+): readonly Readonly<Record<string, unknown>>[] {
+  const out: Readonly<Record<string, unknown>>[] = [];
+  for (const rec of records) {
+    const type = asString(rec.type)?.toUpperCase();
+    const ts = rec.created_at ?? rec.timestamp;
+    if (type === "USER_INPUT") {
+      out.push(
+        Object.freeze({
+          ...rec,
+          role: "user",
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        }),
+      );
+      continue;
+    }
+    if (type === "PLANNER_RESPONSE") {
+      const hasUsage =
+        rec.input_tokens !== undefined
+        || rec.output_tokens !== undefined
+        || rec.cache_read_tokens !== undefined;
+      out.push(
+        Object.freeze({
+          ...rec,
+          role: "assistant",
+          ...(rec.content === undefined && typeof rec.thinking === "string"
+            ? { content: rec.thinking }
+            : {}),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+          ...(hasUsage
+            ? {
+                usage: Object.freeze({
+                  ...(rec.input_tokens !== undefined ? { input_tokens: rec.input_tokens } : {}),
+                  ...(rec.output_tokens !== undefined ? { output_tokens: rec.output_tokens } : {}),
+                  ...(rec.cache_read_tokens !== undefined ? { cache_read_tokens: rec.cache_read_tokens } : {}),
+                }),
+              }
+            : {}),
+        }),
+      );
+      continue;
+    }
+    if (type === "SYSTEM_MESSAGE" || type === "GENERIC") {
+      // Preserve timestamp for active interval clustering without polluting firstPrompt/title
+      if (ts !== undefined) out.push(Object.freeze({ timestamp: ts }));
+      continue;
+    }
+    out.push(rec);
+  }
+  return out;
+}
+
 /**
  * 1. Claude Code collector (`~/.claude/projects/**\/*.jsonl`)
  */
@@ -182,9 +351,10 @@ export const claudeCollector: AgentCollector = Object.freeze({
 
     for (const filePath of files) {
       const stat = await host.stat(filePath);
-      if (!stat || !stat.isFile) continue;
+      if (!stat || !stat.isFile || stat.sizeBytes === 0) continue;
       if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
       scannedFiles += 1;
+      if (scannedFiles % 16 === 0) await yieldToEventLoop();
       const raw = await readAllJsonlRecordsIncremental(host, filePath, options.cursorStore);
       const normalized = normalizeClaudeRecords(raw);
       const fallbackId = host.basename(filePath).replace(/\.jsonl$/i, "");
@@ -241,9 +411,10 @@ export const codexCollector: AgentCollector = Object.freeze({
 
     for (const filePath of files) {
       const stat = await host.stat(filePath);
-      if (!stat || !stat.isFile) continue;
+      if (!stat || !stat.isFile || stat.sizeBytes === 0) continue;
       if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
       scannedFiles += 1;
+      if (scannedFiles % 16 === 0) await yieldToEventLoop();
       const raw = await readAllJsonlRecordsIncremental(host, filePath, options.cursorStore);
       const normalized = normalizeCodexRecords(raw);
       const fallbackId = host.basename(filePath).replace(/\.jsonl$/i, "");
@@ -283,13 +454,18 @@ export const antigravityCollector: AgentCollector = Object.freeze({
 
   async scan(host: LocalHostPort, options: CollectorScanOptions): Promise<CollectorScanResult> {
     const t0 = Date.now();
-    const candidates = [
-      host.joinPath(host.homedir(), ".gemini", "antigravity", "brain"),
-      host.joinPath(host.homedir(), ".gemini", "antigravity-cli", "brain"),
+    const baseDirs = [
+      host.joinPath(host.homedir(), ".gemini", "antigravity"),
+      host.joinPath(host.homedir(), ".gemini", "antigravity-cli"),
     ];
     const roots: string[] = [];
-    for (const c of candidates) {
-      if (await host.pathExists(c)) roots.push(c);
+    const existingBases: string[] = [];
+    for (const base of baseDirs) {
+      const brain = host.joinPath(base, "brain");
+      if (await host.pathExists(brain)) {
+        roots.push(brain);
+        existingBases.push(base);
+      }
     }
     if (roots.length === 0) {
       return Object.freeze({
@@ -301,6 +477,7 @@ export const antigravityCollector: AgentCollector = Object.freeze({
       });
     }
 
+    const summariesMap = await loadAntigravitySummariesMap(host, existingBases);
     const sessions: CollectedSession[] = [];
     let scannedFiles = 0;
 
@@ -312,27 +489,35 @@ export const antigravityCollector: AgentCollector = Object.freeze({
         const transcriptPath = host.joinPath(dir.path, ".system_generated", "logs", "transcript.jsonl");
         const taskPath = host.joinPath(dir.path, "task.md");
         const metaPath = host.joinPath(dir.path, "metadata.json");
-
-        let explicitTitle: string | undefined;
-        if (await host.pathExists(taskPath)) {
-          const taskMd = await host.readText(taskPath);
-          const heading = taskMd?.match(/^#[ \t]+(.+)$/m)?.[1];
-          if (heading) explicitTitle = summarizeText(heading, 64);
-        }
+        const summaryMeta = summariesMap.get(convId);
 
         const tStat = await host.stat(transcriptPath);
         if (tStat?.isFile) {
           if (options.sinceEpochMs !== undefined && tStat.mtimeMs < options.sinceEpochMs) continue;
           scannedFiles += 1;
+          if (scannedFiles % 12 === 0) await yieldToEventLoop();
+
+          let explicitTitle = summaryMeta?.title;
+          if (!explicitTitle && (await host.pathExists(taskPath))) {
+            const taskMd = await host.readText(taskPath);
+            const heading = taskMd?.match(/^#[ \t]+(.+)$/m)?.[1];
+            if (heading) explicitTitle = summarizeText(heading, 64);
+          }
+
           const raw = await readAllJsonlRecordsIncremental(host, transcriptPath, options.cursorStore);
-          const withMeta = explicitTitle
-            ? [Object.freeze({ sessionId: convId, title: explicitTitle }), ...raw]
-            : [Object.freeze({ sessionId: convId }), ...raw];
+          const normalized = normalizeAntigravityRecords(raw);
+          const syntheticMeta: Record<string, unknown> = {
+            sessionId: convId,
+            ...(explicitTitle ? { title: explicitTitle } : {}),
+            ...(summaryMeta?.workspacePath ? { workspacePath: summaryMeta.workspacePath } : {}),
+            ...(summaryMeta?.parentSessionId ? { parentSessionId: summaryMeta.parentSessionId } : {}),
+            ...(summaryMeta?.status ? { status: summaryMeta.status } : {}),
+          };
           const session = buildSessionFromTranscriptRecords(
             "antigravity",
             transcriptPath,
             convId,
-            withMeta,
+            [Object.freeze(syntheticMeta), ...normalized],
             tStat.mtimeMs,
             options.nowEpochMs,
           );
@@ -344,6 +529,15 @@ export const antigravityCollector: AgentCollector = Object.freeze({
         if (mStat?.isFile) {
           if (options.sinceEpochMs !== undefined && mStat.mtimeMs < options.sinceEpochMs) continue;
           scannedFiles += 1;
+          if (scannedFiles % 12 === 0) await yieldToEventLoop();
+
+          let explicitTitle = summaryMeta?.title;
+          if (!explicitTitle && (await host.pathExists(taskPath))) {
+            const taskMd = await host.readText(taskPath);
+            const heading = taskMd?.match(/^#[ \t]+(.+)$/m)?.[1];
+            if (heading) explicitTitle = summarizeText(heading, 64);
+          }
+
           const text = await host.readText(metaPath);
           if (!text) continue;
           const session = buildSessionFromJsonDocument(
@@ -356,9 +550,18 @@ export const antigravityCollector: AgentCollector = Object.freeze({
           );
           if (session) {
             sessions.push(
-              explicitTitle && session.title === convId
-                ? Object.freeze({ ...session, title: explicitTitle })
-                : session,
+              Object.freeze({
+                ...session,
+                ...(explicitTitle && session.title === convId ? { title: explicitTitle } : {}),
+                ...(summaryMeta?.workspacePath && !session.workspacePath
+                  ? {
+                      workspacePath: summaryMeta.workspacePath,
+                      ...(projectNameFromPath(summaryMeta.workspacePath)
+                        ? { projectName: projectNameFromPath(summaryMeta.workspacePath)! }
+                        : {}),
+                    }
+                  : {}),
+              }),
             );
           }
         }
@@ -405,9 +608,25 @@ async function scanCursorSqliteVscdb(
       dbPath,
       "SELECT key, value FROM ItemTable WHERE key IN ('composer.composerData', 'aiService.prompts', 'aiService.generations') OR key LIKE 'composerData:%' LIMIT 100",
     );
-    if (!queryRes.ok) continue;
+    const diskKvRes = await host.querySqliteReadOnly(
+      dbPath,
+      "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%' LIMIT 100",
+    );
+    const seenKeys = new Set<string>();
+    const allRows: Array<Readonly<Record<string, unknown>>> = [];
+    for (const row of [
+      ...(queryRes.ok ? queryRes.rows : []),
+      ...(diskKvRes.ok ? diskKvRes.rows : []),
+    ]) {
+      const key = asString(row.key);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      allRows.push(row);
+    }
+    if (allRows.length === 0) continue;
 
-    for (const row of queryRes.rows) {
+    const seenSessionIds = new Set<string>();
+    for (const row of allRows) {
       const key = asString(row.key);
       const rawValue = typeof row.value === "string" ? row.value : undefined;
       if (!key || !rawValue) continue;
@@ -424,6 +643,10 @@ async function scanCursorSqliteVscdb(
           const item = asRecord(allComposers[idx]);
           if (!item) continue;
           const id = asString(item.composerId) ?? asString(item.id) ?? `cursor-composer-${idx + 1}`;
+          if (seenSessionIds.has(id)) continue;
+          const workspacePath = normalizeLocalWorkspacePath(
+            asString(item.workspacePath) ?? asString(item.workspaceUri),
+          );
           const built = buildSessionFromJsonDocument(
             "cursor",
             dbPath,
@@ -434,17 +657,19 @@ async function scanCursorSqliteVscdb(
               createdAt: item.createdAt ?? stat.mtimeMs,
               updatedAt: item.lastUpdatedAt ?? item.updatedAt ?? stat.mtimeMs,
               status: item.status,
-              workspacePath: asString(item.workspacePath),
+              ...(workspacePath ? { workspacePath } : {}),
             }),
             stat.mtimeMs,
             options.nowEpochMs,
           );
           if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
+            seenSessionIds.add(id);
             sessions.push(built);
           }
         }
       } else if (key.startsWith("composerData:")) {
         const fallbackId = key.slice("composerData:".length) || "cursor-composer";
+        if (seenSessionIds.has(fallbackId)) continue;
         const built = buildSessionFromJsonDocument(
           "cursor",
           dbPath,
@@ -454,9 +679,11 @@ async function scanCursorSqliteVscdb(
           options.nowEpochMs,
         );
         if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
+          seenSessionIds.add(built.sessionId);
           sessions.push(built);
         }
       } else if (key === "aiService.prompts" && Array.isArray(parsed) && parsed.length > 0) {
+        if (seenSessionIds.has("cursor-prompts")) continue;
         const lastEntry = asRecord(parsed[parsed.length - 1]);
         const promptText = asString(lastEntry?.text) ?? asString(lastEntry?.prompt);
         if (promptText) {
@@ -473,7 +700,10 @@ async function scanCursorSqliteVscdb(
             stat.mtimeMs,
             options.nowEpochMs,
           );
-          if (built) sessions.push(built);
+          if (built) {
+            seenSessionIds.add("cursor-prompts");
+            sessions.push(built);
+          }
         }
       }
     }
@@ -512,6 +742,21 @@ export const cursorCollector: AgentCollector = Object.freeze({
         h.joinPath(h.homedir(), ".cursor", "composer"),
       ],
       extensions: [".jsonl", ".json"],
+      fileFilter: (filePath) => {
+        const norm = filePath.replaceAll("\\", "/");
+        if (
+          norm.includes("/canvases/")
+          || norm.includes("/terminals/")
+          || norm.includes("/mcps/")
+          || norm.includes("/plugins/")
+          || norm.includes("/extensions/")
+          || norm.includes("/skills-cursor/")
+        ) {
+          return false;
+        }
+        const base = norm.split("/").pop() ?? "";
+        return !base.startsWith(".agent-data-cleanup-");
+      },
     });
     const [res, sqliteRes] = await Promise.all([
       delegate.scan(host, options),

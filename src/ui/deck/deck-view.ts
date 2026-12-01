@@ -464,7 +464,7 @@ export function mountAgentDeckSurface(
     const activeCountLabel = el(doc, "strong", "spiral-day-deck__active-summary");
     activeCountLabel.textContent = messages.t("agentDeck", "active.header", {
       running: snap.dayMetrics.runningCount,
-      waiting: snap.dayMetrics.waitingCount,
+      waiting: Math.max(snap.dayMetrics.waitingCount, pendingReplies.length),
     });
     activeHeader.append(activeCountLabel);
 

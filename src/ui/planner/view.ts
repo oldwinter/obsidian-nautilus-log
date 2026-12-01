@@ -2074,7 +2074,10 @@ class PlannerSurfaceController implements PlannerSurface {
         const statusMeta = V2_STATUS_META[matchedTask.status];
         group.dataset.v2Status = matchedTask.status;
         group.dataset.v2Tone = statusMeta.cssTone;
-        path.style.fill = `var(${statusMeta.spiralColorVar})`;
+        // Preserve the distinct urgent coral/red arc color for open [#A] mainline tasks.
+        if (!(item.tone === "urgent" && matchedTask.status === "TODO")) {
+          path.style.fill = `var(${statusMeta.spiralColorVar})`;
+        }
         if (this.#v2.onJumpToLine) {
           const onDblClick = (): void => {
             void this.#v2?.onJumpToLine?.(matchedTask.path, matchedTask.lineNumber);

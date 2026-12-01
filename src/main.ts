@@ -909,6 +909,11 @@ export default class SpiralDayPlugin extends Plugin {
           popoverHostEl,
           runtime: this.#agentDeckRuntime,
           locale: this.#requireMessages().locale,
+          getPendingReplyCount: () =>
+            collectPendingReplies(
+              this.#agentDeckRuntime?.snapshot.allSessions ?? [],
+              this.#v2JournalDoc,
+            ).length,
           onOpenDeck: async () => {
             await openAgentDeckView(this.app);
           },
@@ -1005,7 +1010,15 @@ export default class SpiralDayPlugin extends Plugin {
       () => {
         void openPlannerView(this.app, this.#effectiveTodayDate())
           .then(() => {
-            if (this.#planSnapshot?.state === "missing") {
+            const v2Snap = this.#currentV2Snapshot(this.#effectiveTodayDate());
+            const hasV2Content = Boolean(
+              v2Snap
+              && v2Snap.journalModeEnabled !== false
+              && (v2Snap.journal.tasks.length > 0
+                || v2Snap.journal.fixedEvents.length > 0
+                || v2Snap.innerTracks.length > 0),
+            );
+            if (this.#planSnapshot?.state === "missing" && !hasV2Content) {
               new Notice(
                 this.#requireMessages().t(
                   "execution",
@@ -1926,9 +1939,11 @@ export default class SpiralDayPlugin extends Plugin {
           this.#mirrorHydratingKeys.delete(cacheKey);
           if (this.#stopping) return;
           this.#resolvedMirrorsCache.set(cacheKey, Object.freeze(resolved));
-          const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-          const cmView = (activeView?.editor as unknown as { cm?: { dispatch(tr: unknown): void } } | undefined)?.cm;
-          if (cmView) {
+          for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+            const view = leaf.view;
+            if (!(view instanceof MarkdownView) || view.file?.path !== parentNode.path) continue;
+            const cmView = (view.editor as unknown as { cm?: { dispatch(tr: unknown): void } } | undefined)?.cm;
+            if (!cmView) continue;
             try {
               cmView.dispatch({ effects: refreshFractalKanbanEffect.of(undefined) });
             } catch {

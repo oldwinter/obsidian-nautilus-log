@@ -75,6 +75,7 @@ export interface LocalHostPort {
   pathExists(targetPath: string): Promise<boolean>;
   stat(targetPath: string): Promise<HostFileStat | undefined>;
   readText(targetPath: string): Promise<string | undefined>;
+  readZstdText?(targetPath: string, maxBytes?: number): Promise<string | undefined>;
   readSlice(
     targetPath: string,
     offsetBytes: number,

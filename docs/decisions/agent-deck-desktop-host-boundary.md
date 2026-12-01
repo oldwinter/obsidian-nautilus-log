@@ -22,6 +22,7 @@ Allowing arbitrary Node imports across the entire codebase would weaken Spiral D
    - `node:os`
    - `node:child_process`
    - `node:sqlite` (dynamically imported inside `querySqliteReadOnly` with graceful fallback when unavailable on older Electron/Node runtimes)
+   - `node:zlib` (dynamically imported inside `readZstdText` for local `.zstd` session transcripts such as DeepSeek Harness, with graceful fallback)
 
 2. **Build-Time Enforcement**:
    `esbuild.config.mjs` inspects `metafile.inputs` per source file during `validateRuntimeImports()` and fails the build if:
