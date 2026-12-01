@@ -14,14 +14,30 @@
   --spiral-day-v2-pomo: #c2410c;
   --spiral-day-v2-pomo-completed: rgba(194, 65, 12, 0.35);
   --spiral-day-v2-pomo-overlap: #b91c1c;
-  --spiral-day-agent-claude: #c25634;
-  --spiral-day-agent-codex: #0f766e;
+  /* Calibrated multi-agent provider palette (Scene 12): shared by spiral, swimlane, 14-day
+     chart, Agent Deck cards and the menu bar. Text labels keep --text-normal for >= 4.5:1. */
+  --sd-provider-claude: #ea6a3b;
+  --sd-provider-codex: #3b82f6;
+  --sd-provider-workbuddy: #10b981;
+  --sd-provider-deepseek-harness: #6366f1;
+  --sd-provider-qoder: #8b5cf6;
+  --sd-provider-opencode: #06b6d4;
+  --sd-provider-human: #94a3b8;
+  --sd-provider-default: #8b5cf6;
+  --sd-status-hitlimit: #e11d48;
+  --sd-status-waiting: #c2410c;
+  --sd-status-idle: #64748b;
+  --sd-accent: var(--interactive-accent, #2563eb);
+  --sd-drop-bg: color-mix(in srgb, var(--sd-accent) 10%, transparent);
+  --sd-drop-border: var(--sd-accent);
+  --spiral-day-agent-claude: var(--sd-provider-claude);
+  --spiral-day-agent-codex: var(--sd-provider-codex);
   --spiral-day-agent-antigravity: #1d4ed8;
   --spiral-day-agent-cursor: #6d28d9;
   --spiral-day-agent-gemini: #1d4ed8;
-  --spiral-day-agent-opencode: #0369a1;
+  --spiral-day-agent-opencode: var(--sd-provider-opencode);
   --spiral-day-agent-hermes: #b45309;
-  --spiral-day-agent-default: #6d28d9;
+  --spiral-day-agent-default: var(--sd-provider-default);
 }
 
 body.theme-dark,
@@ -39,14 +55,25 @@ body.theme-dark,
   --spiral-day-v2-pomo: #fb923c;
   --spiral-day-v2-pomo-completed: rgba(251, 146, 60, 0.42);
   --spiral-day-v2-pomo-overlap: #f87171;
-  --spiral-day-agent-claude: #f59e7a;
-  --spiral-day-agent-codex: #34d399;
+  --sd-provider-claude: #f2835b;
+  --sd-provider-codex: #60a5fa;
+  --sd-provider-workbuddy: #34d399;
+  --sd-provider-deepseek-harness: #818cf6;
+  --sd-provider-qoder: #a78bfa;
+  --sd-provider-opencode: #22d3ee;
+  --sd-provider-human: #64748b;
+  --sd-provider-default: #a78bfa;
+  --sd-status-hitlimit: #fb7185;
+  --sd-status-waiting: #fb923c;
+  --sd-status-idle: #94a3b8;
+  --spiral-day-agent-claude: var(--sd-provider-claude);
+  --spiral-day-agent-codex: var(--sd-provider-codex);
   --spiral-day-agent-antigravity: #60a5fa;
   --spiral-day-agent-cursor: #c4b5fd;
   --spiral-day-agent-gemini: #60a5fa;
-  --spiral-day-agent-opencode: #38bdf8;
+  --spiral-day-agent-opencode: var(--sd-provider-opencode);
   --spiral-day-agent-hermes: #fbbf24;
-  --spiral-day-agent-default: #c4b5fd;
+  --spiral-day-agent-default: var(--sd-provider-default);
 }
 
 .spiral-day-v2__pomo-layer,
@@ -98,7 +125,9 @@ body.theme-dark,
   stroke-linecap: round;
   cursor: pointer;
   opacity: 0.86;
-  transition: stroke-width 120ms ease, opacity 120ms ease;
+  transition:
+    stroke-width 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .spiral-day-v2__inner-track:hover,
@@ -107,6 +136,99 @@ body.theme-dark,
   stroke-width: 3.6;
   opacity: 1;
   outline: none;
+}
+
+/* Legend hover dims every other provider's arcs via GPU-composited opacity. */
+.spiral-day-v2__inner-tracks-layer[data-highlight-provider="claude"] .spiral-day-v2__inner-track:not([data-provider="claude"]),
+.spiral-day-v2__inner-tracks-layer[data-highlight-provider="codex"] .spiral-day-v2__inner-track:not([data-provider="codex"]),
+.spiral-day-v2__inner-tracks-layer[data-highlight-provider="workbuddy"] .spiral-day-v2__inner-track:not([data-provider="workbuddy"]),
+.spiral-day-v2__inner-tracks-layer[data-highlight-provider="deepseek-harness"] .spiral-day-v2__inner-track:not([data-provider="deepseek-harness"]),
+.spiral-day-v2__inner-tracks-layer[data-highlight-provider="qoder"] .spiral-day-v2__inner-track:not([data-provider="qoder"]),
+.spiral-day-v2__inner-tracks-layer[data-highlight-provider="opencode"] .spiral-day-v2__inner-track:not([data-provider="opencode"]) {
+  opacity: 0.14;
+}
+
+/* Bottom inline colored legend under the spiral (`f_021`) */
+.spiral-day-v2__inner-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-block-start: 4px;
+  padding: 2px 4px;
+  font-size: 0.76em;
+  color: var(--text-normal);
+}
+
+.spiral-day-v2__inner-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  cursor: default;
+  transition: background-color 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.spiral-day-v2__inner-legend-item:hover,
+.spiral-day-v2__inner-legend-item:focus-visible {
+  background: var(--background-modifier-hover, rgba(127, 127, 127, 0.12));
+  outline: none;
+}
+
+.spiral-day-v2__inner-legend-dash {
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+  flex: 0 0 auto;
+}
+
+.spiral-day-v2__inner-legend-name {
+  white-space: nowrap;
+}
+
+/* `< Date > 今天` header navigator (never touches the frozen v1 toolbar) */
+.spiral-day-planner__date-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-end: auto;
+  font-size: 0.8em;
+  color: var(--text-normal);
+}
+
+.spiral-day-planner__date-nav button {
+  min-height: 22px;
+  height: auto;
+  padding: 0 6px;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  color: inherit;
+  border-radius: 4px;
+  font: inherit;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.spiral-day-planner__date-nav button:hover {
+  background: var(--background-modifier-hover, rgba(127, 127, 127, 0.12));
+}
+
+.spiral-day-planner__date-value {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.spiral-day-planner__date-today {
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spiral-day-v2__inner-track,
+  .spiral-day-v2__inner-legend-item {
+    transition: none;
+  }
 }
 
 /* Header stack: mainline, AI collaboration summary, Pomodoro bar, track hover bar */

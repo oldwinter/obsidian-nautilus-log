@@ -17,13 +17,20 @@ import type {
   AgentDeckRuntimeSnapshot,
 } from "../../agent-deck/runtime/agent-deck-runtime";
 import { renderReplyInboxSection } from "./reply-inbox";
+import { renderSwimlaneTimeline } from "./swimlane-timeline";
+import {
+  renderHistoryChart,
+  type DeckStatusFilter,
+} from "./history-chart";
 import type { DeduplicatedSession } from "../../core/dedup";
 import { formatMetricTokens } from "../../core/metrics";
 import { formatDurationCompact } from "../../core/pomo-rail";
+import { resolveDayCutoffConfig } from "../../core/spiral-v2";
 import type {
   AgentProviderId,
   CustomAcpProviderEntry,
   DeckGroupMode,
+  OrganizeGroupMode,
   SessionStatus,
   V2Settings,
 } from "../../core/v2-types";
@@ -47,6 +54,8 @@ export interface AgentDeckSurfaceOptions {
   readonly locale?: string;
   readonly renderIcon?: (button: HTMLElement, iconName: string) => void;
   readonly onOrganizeLayout?: () => void | Promise<void>;
+  /** Additive organizer entry point carrying the selected grouping mode (Wave 1A). */
+  readonly onOrganizeJournal?: (mode: OrganizeGroupMode) => void | Promise<void>;
   readonly onArchiveCompleted?: () => void | Promise<void>;
   readonly onJumpToDoing?: () => void | Promise<void>;
   readonly onSelectSession?: (session: DeduplicatedSession) => void | Promise<void>;
@@ -74,12 +83,84 @@ export interface AgentDeckSurfaceOptions {
 
 export interface AgentDeckSurface {
   setLocale(locale: string): void;
-  focusSession?(sessionId: string): void;
+  focusSession?(sessionId: string): boolean;
   rerender(): void;
   destroy(): void;
 }
 
 type RecentStackMode = "agent" | "project";
+
+/**
+ * Deck-specific labels introduced in Wave 2B. Kept local (instead of the shared i18n catalogs,
+ * which Wave 3 owns) while staying fully bilingual at runtime.
+ */
+export interface DeckLocalText {
+  calls(count: number): string;
+  prompts(count: number): string;
+  sevenDayAverage(sign: string, percent: number): string;
+  statusRateLimited: string;
+  manage: string;
+  tracking: string;
+  track: string;
+  scan: string;
+  open: string;
+  jumpToSession: string;
+  approvalPrefix: string;
+  delegateTo(agent: string, cwd: string): string;
+  organizeMode: string;
+  organizeStatus: string;
+  organizeStatusDetailed: string;
+  organizeRounds: string;
+}
+
+export function createDeckLocalText(locale: string): DeckLocalText {
+  const zh = locale.toLowerCase().startsWith("zh");
+  return Object.freeze({
+    calls: (count: number) => (zh ? `${count} 次调用` : `${count} calls`),
+    prompts: (count: number) => (zh ? `${count} 次提问` : `${count} prompts`),
+    sevenDayAverage: (sign: string, percent: number) =>
+      (zh ? `较7日均 ${sign}${percent}%` : `vs 7d avg ${sign}${percent}%`),
+    statusRateLimited: zh ? "撞限额" : "Rate limited",
+    manage: zh ? "管理" : "Manage",
+    tracking: zh ? "追踪中" : "Tracking",
+    track: zh ? "追踪" : "Track",
+    scan: zh ? "扫描" : "Scan",
+    open: zh ? "打开" : "Open",
+    jumpToSession: zh ? "跳转到会话" : "Jump to session",
+    approvalPrefix: zh ? "等你点允许 · " : "Needs approval · ",
+    delegateTo: (agent: string, cwd: string) =>
+      (zh ? `委派给 ${agent} · ${cwd}` : `Delegate to ${agent} · ${cwd}`),
+    organizeMode: zh ? "整理方式" : "Organize mode",
+    organizeStatus: zh ? "按状态" : "By status",
+    organizeStatusDetailed: zh ? "按详细状态" : "By detailed status",
+    organizeRounds: zh ? "按对话轮数" : "By conversation rounds",
+  });
+}
+
+function matchesStatusFilter(status: SessionStatus, filter: DeckStatusFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "running") return status === "running";
+  if (filter === "waiting") return status === "waiting-reply" || status === "unclaimed";
+  return status === "rate-limited";
+}
+
+function projectBasenameOf(session: DeduplicatedSession): string | undefined {
+  const path = session.workspacePath?.replace(/\/+$/, "");
+  if (path) {
+    const base = path.slice(path.lastIndexOf("/") + 1);
+    if (base.length > 0) return base;
+  }
+  return session.projectName;
+}
+
+/** Maps a wall-clock epoch into the extended logical day (`cutoffHour` may push past 1440). */
+function extendedNowMinutes(lastScanEpochMs: number | null, cutoffHour: number): number | undefined {
+  if (lastScanEpochMs === null || !Number.isFinite(lastScanEpochMs)) return undefined;
+  const date = new Date(lastScanEpochMs);
+  const raw = date.getHours() * 60 + date.getMinutes();
+  const cutoffMinutes = Math.max(0, Math.min(12, Math.floor(cutoffHour))) * 60;
+  return raw < cutoffMinutes ? raw + 1440 : raw;
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   doc: Document,
@@ -93,18 +174,31 @@ function el<K extends keyof HTMLElementTagNameMap>(
 
 const STATUS_ORDER: readonly SessionStatus[] = [
   "waiting-reply",
+  "rate-limited",
   "unclaimed",
   "running",
   "error",
   "completed",
 ];
 
-function statusLabelKey(status: SessionStatus): keyof AgentDeckCatalog {
+function statusLabelKey(status: SessionStatus): keyof AgentDeckCatalog | undefined {
   if (status === "waiting-reply") return "status.waiting";
   if (status === "unclaimed") return "status.unclaimed";
   if (status === "running") return "status.running";
   if (status === "error") return "status.error";
+  if (status === "rate-limited") return undefined;
   return "status.completed";
+}
+
+function statusLabel(
+  messages: AgentDeckMessages,
+  text: DeckLocalText,
+  status: SessionStatus,
+): string {
+  const key = statusLabelKey(status);
+  return key === undefined
+    ? text.statusRateLimited
+    : messages.t("agentDeck", key as "status.running");
 }
 
 function sessionTreeKey(session: Readonly<{ readonly provider: string; readonly sessionId: string }>): string {
@@ -215,6 +309,11 @@ export function mountAgentDeckSurface(
   const replyDrafts = new Map<string, string>();
   let passiveToggleInFlight = false;
   let destroyed = false;
+  let text = createDeckLocalText(options.locale ?? "zh-CN");
+  let providerFilter: AgentProviderId | null = null;
+  let statusFilter: DeckStatusFilter = "all";
+  let organizeMode: OrganizeGroupMode | undefined;
+  let focusPulseTimer: ReturnType<typeof setTimeout> | undefined;
 
   const permanentCleanups: Array<() => void> = [];
   const renderCleanups: Array<() => void> = [];
@@ -340,11 +439,19 @@ export function mountAgentDeckSurface(
   });
 
   const renderSessionRow = (session: DeduplicatedSession, depth: number): HTMLLIElement => {
+    const isLive = session.status === "running"
+      || session.status === "waiting-reply"
+      || session.status === "rate-limited"
+      || session.status === "unclaimed";
     const row = el(doc, "li", "spiral-day-deck__session-row");
     row.dataset.sessionId = session.sessionId;
     row.dataset.provider = session.provider;
     row.dataset.status = session.status;
     row.dataset.depth = String(depth);
+    if (isLive) {
+      row.classList.add("spiral-day-deck__session-row--live");
+      row.dataset.live = "true";
+    }
     if (highlightedSessionId === session.sessionId) {
       row.dataset.highlighted = "true";
     }
@@ -359,10 +466,10 @@ export function mountAgentDeckSurface(
     const title = el(doc, "span", "spiral-day-deck__session-title");
     title.textContent = session.title;
 
-    const subParts = [meta.label, formatDurationCompact(session.activeMinutes)];
-    if (session.usage.totalTokens !== undefined) {
-      subParts.push(`${formatMetricTokens(session.usage.totalTokens)} tok`);
-    }
+    const subParts = [meta.label];
+    const projectName = projectBasenameOf(session);
+    if (projectName) subParts.push(projectName);
+    subParts.push(formatDurationCompact(session.activeMinutes));
     if (session.hostedBy) {
       subParts.push(
         messages.t("agentDeck", "session.hostedBy", {
@@ -379,11 +486,44 @@ export function mountAgentDeckSurface(
     sub.textContent = subParts.join(" · ");
     main.append(title, sub);
 
+    const liveAction = session.progress?.pendingApprovalTool
+      ?? session.progress?.currentAction;
+    if (liveAction) {
+      const live = el(doc, "span", "spiral-day-deck__session-live");
+      const approvalTool = session.progress?.pendingApprovalTool;
+      live.dataset.tone = approvalTool ? "approval" : "action";
+      const target = session.progress?.pendingApprovalTarget;
+      live.textContent = approvalTool
+        ? `${text.approvalPrefix}${liveAction}${target ? ` ${target}` : ""}`
+        : liveAction;
+      live.title = live.textContent;
+      main.append(live);
+    }
+
+    const right = el(doc, "div", "spiral-day-deck__session-right");
+    if (session.usage.totalTokens !== undefined && session.usage.totalTokens !== null) {
+      const tokens = el(doc, "span", "spiral-day-deck__session-tokens");
+      tokens.textContent = `${formatMetricTokens(session.usage.totalTokens)} tok`;
+      right.append(tokens);
+    }
     const statusBadge = el(doc, "span", "spiral-day-deck__status-badge");
     statusBadge.dataset.status = session.status;
-    statusBadge.textContent = messages.t("agentDeck", statusLabelKey(session.status) as "status.running");
+    statusBadge.textContent = statusLabel(messages, text, session.status);
+    right.append(statusBadge);
 
-    row.append(dot, main, statusBadge);
+    const jumpBtn = el(doc, "button", "spiral-day-deck__jump-btn");
+    jumpBtn.type = "button";
+    jumpBtn.dataset.deckAction = "jump-session";
+    jumpBtn.textContent = "↗";
+    jumpBtn.title = text.jumpToSession;
+    jumpBtn.setAttribute("aria-label", text.jumpToSession);
+    bind(jumpBtn, "click", (event) => {
+      event.stopPropagation();
+      void options.onSelectSession?.(session);
+    });
+    right.append(jumpBtn);
+
+    row.append(dot, main, right);
     row.draggable = true;
     bind(row, "dragstart", (event) => {
       const dt = (event as unknown as { dataTransfer?: DataTransfer }).dataTransfer;
@@ -405,6 +545,7 @@ export function mountAgentDeckSurface(
   const render = (): void => {
     if (destroyed) return;
     syncTopBarLocale();
+    text = createDeckLocalText(messages.locale);
 
     // Capture focus & selection state for dynamic inputs inside `bodyRoot` so 30s background
     // rescans never drop user edits or caret position in Reply Inbox or Custom ACP form.
@@ -441,7 +582,7 @@ export function mountAgentDeckSurface(
     const snap: AgentDeckRuntimeSnapshot = options.runtime.snapshot;
     const settings = options.getSettings();
 
-    // 2. Three Quick-Action Pills (wired to Wave 1 organizer & archive!)
+    // 2. Three Quick-Action Pills (wired to Wave 1 organizer & archive!) + organize-mode picker
     const pillsRow = el(doc, "div", "spiral-day-deck__pills");
     const addPill = (id: string, key: "pill.organizeLayout" | "pill.archiveCompleted" | "pill.jumpDoing", cb?: () => void | Promise<void>): void => {
       const btn = el(doc, "button", "spiral-day-deck__pill");
@@ -451,9 +592,38 @@ export function mountAgentDeckSurface(
       bind(btn, "click", () => void cb?.());
       pillsRow.append(btn);
     };
-    addPill("organize", "pill.organizeLayout", options.onOrganizeLayout);
+    if (organizeMode === undefined) organizeMode = settings.defaultOrganizeGroupMode;
+    const organizeChoice = organizeMode;
+    addPill("organize", "pill.organizeLayout", () => {
+      if (options.onOrganizeJournal) return options.onOrganizeJournal(organizeChoice);
+      return options.onOrganizeLayout?.();
+    });
     addPill("archive", "pill.archiveCompleted", options.onArchiveCompleted);
     addPill("jump-doing", "pill.jumpDoing", options.onJumpToDoing);
+
+    const organizeSelect = el(doc, "select", "spiral-day-deck__organize-mode");
+    organizeSelect.dataset.organizeMode = organizeChoice;
+    organizeSelect.setAttribute("aria-label", text.organizeMode);
+    organizeSelect.title = text.organizeMode;
+    const organizeOptions: readonly [OrganizeGroupMode, string][] = [
+      ["status", text.organizeStatus],
+      ["status-detailed", text.organizeStatusDetailed],
+      ["rounds", text.organizeRounds],
+    ];
+    for (const [mode, label] of organizeOptions) {
+      const option = el(doc, "option");
+      option.value = mode;
+      option.textContent = label;
+      organizeSelect.append(option);
+    }
+    organizeSelect.value = organizeChoice;
+    bind(organizeSelect, "change", () => {
+      const next = organizeSelect.value;
+      organizeMode = next === "status-detailed" || next === "rounds" ? next : "status";
+      organizeSelect.dataset.organizeMode = organizeMode;
+      render();
+    });
+    pillsRow.append(organizeSelect);
     bodyRoot.append(pillsRow);
 
     // 3. Hero KPI Card + 24h Horizontal Concurrency Track Bar
@@ -465,19 +635,22 @@ export function mountAgentDeckSurface(
     durLabel.textContent = messages.t("agentDeck", "kpi.collabDuration");
     const durVal = el(doc, "strong", "spiral-day-deck__kpi-value");
     durVal.textContent = formatDurationCompact(snap.dayMetrics.dedupActiveMinutes);
-    const durDelta = el(doc, "span", "spiral-day-deck__kpi-sub");
+    const durDelta = el(doc, "span", "spiral-day-deck__kpi-sub spiral-day-deck__kpi-delta");
     if (snap.dayMetrics.sevenDayDeltaPercent !== null) {
       const sign = snap.dayMetrics.sevenDayDeltaPercent >= 0 ? "+" : "-";
-      const deltaText = messages.t("agentDeck", "kpi.sevenDayDelta", {
-        sign,
-        percent: Math.abs(snap.dayMetrics.sevenDayDeltaPercent),
-      });
+      const deltaText = text.sevenDayAverage(sign, Math.abs(snap.dayMetrics.sevenDayDeltaPercent));
       durDelta.textContent = deltaText;
       durDelta.title = deltaText;
+      durDelta.dataset.tone = snap.dayMetrics.sevenDayDeltaPercent > 0
+        ? "up"
+        : snap.dayMetrics.sevenDayDeltaPercent < 0
+          ? "down"
+          : "flat";
     } else {
       const baselineText = messages.t("agentDeck", "kpi.sevenDayBaselineNone");
       durDelta.textContent = baselineText;
       durDelta.title = baselineText;
+      durDelta.dataset.tone = "flat";
     }
     durCard.append(durLabel, durVal, durDelta);
 
@@ -489,9 +662,10 @@ export function mountAgentDeckSurface(
       ? formatMetricTokens(snap.dayMetrics.totalTokens)
       : messages.t("agentDeck", "kpi.tokensUnavailable");
     const tokCyl = el(doc, "span", "spiral-day-deck__kpi-sub");
-    tokCyl.textContent = snap.dayMetrics.tokenCylinders > 0
-      ? "🟣".repeat(Math.min(5, snap.dayMetrics.tokenCylinders))
-      : "—";
+    const cylinders = snap.dayMetrics.tokenCylinders > 0
+      ? ` · ${"🟣".repeat(Math.min(5, snap.dayMetrics.tokenCylinders))}`
+      : "";
+    tokCyl.textContent = `${text.calls(snap.dayMetrics.totalCalls)}${cylinders}`;
     tokCard.append(tokLabel, tokVal, tokCyl);
 
     const sesCard = el(doc, "div", "spiral-day-deck__kpi-card");
@@ -499,7 +673,9 @@ export function mountAgentDeckSurface(
     sesLabel.textContent = messages.t("agentDeck", "kpi.sessions");
     const sesVal = el(doc, "strong", "spiral-day-deck__kpi-value");
     sesVal.textContent = String(snap.dayMetrics.sessionCount);
-    sesCard.append(sesLabel, sesVal);
+    const sesSub = el(doc, "span", "spiral-day-deck__kpi-sub");
+    sesSub.textContent = text.prompts(snap.dayMetrics.totalPrompts);
+    sesCard.append(sesLabel, sesVal, sesSub);
 
     kpiGrid.append(durCard, tokCard, sesCard);
     hero.append(kpiGrid);
@@ -527,6 +703,30 @@ export function mountAgentDeckSurface(
     hero.append(trackWrap);
     bodyRoot.append(hero);
 
+    // 3a. Multi-Agent Horizontal Swimlane Timeline (Scene 11) — pure DOM/SVG, zero deps
+    const cutoffConfig = resolveDayCutoffConfig(settings.schedulePreset, {
+      startHour: settings.customStartHour,
+      endHour: settings.customEndHour,
+      cutoffHour: settings.dayCutoffHour,
+    });
+    const swimlaneNow = extendedNowMinutes(snap.lastScanEpochMs, cutoffConfig.cutoffHour);
+    const swimlaneTracks = providerFilter === null
+      ? snap.swimlaneTracks
+      : snap.swimlaneTracks.filter((track) => track.provider === providerFilter);
+    const swimlane = renderSwimlaneTimeline(doc, {
+      tracks: swimlaneTracks,
+      locale: messages.locale,
+      rangeStartMinutes: cutoffConfig.cutoffHour * 60,
+      rangeEndMinutes: 24 * 60 + cutoffConfig.cutoffHour * 60,
+      ...(swimlaneNow === undefined ? {} : { nowMinutes: swimlaneNow }),
+      onSelectSession: (sessionId) => {
+        const target = snap.allSessions.find((session) => session.sessionId === sessionId);
+        if (target) void options.onSelectSession?.(target);
+      },
+    });
+    renderCleanups.push(swimlane.destroy);
+    bodyRoot.append(swimlane.element);
+
     // 3b. Sidebar Reply Inbox (`NEEDOK?` waiting items with quick-choice pills & `[原文]` jump)
     const pendingReplies = options.getPendingReplies
       ? options.getPendingReplies()
@@ -541,7 +741,11 @@ export function mountAgentDeckSurface(
     if (replyInboxEl) bodyRoot.append(replyInboxEl);
 
     // 4. Active Sessions Header + 3 View Tabs (`按项目` | `按状态` | `列表`)
-    const filteredSessions = options.runtime.searchSessions(searchQuery, recentWindow);
+    const filteredSessions = options.runtime
+      .searchSessions(searchQuery, recentWindow)
+      .filter((session) =>
+        (providerFilter === null || session.provider === providerFilter)
+        && matchesStatusFilter(session.status, statusFilter));
     const activeSessions = filteredSessions.filter(
       (s) => s.status === "running" || s.status === "waiting-reply" || s.status === "unclaimed" || s.status === "error",
     );
@@ -644,7 +848,7 @@ export function mountAgentDeckSurface(
         const group = el(doc, "div", "spiral-day-deck__status-group");
         group.dataset.statusGroup = status;
         const header = el(doc, "div", "spiral-day-deck__group-label");
-        header.textContent = `${messages.t("agentDeck", statusLabelKey(status) as "status.running")} (${list.length})`;
+        header.textContent = `${statusLabel(messages, text, status)} (${list.length})`;
         const ul = el(doc, "ul", "spiral-day-deck__session-list");
         for (const item of buildSessionTree(list)) ul.append(renderSessionRow(item.session, item.depth));
         group.append(header, ul);
@@ -734,7 +938,20 @@ export function mountAgentDeckSurface(
       justOpenedAcpForm = showAcpForm;
       render();
     });
-    matrixHeader.append(matrixTitle, addAcpBtn);
+    const manageBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+    manageBtn.type = "button";
+    manageBtn.dataset.deckAction = "manage-agents";
+    manageBtn.textContent = text.manage;
+    bind(manageBtn, "click", () => {
+      if (options.onOpenSettings) {
+        void options.onOpenSettings();
+        return;
+      }
+      showAcpForm = true;
+      justOpenedAcpForm = true;
+      render();
+    });
+    matrixHeader.append(matrixTitle, addAcpBtn, manageBtn);
     matrixSection.append(matrixHeader);
 
     const matrixHint = el(doc, "p", "spiral-day-deck__hint");
@@ -882,8 +1099,12 @@ export function mountAgentDeckSurface(
       card.dataset.installed = String(entry.installed);
       const isPrimary = primarySet.has(entry.catalog.id);
       card.dataset.primary = String(isPrimary);
+      const cardMeta = providerVisualMeta(entry.catalog.id);
 
       const head = el(doc, "div", "spiral-day-deck__agent-card-head");
+      const cardDot = el(doc, "span", "spiral-day-deck__provider-dot");
+      cardDot.style.backgroundColor = `var(${cardMeta.colorVar}, ${cardMeta.fallbackColor})`;
+      cardDot.setAttribute("aria-hidden", "true");
       const name = el(doc, "span", "spiral-day-deck__agent-card-name");
       name.textContent = entry.catalog.displayName;
       const starBtn = el(doc, "button", "spiral-day-deck__star-btn");
@@ -893,7 +1114,7 @@ export function mountAgentDeckSurface(
       starBtn.setAttribute("aria-pressed", String(isPrimary));
       starBtn.setAttribute("aria-label", messages.t("agentDeck", "matrix.starPrimary"));
       bind(starBtn, "click", () => void options.onTogglePrimaryAgent?.(entry.catalog.id));
-      head.append(name, starBtn);
+      head.append(cardDot, name, starBtn);
 
       const stats = metricsByProvider.get(entry.catalog.id);
       const body = el(doc, "div", "spiral-day-deck__agent-card-stats");
@@ -907,19 +1128,96 @@ export function mountAgentDeckSurface(
             : "—",
         ];
         if (stats && stats.runningCount > 0) parts.push(`● ${stats.runningCount}`);
+        if (stats && stats.waitingCount > 0) parts.push(`◐ ${stats.waitingCount}`);
         body.textContent = parts.join(" · ");
       }
-      card.append(head, body);
+
+      // Inline 14-day mini sparkline (pure DOM bars, no dependencies)
+      const sparkline = el(doc, "div", "spiral-day-deck__sparkline");
+      sparkline.dataset.provider = entry.catalog.id;
+      sparkline.setAttribute("aria-hidden", "true");
+      const sparkValues = snap.fourteenDayHistory.map((day) =>
+        day.byProvider.find((entryDay) => entryDay.provider === entry.catalog.id)?.activeMinutes ?? 0);
+      const sparkMax = Math.max(1, ...sparkValues);
+      for (const minutes of sparkValues) {
+        const bar = el(doc, "span", "spiral-day-deck__spark-bar");
+        bar.dataset.minutes = String(minutes);
+        bar.style.height = `${Math.max(minutes > 0 ? 12 : 4, Math.round((minutes / sparkMax) * 100))}%`;
+        bar.style.backgroundColor = `var(${cardMeta.colorVar}, ${cardMeta.fallbackColor})`;
+        sparkline.append(bar);
+      }
+
+      const actions = el(doc, "div", "spiral-day-deck__agent-actions");
+      const trackBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+      trackBtn.type = "button";
+      trackBtn.dataset.agentAction = "track";
+      trackBtn.dataset.active = String(isPrimary);
+      trackBtn.textContent = isPrimary ? text.tracking : text.track;
+      bind(trackBtn, "click", () => void options.onTogglePrimaryAgent?.(entry.catalog.id));
+      const scanBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+      scanBtn.type = "button";
+      scanBtn.dataset.agentAction = "scan";
+      scanBtn.textContent = text.scan;
+      bind(scanBtn, "click", () => void options.runtime.scanNow());
+      const openBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+      openBtn.type = "button";
+      openBtn.dataset.agentAction = "open";
+      openBtn.textContent = text.open;
+      const agentWorkspace = snap.allSessions.find(
+        (session) => session.provider === entry.catalog.id && session.workspacePath,
+      )?.workspacePath;
+      if (agentWorkspace && options.onOpenWorkspaceFolder) {
+        bind(openBtn, "click", () => void options.onOpenWorkspaceFolder?.(agentWorkspace));
+      } else {
+        openBtn.disabled = true;
+      }
+      actions.append(trackBtn, scanBtn, openBtn);
+
+      card.append(head, body, sparkline, actions);
+
       if (options.onTaskDroppedOnAgent) {
+        const defaultCwd = agentWorkspace ?? "~";
+        const overlay = el(doc, "div", "spiral-day-deck__drop-overlay");
+        overlay.textContent = text.delegateTo(entry.catalog.displayName, defaultCwd);
+        overlay.setAttribute("aria-hidden", "true");
+        card.append(overlay);
+
+        // Scene 03: per-card enter/leave depth counter so moving across child elements never
+        // flickers the drop highlight, and dragover only accepts the Spiral task MIME.
+        let dragDepth = 0;
+        let successTimer: ReturnType<typeof setTimeout> | undefined;
+        const acceptsTaskDrag = (event: Event): boolean => {
+          const dataTransfer = (event as unknown as {
+            readonly dataTransfer?: { readonly types?: unknown };
+          }).dataTransfer;
+          const types = dataTransfer?.types;
+          if (!types) return false;
+          if (Array.isArray(types)) return types.includes(SPIRAL_TASK_DRAG_MIME);
+          const typed = types as { includes?: (value: string) => boolean; contains?: (value: string) => boolean };
+          if (typeof typed.includes === "function") return typed.includes(SPIRAL_TASK_DRAG_MIME);
+          if (typeof typed.contains === "function") return typed.contains(SPIRAL_TASK_DRAG_MIME);
+          return false;
+        };
+        bind(card, "dragenter", (event) => {
+          if (!acceptsTaskDrag(event)) return;
+          event.preventDefault();
+          dragDepth += 1;
+          card.dataset.dropHover = "true";
+        });
         bind(card, "dragover", (event) => {
+          if (!acceptsTaskDrag(event)) return;
           event.preventDefault();
           card.dataset.dropHover = "true";
         });
         bind(card, "dragleave", () => {
-          delete card.dataset.dropHover;
+          // Leave events may arrive without `dataTransfer.types` in some browsers; always unwind
+          // the per-card depth so the highlight can never stick.
+          dragDepth = Math.max(0, dragDepth - 1);
+          if (dragDepth === 0) delete card.dataset.dropHover;
         });
         bind(card, "drop", (event) => {
           event.preventDefault();
+          dragDepth = 0;
           delete card.dataset.dropHover;
           const dragEvt = event as unknown as { dataTransfer?: DataTransfer; shiftKey?: boolean };
           const raw = dragEvt.dataTransfer?.getData(SPIRAL_TASK_DRAG_MIME);
@@ -927,6 +1225,14 @@ export function mountAgentDeckSurface(
           const payload = decodeTaskDragPayload(raw);
           if (!payload) return;
           void options.onTaskDroppedOnAgent?.(payload, entry.catalog.id, Boolean(dragEvt.shiftKey));
+          if (successTimer !== undefined) clearTimeout(successTimer);
+          card.dataset.dropSuccess = "true";
+          successTimer = setTimeout(() => {
+            delete card.dataset.dropSuccess;
+          }, 720);
+          renderCleanups.push(() => {
+            if (successTimer !== undefined) clearTimeout(successTimer);
+          });
         });
       }
       matrixGrid.append(card);
@@ -1006,6 +1312,24 @@ export function mountAgentDeckSurface(
     passiveSection.append(historyWrap);
     bodyRoot.append(passiveSection);
 
+    // 8. Bottom 14-Day Stacked Bar Chart + Agent/Status Filter Pills (`Scene 11`)
+    const todayProviderIds = snap.dayMetrics.providers
+      .filter((provider) => provider.dedupActiveMinutes > 0 || provider.sessionCount > 0)
+      .map((provider) => provider.provider);
+    const historyChart = renderHistoryChart(doc, {
+      history: snap.fourteenDayHistory,
+      locale: messages.locale,
+      ...(todayProviderIds.length > 0 ? { activeProviders: todayProviderIds } : {}),
+      filter: { provider: providerFilter, status: statusFilter },
+      onFilterChange: (next) => {
+        providerFilter = next.provider;
+        statusFilter = next.status;
+        render();
+      },
+    });
+    renderCleanups.push(historyChart.destroy);
+    bodyRoot.append(historyChart.element);
+
     // Restore focus & caret selection inside dynamic Reply Inbox / Custom ACP fields
     if (savedFocus) {
       const selector =
@@ -1040,14 +1364,54 @@ export function mountAgentDeckSurface(
     setLocale(locale: string) {
       if (!destroyed) messages.setLocale(locale);
     },
-    focusSession(sessionId: string) {
-      if (destroyed) return;
+    /**
+     * Scrolls the matching session card into view with a short accent pulse. Clears search and
+     * provider/status filters when they would hide the target (Wave 3 wires this to
+     * `obsidian://spiral-day?action=focus-session` and `agent-deck://` link clicks).
+     */
+    focusSession(sessionId: string): boolean {
+      if (destroyed) return false;
+      const session = options.runtime.snapshot.allSessions.find(
+        (candidate) => candidate.sessionId === sessionId,
+      );
+      if (!session) return false;
       highlightedSessionId = sessionId;
+      const rowSelector = `.spiral-day-deck__session-row[data-session-id="${sessionId.replaceAll('"', '\\"')}"]`;
+      const findRow = (): (HTMLElement & {
+        scrollIntoView?(opts?: { block?: string; behavior?: string }): void;
+      }) | null => {
+        if (typeof bodyRoot.querySelector !== "function") return null;
+        try {
+          return bodyRoot.querySelector(rowSelector) as
+            | (HTMLElement & { scrollIntoView?(opts?: { block?: string; behavior?: string }): void })
+            | null;
+        } catch {
+          return null;
+        }
+      };
       render();
-      const targetRow = bodyRoot.querySelector(
-        `.spiral-day-deck__session-row[data-session-id="${sessionId.replaceAll('"', '\\"')}"]`,
-      ) as (HTMLElement & { scrollIntoView?(opts?: { block?: string }): void }) | null;
-      targetRow?.scrollIntoView?.({ block: "nearest" });
+      let targetRow = findRow();
+      if (!targetRow && (searchQuery.length > 0 || providerFilter !== null || statusFilter !== "all")) {
+        searchQuery = "";
+        searchInput.value = "";
+        searchClearBtn.hidden = true;
+        providerFilter = null;
+        statusFilter = "all";
+        if (recentWindow < 120) recentWindow = 120;
+        render();
+        targetRow = findRow();
+      }
+      if (!targetRow) {
+        // Test doubles without `querySelector` still count as a successful focus by session id.
+        return typeof bodyRoot.querySelector !== "function";
+      }
+      targetRow.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      targetRow.dataset.focusPulse = "true";
+      if (focusPulseTimer !== undefined) clearTimeout(focusPulseTimer);
+      focusPulseTimer = setTimeout(() => {
+        delete targetRow.dataset.focusPulse;
+      }, 1_400);
+      return true;
     },
     rerender() {
       render();
@@ -1055,6 +1419,10 @@ export function mountAgentDeckSurface(
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      if (focusPulseTimer !== undefined) {
+        clearTimeout(focusPulseTimer);
+        focusPulseTimer = undefined;
+      }
       unsubscribeRuntime();
       unsubscribeLocale();
       clearRenderCleanups();
