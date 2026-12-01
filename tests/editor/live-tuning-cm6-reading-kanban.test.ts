@@ -12,11 +12,15 @@ import {
   createInlineWidgetsPostProcessor,
 } from "../../src/editor/inline-widgets.ts";
 import { createJournalDocField } from "../../src/editor/journal-doc-field.ts";
+import { sendReplyAndResume, type PendingReplyItem } from "../../src/agent-deck/dispatch/reply-router.ts";
+import { MemoryHostPort } from "../../src/agent-deck/host/memory-host.ts";
 import {
   createRecordViewsExtension,
   RecordViewStateStore,
   refreshRecordViewsEffect,
 } from "../../src/editor/record-views.ts";
+import { ManualReplyWatcher, type DetectedManualReply } from "../../src/editor/reply-watcher.ts";
+import { BlockWriteQueue, MemoryJournalTextPort } from "../../src/workspace/block-write-queue.ts";
 
 class MiniNode {
   readonly nodeType: number;
@@ -598,4 +602,105 @@ test("Part 3 & P2-3: In-place CM6 Fractal Kanban and zero-duplication Record Vie
   };
   assert.equal(readPillText(beforeAddState), "Board 3");
   assert.equal(readPillText(state), "Board 4");
+});
+
+test("Reply Inbox record-only writeback suppresses ManualReplyWatcher send-and-resume while manual editor typing still dispatches", async () => {
+  const path = "2026-12-01.md";
+  const initialMd = [
+    "- NEEDOK? Export PDF module @codex ^codex-export",
+    "  - 🔗 [Codex: Export PDF module](agent-deck://session/codex/sess-demo-02)",
+    "  - ❓ Default export format PDF or HTML? ^q-pdf",
+    "- NEEDOK? Choose cache backend @claude ^claude-cache",
+    "  - 🔗 [Claude: Choose cache backend](agent-deck://session/claude/sess-demo-03)",
+    "  - ❓ Use SQLite or JSON index? ^q-cache",
+  ].join("\n");
+
+  const textPort = new MemoryJournalTextPort({ [path]: initialMd });
+  const queue = new BlockWriteQueue();
+  const host = new MemoryHostPort({ homedir: "/home/tester", platform: "darwin" });
+  const spawnedCommands: string[] = [];
+  host.setSpawnHandler((cmd) => {
+    spawnedCommands.push(cmd);
+    return { ok: true, exitCode: 0, stdout: "resumed", stderr: "", timedOut: false };
+  });
+
+  const watcherEvents: DetectedManualReply[] = [];
+  const watcher = new ManualReplyWatcher({
+    debounceMs: 0,
+    onNewManualReply: (reply) => {
+      watcherEvents.push(reply);
+    },
+  });
+  watcher.seedDocument(path, initialMd);
+
+  // 1. User clicks "Record Answer" (`record-only`) in Reply Inbox for ^codex-export
+  const inboxItem: PendingReplyItem = {
+    id: "reply-1",
+    sessionId: "sess-demo-02",
+    provider: "codex",
+    title: "Export PDF module",
+    question: "Default export format PDF or HTML?",
+    quickOptions: ["PDF", "HTML"],
+    sourcePath: path,
+    lineNumber: 0,
+    blockId: "codex-export",
+    questionLineNumber: 2,
+  };
+  const suppressedKeys = watcher.markQuestionHandled(inboxItem);
+  assert.ok(suppressedKeys.length >= 1);
+
+  const outcome = await sendReplyAndResume(
+    { host, queue, textPort },
+    inboxItem,
+    "PDF",
+    "record-only",
+  );
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.wroteJournal, true);
+  assert.equal(outcome.resumedAgent, false);
+  assert.equal(spawnedCommands.length, 0, "record-only must NEVER spawn local CLI");
+
+  // Simulate Obsidian firing `editor-change` right after programmatic vault.modify
+  const afterRecordMd = (await textPort.read(path)) ?? "";
+  assert.match(afterRecordMd, /✍️ 答: PDF/);
+  await watcher.onDocumentChanged(path, afterRecordMd, 0);
+  watcher.seedDocument(path, afterRecordMd);
+  await watcher.flushPending(path);
+  assert.equal(
+    watcherEvents.length,
+    0,
+    "Programmatic Reply Inbox record-only write MUST NOT trigger ManualReplyWatcher send-and-resume",
+  );
+
+  // 2. Manual user editing directly in Markdown editor on the second question STILL triggers watcher once
+  const manualTypedMd = afterRecordMd.replace(
+    "  - ❓ Use SQLite or JSON index? ^q-cache",
+    "  - ❓ Use SQLite or JSON index? ^q-cache\n  - ✍️ 答: SQLite",
+  );
+  await watcher.onDocumentChanged(path, manualTypedMd, 0);
+  assert.equal(watcherEvents.length, 1);
+  assert.equal(watcherEvents[0]?.parentBlockId, "claude-cache");
+  assert.equal(watcherEvents[0]?.answer, "SQLite");
+
+  // 3. Rollback helper unmarkQuestionKeys re-enables detection when a programmatic write fails
+  const failedItem: PendingReplyItem = {
+    id: "reply-fail",
+    sessionId: "sess-demo-04",
+    provider: "claude",
+    title: "Another task",
+    question: "Retry question?",
+    quickOptions: [],
+    sourcePath: path,
+    lineNumber: 10,
+    blockId: "blk-retry",
+  };
+  const rollbackKeys = watcher.markQuestionHandled(failedItem);
+  assert.ok(rollbackKeys.length >= 1);
+  watcher.unmarkQuestionKeys(rollbackKeys);
+  const retryMd = `${manualTypedMd}\n- NEEDOK? Another task @claude ^blk-retry\n  - ❓ Retry question?\n  - ✍️ 答: Yes`;
+  await watcher.onDocumentChanged(path, retryMd, 0);
+  assert.equal(watcherEvents.length, 2);
+  assert.equal(watcherEvents[1]?.answer, "Yes");
+
+  watcher.dispose();
 });

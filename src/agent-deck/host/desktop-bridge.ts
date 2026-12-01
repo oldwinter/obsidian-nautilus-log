@@ -103,6 +103,69 @@ function normalizeExtensions(extensions?: readonly string[]): ReadonlySet<string
  * Desktop-only Node bridge strictly scoped by ADR `docs/decisions/agent-deck-desktop-host-boundary.md`.
  * Performs ZERO disk, SQLite, or process I/O at import or construction time.
  */
+const POSIX_EXTRA_PATH_SEGMENTS = [
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+] as const;
+
+const POSIX_HOME_RELATIVE_BIN_SEGMENTS = [
+  ".local/bin",
+  ".local/share/mise/shims",
+  ".volta/bin",
+  ".npm-global/bin",
+  ".cargo/bin",
+] as const;
+
+/**
+ * Augments POSIX `PATH` with common user/Homebrew tool directories (appending only entries
+ * not already present so existing `PATH` precedence is strictly preserved).
+ * Needed when Obsidian Desktop is launched from macOS Finder with a minimal `/usr/bin:/bin` PATH.
+ */
+export function augmentPosixPath(
+  existingPath: string | undefined,
+  homeDir: string,
+  platform: HostPlatform = detectPlatform(),
+): string {
+  if (platform === "win32") return existingPath ?? "";
+  const rawSegments = (existingPath ?? "")
+    .split(":")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const seen = new Set(rawSegments);
+  const cleanHome = homeDir.replace(/\/+$/, "");
+  const extras = [
+    ...POSIX_EXTRA_PATH_SEGMENTS,
+    ...(cleanHome ? POSIX_HOME_RELATIVE_BIN_SEGMENTS.map((rel) => `${cleanHome}/${rel}`) : []),
+  ];
+  for (const dir of extras) {
+    if (!seen.has(dir)) {
+      seen.add(dir);
+      rawSegments.push(dir);
+    }
+  }
+  return rawSegments.join(":");
+}
+
+export function formatSpawnErrorMessage(command: string, errorCode?: string, fallback?: string): string {
+  if (errorCode === "ENOENT") {
+    return `Command not found in PATH: ${command}`;
+  }
+  return fallback ?? errorCode ?? "spawn-error";
+}
+
+function buildSpawnEnv(
+  baseEnv: Readonly<Record<string, string | undefined>>,
+  overrideEnv: Readonly<Record<string, string>> | undefined,
+  homeDir: string,
+  platform: HostPlatform,
+): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...baseEnv, ...(overrideEnv ?? {}) };
+  if (platform !== "win32") {
+    merged.PATH = augmentPosixPath(merged.PATH, homeDir, platform);
+  }
+  return merged;
+}
+
 export function createDesktopHostPort(): LocalHostPort {
   const platform = detectPlatform();
 
@@ -433,23 +496,32 @@ export function createDesktopHostPort(): LocalHostPort {
 
         let child: ReturnType<typeof spawn>;
         try {
+          const spawnEnv = buildSpawnEnv(
+            typeof process !== "undefined" ? process.env : {},
+            options.env,
+            os.homedir(),
+            platform,
+          );
           child = spawn(command, [...args], {
             shell: false,
             ...(options.cwd ? { cwd: options.cwd } : {}),
-            ...(options.env
-              ? { env: { ...(typeof process !== "undefined" ? process.env : {}), ...options.env } }
-              : {}),
+            env: spawnEnv,
             stdio: ["ignore", "pipe", "pipe"],
           });
         } catch (error) {
+          const errCode = (error as NodeJS.ErrnoException | undefined)?.code;
           resolve(
             Object.freeze({
               ok: false,
               exitCode: null,
               stdout: "",
-              stderr: error instanceof Error ? error.message : String(error),
+              stderr: formatSpawnErrorMessage(
+                command,
+                errCode,
+                error instanceof Error ? error.message : String(error),
+              ),
               timedOut: false,
-              errorCode: "spawn-failed",
+              errorCode: errCode ?? "spawn-failed",
             }),
           );
           return;
@@ -494,18 +566,19 @@ export function createDesktopHostPort(): LocalHostPort {
           finish(null, "aborted");
         };
 
-        const finish = (exitCode: number | null, errorCode?: string): void => {
+        const finish = (exitCode: number | null, errorCode?: string, stderrFallback?: string): void => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           if (childExited) clearSigkillTimer();
           signal?.removeEventListener("abort", onAbort);
+          const rawStderr = Buffer.concat(stderrChunks).toString("utf8");
           resolve(
             Object.freeze({
               ok: !timedOut && !aborted && errorCode === undefined && exitCode === 0,
               exitCode,
               stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-              stderr: Buffer.concat(stderrChunks).toString("utf8"),
+              stderr: rawStderr || stderrFallback || "",
               timedOut,
               ...(aborted ? { aborted: true } : {}),
               ...(truncated ? { truncated: true } : {}),
@@ -552,7 +625,8 @@ export function createDesktopHostPort(): LocalHostPort {
         child.on("error", (err: NodeJS.ErrnoException) => {
           childExited = true;
           clearSigkillTimer();
-          finish(null, err.code ?? "spawn-error");
+          const code = err.code ?? "spawn-error";
+          finish(null, code, formatSpawnErrorMessage(command, err.code, err.message));
         });
 
         child.on("exit", () => {

@@ -19,7 +19,11 @@ import {
   hermesCollector,
   opencodeCollector,
 } from "../../../src/agent-deck/collectors/providers/oss-providers.ts";
-import { createDesktopHostPort } from "../../../src/agent-deck/host/desktop-bridge.ts";
+import {
+  augmentPosixPath,
+  createDesktopHostPort,
+  formatSpawnErrorMessage,
+} from "../../../src/agent-deck/host/desktop-bridge.ts";
 import { MemoryHostPort } from "../../../src/agent-deck/host/memory-host.ts";
 import { AgentDeckRuntime } from "../../../src/agent-deck/runtime/agent-deck-runtime.ts";
 import { deduplicateCollectedSessions } from "../../../src/core/dedup.ts";
@@ -548,4 +552,36 @@ test("P1-3, P1-4, P2-1 & P2-6: idle days stay empty, capped multi-day sessions a
   const gbIso = await grokBotCollector.scan(host, { nowEpochMs: now });
   assert.equal(gbIso.sessions.length, 1);
   assert.equal(gbIso.sessions[0]?.activeMinutes, 14);
+});
+
+test("DesktopHostPort augments POSIX GUI PATH without reordering/duplicating existing entries and formats ENOENT cleanly", async () => {
+  const augmented = augmentPosixPath("/usr/bin:/bin:/usr/local/bin", "/home/tester", "darwin");
+  const parts = augmented.split(":");
+  // Existing PATH precedence preserved verbatim at the front
+  assert.deepEqual(parts.slice(0, 3), ["/usr/bin", "/bin", "/usr/local/bin"]);
+  // Missing standard user/Homebrew dirs appended once each
+  assert.equal(parts.filter((p) => p === "/usr/local/bin").length, 1);
+  assert.ok(parts.includes("/opt/homebrew/bin"));
+  assert.ok(parts.includes("/home/tester/.local/bin"));
+  assert.ok(parts.includes("/home/tester/.local/share/mise/shims"));
+  assert.ok(parts.includes("/home/tester/.volta/bin"));
+  assert.ok(parts.includes("/home/tester/.npm-global/bin"));
+  assert.ok(parts.includes("/home/tester/.cargo/bin"));
+
+  // Windows PATH is untouched
+  assert.equal(
+    augmentPosixPath("C:\\Windows\\System32", "C:\\Users\\tester", "win32"),
+    "C:\\Windows\\System32",
+  );
+
+  // Readable ENOENT error formatting
+  assert.equal(formatSpawnErrorMessage("codex", "ENOENT"), "Command not found in PATH: codex");
+
+  const desktopHost = createDesktopHostPort();
+  const missing = await desktopHost.spawnLocal("spiral-day-nonexistent-cli-bin-xyz", [], {
+    timeoutMs: 3_000,
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.errorCode, "ENOENT");
+  assert.equal(missing.stderr, "Command not found in PATH: spiral-day-nonexistent-cli-bin-xyz");
 });

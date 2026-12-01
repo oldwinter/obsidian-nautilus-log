@@ -26,6 +26,21 @@ function walkTasks(
   }
 }
 
+export function buildManualReplyQuestionKey(
+  path: string,
+  taskAnchor: string | number,
+  question: string,
+): string {
+  return `${path}::${taskAnchor}::${question.trim()}`;
+}
+
+export interface HandledQuestionTarget {
+  readonly sourcePath?: string;
+  readonly blockId?: string;
+  readonly lineNumber?: number;
+  readonly question: string;
+}
+
 /**
  * Pure scanner detecting `❓` questions paired with subsequent manual `✍️ 答:` / `✍️ Answer:` lines.
  * Keys each reply by `(path, taskAnchor, question)` so incremental typing never produces duplicate keys.
@@ -56,7 +71,7 @@ export function detectManualRepliesInMarkdown(
       if (!latestAnswer) continue;
 
       const cleanAnswer = latestAnswer.answer.trim();
-      const key = `${path}::${task.blockId ?? task.lineNumber}::${q.question}`;
+      const key = buildManualReplyQuestionKey(path, task.blockId ?? task.lineNumber, q.question);
       detected.push(
         Object.freeze({
           key,
@@ -112,7 +127,42 @@ export class ManualReplyWatcher {
     if (this.#disposed) return;
     this.#seededPaths.add(path);
     for (const item of detectManualRepliesInMarkdown(path, markdown)) {
+      this.#clearTimer(item.key);
+      this.#pendingByKey.delete(item.key);
       this.#seenQuestionKeys.add(item.key);
+    }
+  }
+
+  /**
+   * Marks a question as already handled by a programmatic Reply Inbox submission
+   * (`record-only` or `send-and-resume`) so the resulting vault write never re-triggers
+   * manual-reply dispatch. Returns the newly added keys so callers can roll back on write failure.
+   */
+  markQuestionHandled(target: HandledQuestionTarget): readonly string[] {
+    if (this.#disposed || !target.sourcePath) return Object.freeze([]);
+    const candidateKeys: string[] = [];
+    if (target.blockId) {
+      candidateKeys.push(buildManualReplyQuestionKey(target.sourcePath, target.blockId, target.question));
+    }
+    if (target.lineNumber !== undefined) {
+      candidateKeys.push(buildManualReplyQuestionKey(target.sourcePath, target.lineNumber, target.question));
+    }
+    const newlyAdded: string[] = [];
+    for (const key of candidateKeys) {
+      this.#clearTimer(key);
+      this.#pendingByKey.delete(key);
+      if (!this.#seenQuestionKeys.has(key)) {
+        this.#seenQuestionKeys.add(key);
+        newlyAdded.push(key);
+      }
+    }
+    return Object.freeze(newlyAdded);
+  }
+
+  unmarkQuestionKeys(keys: readonly string[]): void {
+    if (this.#disposed) return;
+    for (const key of keys) {
+      this.#seenQuestionKeys.delete(key);
     }
   }
 

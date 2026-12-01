@@ -2890,6 +2890,9 @@ export default class SpiralDayPlugin extends Plugin {
     mode: ReplyActionMode,
   ): Promise<void> {
     if (!this.#hostPort || !this.#v2Queue || !this.#v2TextPort) return;
+    // Mark the question handled BEFORE committing the programmatic journal write so
+    // `editor-change` never re-fires `send-and-resume` for `record-only` or double-dispatches.
+    const suppressedKeys = this.#replyWatcher?.markQuestionHandled(item) ?? [];
     const outcome = await sendReplyAndResume(
       {
         host: this.#hostPort,
@@ -2904,6 +2907,14 @@ export default class SpiralDayPlugin extends Plugin {
       answerText,
       mode,
     );
+    if (outcome.wroteJournal && item.sourcePath) {
+      const updated = await this.#v2TextPort.read(item.sourcePath).catch(() => undefined);
+      if (updated !== undefined) {
+        this.#replyWatcher?.seedDocument(item.sourcePath, updated);
+      }
+    } else if (!outcome.ok && suppressedKeys.length > 0) {
+      this.#replyWatcher?.unmarkQuestionKeys(suppressedKeys);
+    }
     if (!outcome.ok && outcome.error) {
       new Notice(outcome.error, 5_000);
     }
