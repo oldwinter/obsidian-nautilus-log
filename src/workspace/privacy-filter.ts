@@ -22,12 +22,24 @@ export interface PrivacyFilterResult {
   readonly skippedPaths: readonly string[];
 }
 
-const PRIVATE_FRONTMATTER_RE = /^[ \t]*private[ \t]*:[ \t]*true(?=[ \t]*(?:#.*)?$)/im;
+const PRIVATE_FRONTMATTER_RE =
+  /^[ \t]*private[ \t]*:[ \t]*(?:true|"true"|'true')(?=[ \t]*(?:#.*)?$)/im;
+const PRIVATE_PATH_SEGMENT_RE = /(?:^|\/)private\//i;
 const PRIVATE_TAG_VALUE_RE = /^#?private(?:\/.+)?$/i;
 const PRIVATE_TAG_RE = /(?:^|[\s,(（])#private(?:\/[^\s,.)），。；;]+)?(?=$|[\s,.)），。；;])/i;
 const PRIVATE_BLOCK_MARKER_RE = /<!--\s*(?:private|spiral-day:private|encrypted)\s*-->|%%[ \t]*private[ \t]*%%/i;
 const AI_CHILD_MARKER_RE =
-  /^[ \t]*[-+*][ \t]+(?:🔗|❓|✍️|⬆️|🤖|⏱|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,2}[ \t])/;
+  /^[ \t]*[-+*][ \t]+(?:🔗|❓|✍️|⬆️|🤖|⏱|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t])/;
+
+export function isPrivateLine(line: string): boolean {
+  if (PRIVATE_BLOCK_MARKER_RE.test(line)) return true;
+  const withoutInlineCode = line.replace(/`[^`]*`/g, " ");
+  return PRIVATE_TAG_RE.test(withoutInlineCode);
+}
+
+export function isAiChildMarkerLine(line: string): boolean {
+  return AI_CHILD_MARKER_RE.test(line);
+}
 
 function extractFrontmatter(content: string): { readonly frontmatter: string; readonly bodyStartLine: number } {
   const lines = content.split(/\r?\n/);
@@ -64,7 +76,7 @@ function hasPrivateFrontmatterTag(frontmatter: string): boolean {
   for (const line of lines) {
     const trimmed = line.trim();
     if (!inTagsList) {
-      const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+      const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
       if (inlineMatch) {
         const rest = (inlineMatch[1] ?? "").trim();
         if (rest === "" || rest.startsWith("#")) {
@@ -84,7 +96,7 @@ function hasPrivateFrontmatterTag(frontmatter: string): boolean {
       if (PRIVATE_TAG_VALUE_RE.test(item)) return true;
     } else if (trimmed.length > 0 && !trimmed.startsWith("#")) {
       inTagsList = false;
-      const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+      const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
       if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return true;
     }
   }
@@ -121,6 +133,36 @@ function isLineInRanges(lineIndex: number, ranges: readonly Readonly<[number, nu
 }
 
 /**
+ * Checks whether a note is marked private at the note level (path segment, exclude glob,
+ * YAML frontmatter `private: true`/`tags: [private]`, or a non-list body line containing
+ * `#private` / a private block marker). Used when inspecting the active Daily Note itself
+ * so a single `#private` bullet on an unrelated task does not suppress public tasks while
+ * still allowing per-task/per-child `#private` filtering.
+ */
+export function isNoteLevelPrivate(
+  notePath: string,
+  content: string,
+  excludeGlobs: readonly string[] = [],
+): boolean {
+  const normalizedPath = notePath.replaceAll("\\", "/").replace(/^\/+/, "");
+  if (PRIVATE_PATH_SEGMENT_RE.test(normalizedPath)) return true;
+  if (matchesAnyGlob(notePath, excludeGlobs)) return true;
+  const { frontmatter, bodyStartLine } = extractFrontmatter(content);
+  if (hasPrivateFrontmatterTag(frontmatter)) return true;
+
+  const lines = content.split(/\r?\n/);
+  const closedFences = findClosedFenceLineRanges(lines, bodyStartLine);
+  for (let i = bodyStartLine; i < lines.length; i += 1) {
+    if (isLineInRanges(i, closedFences)) continue;
+    const line = lines[i]!;
+    // List bullets are evaluated at task/subtree scope by the caller
+    if (/^[ \t]*[-+*][ \t]+/.test(line)) continue;
+    if (isPrivateLine(line)) return true;
+  }
+  return false;
+}
+
+/**
  * Checks whether a Markdown note must be excluded by the hard privacy gate.
  */
 export function isPrivateNote(
@@ -128,6 +170,8 @@ export function isPrivateNote(
   content: string,
   excludeGlobs: readonly string[] = [],
 ): boolean {
+  const normalizedPath = notePath.replaceAll("\\", "/").replace(/^\/+/, "");
+  if (PRIVATE_PATH_SEGMENT_RE.test(normalizedPath)) return true;
   if (matchesAnyGlob(notePath, excludeGlobs)) return true;
   const { frontmatter, bodyStartLine } = extractFrontmatter(content);
   if (hasPrivateFrontmatterTag(frontmatter)) return true;

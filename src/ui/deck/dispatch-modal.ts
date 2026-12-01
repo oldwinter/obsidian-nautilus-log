@@ -1,4 +1,5 @@
 import { Modal, type App } from "obsidian";
+import { isPlausibleWorkspaceDirPath } from "../../agent-deck/collectors/providers/provider-helpers";
 import type { ComposedDispatchContext } from "../../agent-deck/dispatch/context-composer";
 import type {
   AgentProviderId,
@@ -74,10 +75,19 @@ export function mountDispatchModalContent(
     namespaces: { kanban: kanbanNamespace },
   }) as unknown as KanbanMessages;
 
+  const safeRecentFolders = (options.recentFolders ?? []).filter((folder) =>
+    isPlausibleWorkspaceDirPath(folder),
+  );
   let destination: DispatchDestination = options.initialDestination ?? "background";
   let permissionMode: PermissionMode = options.initialPermissionMode ?? "plan";
-  let cwd = options.context.resolvedCwd ?? options.recentFolders?.[0] ?? "";
+  let cwd =
+    (isPlausibleWorkspaceDirPath(options.context.resolvedCwd)
+      ? options.context.resolvedCwd
+      : undefined)
+    ?? safeRecentFolders[0]
+    ?? "";
   let promptText = options.initialPrompt;
+  let submitting = false;
 
   container.replaceChildren();
   container.classList.add("spiral-day-dispatch-modal");
@@ -154,10 +164,10 @@ export function mountDispatchModalContent(
     cwd = folderInput.value.trim();
   });
   folderGroup.append(folderLabel, folderInput);
-  if (options.recentFolders && options.recentFolders.length > 0) {
+  if (safeRecentFolders.length > 0) {
     const chips = doc.createElement("div");
     chips.className = "spiral-day-dispatch-modal__folder-chips";
-    for (const recent of options.recentFolders.slice(0, 4)) {
+    for (const recent of safeRecentFolders.slice(0, 4)) {
       const chip = doc.createElement("button");
       chip.type = "button";
       chip.className = "spiral-day-dispatch-modal__chip";
@@ -235,19 +245,24 @@ export function mountDispatchModalContent(
   sendBtn.dataset.modalAction = "send";
   sendBtn.textContent = messages.t("kanban", "dispatch.send");
   sendBtn.addEventListener("click", () => {
-    void options.onConfirm(
-      Object.freeze({
-        provider: options.provider,
-        ...(options.model ? { model: options.model } : {}),
-        ...(options.effort ? { effort: options.effort } : {}),
-        destination,
-        permissionMode,
-        ...(cwd ? { cwd } : {}),
-        prompt: promptText,
-        promptModified: promptText !== options.initialPrompt,
-        ...(options.draftPath ? { draftPath: options.draftPath } : {}),
-      }),
-    );
+    if (submitting) return;
+    submitting = true;
+    sendBtn.disabled = true;
+    const payload = Object.freeze({
+      provider: options.provider,
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.effort ? { effort: options.effort } : {}),
+      destination,
+      permissionMode,
+      ...(cwd ? { cwd } : {}),
+      prompt: promptText,
+      promptModified: promptText !== options.initialPrompt,
+      ...(options.draftPath ? { draftPath: options.draftPath } : {}),
+    });
+    void Promise.resolve(options.onConfirm(payload)).catch(() => {
+      submitting = false;
+      sendBtn.disabled = false;
+    });
   });
 
   actions.append(cancelBtn, sendBtn);
@@ -278,9 +293,9 @@ export class DispatchModal extends Modal {
         this.#options.onCancel?.();
         this.close();
       },
-      onConfirm: async (payload) => {
-        await this.#options.onConfirm(payload);
+      onConfirm: (payload) => {
         this.close();
+        void Promise.resolve(this.#options.onConfirm(payload));
       },
     });
   }

@@ -238,29 +238,104 @@ export function insertMemoryBacklinkInMarkdown(
 }
 
 /**
+ * Patches managed YAML frontmatter keys (`title`, `type`, `state`, `date`, `project`, `source`,
+ * `fingerprint`) inside an existing memory note while preserving custom user frontmatter
+ * properties (`aliases`, `tags`, etc.), custom formatting, and existing line endings (`P2-1`).
+ */
+export function mergeMemoryNoteMarkdown(existing: string, entry: MemoryEntry): string {
+  const eol = detectLineEnding(existing);
+  const lines = existing.split(/\r?\n/);
+  if (lines[0]?.replace(/^\uFEFF/, "") !== "---") {
+    return renderMemoryNoteMarkdown(entry).replace(/\n/g, eol);
+  }
+  let fmEnd = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i] === "---" || lines[i] === "...") {
+      fmEnd = i;
+      break;
+    }
+  }
+  if (fmEnd < 0) {
+    return renderMemoryNoteMarkdown(entry).replace(/\n/g, eol);
+  }
+
+  const managedEntries: Array<readonly [string, string]> = [
+    ["title", escapeYamlScalar(entry.title)],
+    ["type", escapeYamlScalar(entry.type)],
+    ["state", escapeYamlScalar(entry.state)],
+    ["date", escapeYamlScalar(entry.date)],
+    ...(entry.project ? [["project", escapeYamlScalar(entry.project)] as const] : []),
+    ...(entry.sourceLink ? [["source", escapeYamlScalar(entry.sourceLink)] as const] : []),
+    ["fingerprint", escapeYamlScalar(entry.fingerprint)],
+  ];
+  const managedMap = new Map(managedEntries);
+  const seenManaged = new Set<string>();
+  const nextFmLines: string[] = [lines[0]!];
+
+  for (let i = 1; i < fmEnd; i += 1) {
+    const line = lines[i]!;
+    const match = /^([A-Za-z0-9_-]+)[ \t]*:(.*)$/.exec(line);
+    if (match?.[1]) {
+      const lower = match[1].toLowerCase();
+      if (managedMap.has(lower)) {
+        if (!seenManaged.has(lower)) {
+          nextFmLines.push(`${lower}: ${managedMap.get(lower)!}`);
+          seenManaged.add(lower);
+        }
+        // Skip any indented continuation lines of this managed key
+        while (i + 1 < fmEnd && /^[ \t]+/.test(lines[i + 1]!)) {
+          i += 1;
+        }
+        continue;
+      }
+    }
+    nextFmLines.push(line);
+  }
+
+  for (const [key, value] of managedEntries) {
+    if (!seenManaged.has(key)) {
+      nextFmLines.push(`${key}: ${value}`);
+    }
+  }
+  nextFmLines.push(lines[fmEnd]!);
+
+  const existingParsed = parseMemoryNoteMarkdown(entry.path, existing);
+  const bodyUnchanged =
+    existingParsed !== undefined && existingParsed.body.trim() === entry.body.trim();
+  const bodyLines = bodyUnchanged
+    ? lines.slice(fmEnd + 1)
+    : ["", `# ${entry.title}`, "", entry.body.trim(), ""];
+
+  return [...nextFmLines, ...bodyLines].join(eol);
+}
+
+/**
  * Persists a single memory Markdown note under `<memoryFolder>/<slug>.md` via `BlockWriteQueue`.
+ * When updating an existing note, patches managed frontmatter in place while preserving user fields.
  */
 export async function saveMemoryNote(
   queue: BlockWriteQueue,
   port: JournalTextPort,
   entry: MemoryEntry,
 ): Promise<boolean> {
-  const content = renderMemoryNoteMarkdown(entry);
   return queue.enqueue(entry.path, async () => {
     const existing = await port.read(entry.path);
     if (existing === undefined) {
       if (!port.create) return false;
+      const content = renderMemoryNoteMarkdown(entry);
       const res = await port.create(entry.path, content);
       return res.ok;
     }
-    if (existing === content) return true;
-    const res = await port.write(entry.path, existing, content);
+    const nextContent = mergeMemoryNoteMarkdown(existing, entry);
+    if (existing === nextContent) return true;
+    const res = await port.write(entry.path, existing, nextContent);
     return res.ok;
   });
 }
 
 /**
- * Ensures `记忆.base` exists and reflects the configured memory folder views (`全部记忆`, `待审阅`, `有效记忆`).
+ * Ensures `记忆.base` exists when missing (`create-if-missing`), preserving any user-customized
+ * Obsidian Bases views, filters, or columns once the file exists (`P2-1`).
  */
 export async function ensureMemoryBaseFile(
   queue: BlockWriteQueue,
@@ -271,13 +346,9 @@ export async function ensureMemoryBaseFile(
   const content = renderMemoryBaseYaml(memoryFolder);
   return queue.enqueue(basePath, async () => {
     const existing = await port.read(basePath);
-    if (existing === undefined) {
-      if (!port.create) return false;
-      const res = await port.create(basePath, content);
-      return res.ok;
-    }
-    if (existing === content) return true;
-    const res = await port.write(basePath, existing, content);
+    if (existing !== undefined) return true;
+    if (!port.create) return false;
+    const res = await port.create(basePath, content);
     return res.ok;
   });
 }

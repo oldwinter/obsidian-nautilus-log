@@ -38,6 +38,16 @@ function buildDefaultFrontmatter(allowlist: readonly AllowlistRule[]): string {
  * Renders `Agent Deck/安全审计.md` preserving any user-edited YAML frontmatter `allowlist`
  * and strictly redacting every incident snippet (`M16`).
  */
+function formatLocalTimestamp(epochMs: number): string {
+  const d = new Date(epochMs);
+  const yyyy = String(d.getFullYear()).padStart(4, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+}
+
 export function renderSecurityAuditMarkdown(
   summary: SecurityReplaySummary,
   existingMarkdown?: string,
@@ -45,7 +55,7 @@ export function renderSecurityAuditMarkdown(
   const existingFm = extractExistingFrontmatterBlock(existingMarkdown);
   const parsedAllowlist = existingMarkdown ? parseAllowlistFromMarkdown(existingMarkdown) : [];
   const frontmatter = existingFm ?? buildDefaultFrontmatter(parsedAllowlist);
-  const generatedIso = new Date(summary.generatedAtEpochMs).toISOString();
+  const generatedLocal = formatLocalTimestamp(summary.generatedAtEpochMs);
   const activeFindings = summary.flaggedFindings.filter((f) => !f.allowlisted);
 
   const lines: string[] = [
@@ -54,7 +64,7 @@ export function renderSecurityAuditMarkdown(
     "# Agent 安全审计报告",
     "",
     "> [!info] 安全回放概览",
-    `> - **生成时间**：${generatedIso}`,
+    `> - **生成时间**：${generatedLocal}`,
     `> - **统计窗口**：最近 ${summary.windowDays} 天`,
     `> - **已扫描会话**：${summary.scannedSessions}`,
     `> - **回放工具调用**：${summary.replayedToolCalls}`,
@@ -82,7 +92,7 @@ export function renderSecurityAuditMarkdown(
     lines.push("本窗口内无未放行的风险事件。");
   } else {
     for (const finding of activeFindings.slice(0, 40)) {
-      const ts = new Date(finding.timestampEpochMs).toISOString().slice(0, 16).replace("T", " ");
+      const ts = formatLocalTimestamp(finding.timestampEpochMs);
       const safeSnippet = redactText(finding.redactedSnippet).replaceAll("|", "\\|").replaceAll("\n", " ");
       lines.push(
         `- **[${finding.severity.toUpperCase()}] ${finding.category}** (\`${finding.provider}\` · \`${finding.sessionId}\` · ${ts})`,

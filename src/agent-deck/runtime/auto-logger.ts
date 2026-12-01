@@ -20,6 +20,7 @@ import type { BlockWriteQueue, JournalTextPort } from "../../workspace/block-wri
 import { parseJournalDocument } from "../../workspace/journal-parser";
 import { insertOrUpdateTimingInMarkdown } from "../../workspace/journal-writer";
 import type { CollectedRound, CollectedSession } from "../collectors/collector-types";
+import { sanitizeSessionTitle } from "../collectors/providers/provider-helpers";
 
 const CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
 const FOLD_MARKER_RE = /^[ \t]*[-+*][ \t]+…[ \t]+已折叠[ \t]+[0-9]+[ \t]+轮历史记录/;
@@ -119,6 +120,79 @@ function roundMarker(roundNumber: number): string {
   return `#${roundNumber}`;
 }
 
+function sanitizeInlineMarkdown(raw: string): string {
+  return raw.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+export function sanitizeLinkTitle(raw: string): string {
+  return sanitizeSessionTitle(raw)
+    .replace(/\[/g, "(")
+    .replace(/\]/g, ")")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function deduplicateRounds(rounds: readonly CollectedRound[]): readonly CollectedRound[] {
+  const byNumber = new Map<number, CollectedRound>();
+  for (const round of rounds) {
+    if (!Number.isInteger(round.roundNumber) || round.roundNumber <= 0) continue;
+    byNumber.set(round.roundNumber, round);
+  }
+  return [...byNumber.values()].sort((a, b) => a.roundNumber - b.roundNumber);
+}
+
+export interface PassiveSyncSelectionOptions {
+  readonly nowEpochMs: number;
+  readonly dayWindowStartMs?: number;
+  readonly dayWindowEndMs?: number;
+  readonly sinceToggleEpochMs?: number;
+  readonly maxSessionsPerPass?: number;
+  readonly existingBoundSessionIds?: ReadonlySet<string>;
+  readonly existingBoundBlockIds?: ReadonlySet<string>;
+}
+
+/**
+ * Selects a bounded, current-logical-day subset of sessions for passive auto-logging so
+ * toggling passive auto-log ON never dumps huge historical backlogs into the Daily Note.
+ */
+export function selectPassiveSessionsForSync<T extends CollectedSession>(
+  sessions: readonly T[],
+  options: PassiveSyncSelectionOptions,
+): readonly T[] {
+  const maxPerPass = Math.max(1, options.maxSessionsPerPass ?? 10);
+  const recentWindowStart = options.sinceToggleEpochMs ?? options.nowEpochMs - 30 * 60_000;
+  const eligible: Array<{ readonly session: T; readonly priority: number }> = [];
+
+  for (const s of sessions) {
+    if (options.dayWindowStartMs !== undefined && s.lastActiveAtEpochMs < options.dayWindowStartMs) {
+      continue;
+    }
+    if (options.dayWindowEndMs !== undefined && s.startedAtEpochMs >= options.dayWindowEndMs) {
+      continue;
+    }
+    const isBound =
+      (s.boundBlockId !== undefined && Boolean(options.existingBoundBlockIds?.has(s.boundBlockId)))
+      || Boolean(options.existingBoundSessionIds?.has(s.sessionId));
+    const isActive = s.status === "running" || s.status === "waiting-reply";
+    const isFreshSinceToggle = s.lastActiveAtEpochMs >= recentWindowStart;
+
+    if (isBound) {
+      eligible.push({ session: s, priority: 0 });
+    } else if (isActive) {
+      eligible.push({ session: s, priority: 1 });
+    } else if (isFreshSinceToggle) {
+      eligible.push({ session: s, priority: 2 });
+    }
+  }
+
+  eligible.sort(
+    (a, b) =>
+      a.priority - b.priority
+      || b.session.lastActiveAtEpochMs - a.session.lastActiveAtEpochMs,
+  );
+  return Object.freeze(eligible.slice(0, maxPerPass).map((item) => item.session));
+}
+
 function normalizeMatchText(raw: string): string {
   return raw.trim().toLowerCase().replace(/\s+/g, " ");
 }
@@ -161,13 +235,19 @@ function findMatchingTask(
 
   // 4. Project + title binding match
   const normTitle = normalizeMatchText(session.title);
+  const normSanitizedTitle = normalizeMatchText(sanitizeLinkTitle(session.title));
   const normProject = session.projectName ? normalizeMatchText(session.projectName) : "";
-  if (normTitle && normProject) {
-    return allTasks.find(
-      (t) =>
-        normalizeMatchText(t.title) === normTitle
-        && t.projectLinks.some((p) => normalizeMatchText(p).includes(normProject)),
-    );
+  if ((normTitle || normSanitizedTitle) && normProject) {
+    return allTasks.find((t) => {
+      const candidateTitle = normalizeMatchText(t.title);
+      const titleMatches =
+        (normTitle !== "" && candidateTitle === normTitle)
+        || (normSanitizedTitle !== "" && candidateTitle === normSanitizedTitle);
+      return (
+        titleMatches
+        && t.projectLinks.some((p) => normalizeMatchText(p).includes(normProject))
+      );
+    });
   }
   return undefined;
 }
@@ -180,9 +260,9 @@ function formatRoundLine(
   forceProviderBadge = false,
 ): string {
   const marker = roundMarker(round.roundNumber);
-  const taskPart = round.taskSummary || "执行步骤";
+  const taskPart = sanitizeInlineMarkdown(sanitizeSessionTitle(round.taskSummary)) || "执行步骤";
   const maxConc = verbosity === "concise" ? 48 : verbosity === "standard" ? 96 : 220;
-  const rawConclusion = round.conclusion || "已完成";
+  const rawConclusion = sanitizeInlineMarkdown(round.conclusion) || "已完成";
   const conc = rawConclusion.length > maxConc
     ? `${rawConclusion.slice(0, maxConc - 1)}…`
     : rawConclusion;
@@ -223,10 +303,11 @@ async function offloadLongReplies(
   const links = new Map<number, string>();
   const paths: string[] = [];
 
-  for (const round of session.rounds) {
+  const safeTitle = sanitizeLinkTitle(session.title) || session.sessionId;
+  for (const round of deduplicateRounds(session.rounds)) {
     const reply = round.assistantReply;
     if (!reply || reply.length <= maxInlineReplyChars) continue;
-    const slug = `${sanitizeSlug(session.title)}-${sanitizeSlug(session.sessionId).slice(-8)}-r${round.roundNumber}`;
+    const slug = `${sanitizeSlug(safeTitle)}-${sanitizeSlug(session.sessionId).slice(-8)}-r${round.roundNumber}`;
     const notePath = `${longReplyFolder.replace(/\/+$/, "")}/${slug}.md`;
     const noteContent = [
       "---",
@@ -234,9 +315,9 @@ async function offloadLongReplies(
       `provider: ${session.provider}`,
       `round: ${round.roundNumber}`,
       "---",
-      `# ${session.title} (Round ${round.roundNumber})`,
+      `# ${safeTitle} (Round ${round.roundNumber})`,
       "",
-      `> 任务：${round.taskSummary}`,
+      `> 任务：${sanitizeInlineMarkdown(sanitizeSessionTitle(round.taskSummary)) || "执行步骤"}`,
       "",
       reply,
       "",
@@ -333,7 +414,9 @@ export async function syncSessionToJournal(
   const durationMinutes = Math.max(1, session.activeMinutes);
   const timingChild = formatTimingChildLine(startMinutes, endMinutes, durationMinutes);
   const providerLabel = providerDisplayLabel(session.provider);
-  const sessionLinkLine = `- 🔗 [${providerLabel}: ${session.title}](agent-deck://session/${session.provider}/${session.sessionId})`;
+  const safeTitle = sanitizeLinkTitle(session.title) || session.sessionId;
+  const uniqueRounds = deduplicateRounds(session.rounds);
+  const sessionLinkLine = `- 🔗 [${providerLabel}: ${safeTitle}](agent-deck://session/${session.provider}/${session.sessionId})`;
 
   const multiGroup =
     boundSessionsGroup && boundSessionsGroup.length >= 2 ? boundSessionsGroup : undefined;
@@ -358,10 +441,10 @@ export async function syncSessionToJournal(
         const projectSuffix = session.projectName ? ` [[${session.projectName}]]` : "";
         const headerLine =
           timingWriteStyle === "inline-prefix"
-            ? `- ${status} ${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)} @${session.provider} ${session.title}${projectSuffix} ^${blockId}`
-            : `- ${status} ${startClock} · @${session.provider} ${session.title}${projectSuffix} ^${blockId}`;
+            ? `- ${status} ${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)} @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`
+            : `- ${status} ${startClock} · @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`;
 
-        const newRoundEntries = session.rounds.map((round) => ({
+        const newRoundEntries = uniqueRounds.map((round) => ({
           roundNumber: round.roundNumber,
           line: formatRoundLine(
             round,
@@ -437,8 +520,8 @@ export async function syncSessionToJournal(
 
       const timingLines: string[] = [];
       const sessionLinkLines: string[] = [];
-      const pinnedRounds = new Map<number, string>();
-      const otherProviderRounds: Array<{ readonly roundNumber: number; readonly line: string }> = [];
+      const pinnedRounds = new Map<string, Readonly<{ readonly roundNumber: number; readonly line: string }>>();
+      const otherProviderRounds = new Map<string, Readonly<{ readonly roundNumber: number; readonly line: string }>>();
       const otherManualLines: string[] = [];
 
       // Compute direct child indent width so deeper grandchildren are NEVER lifted onto the parent
@@ -488,11 +571,13 @@ export async function syncSessionToJournal(
         }
         const parsedRound = parseStructuredRoundChild(line, idx);
         if (parsedRound) {
+          const roundProvider = parsedRound.provider ?? session.provider;
+          const roundKey = `${roundProvider}::${parsedRound.roundNumber}`;
           if (parsedRound.pinned) {
-            pinnedRounds.set(parsedRound.roundNumber, line);
+            pinnedRounds.set(roundKey, Object.freeze({ roundNumber: parsedRound.roundNumber, line }));
           } else if (parsedRound.provider && parsedRound.provider !== session.provider) {
-            // Preserve rounds logged by a sibling provider sharing this task
-            otherProviderRounds.push({ roundNumber: parsedRound.roundNumber, line });
+            // Preserve rounds logged by a sibling provider sharing this task (deduped by provider+round)
+            otherProviderRounds.set(roundKey, Object.freeze({ roundNumber: parsedRound.roundNumber, line }));
           }
           continue;
         }
@@ -526,7 +611,7 @@ export async function syncSessionToJournal(
       }
       const badgeMultiProvider = linkedProviders.size >= 2;
 
-      const newRoundEntries = session.rounds.map((round) => ({
+      const newRoundEntries = uniqueRounds.map((round) => ({
         roundNumber: round.roundNumber,
         line: formatRoundLine(
           round,
@@ -537,15 +622,19 @@ export async function syncSessionToJournal(
         ),
       }));
 
-      // Build ordered rounds: keep ALL pinned rounds 📌 + sibling providers' rounds + latest `limit` unpinned rounds
-      const unpinnedNew = newRoundEntries.filter((e) => !pinnedRounds.has(e.roundNumber));
+      // Build ordered rounds: keep ALL pinned rounds 📌 (keyed by provider::round) + sibling providers' rounds + latest `limit` unpinned rounds
+      const unpinnedNew = newRoundEntries.filter(
+        (e) => !pinnedRounds.has(`${session.provider}::${e.roundNumber}`),
+      );
       const keptUnpinned =
         unpinnedNew.length > limit ? unpinnedNew.slice(unpinnedNew.length - limit) : unpinnedNew;
       const foldedCount = Math.max(0, unpinnedNew.length - keptUnpinned.length);
 
       const mergedRounds: Array<{ readonly roundNumber: number; readonly line: string }> = [
-        ...[...pinnedRounds.entries()].map(([roundNumber, line]) => ({ roundNumber, line })),
-        ...otherProviderRounds,
+        ...pinnedRounds.values(),
+        ...[...otherProviderRounds.entries()]
+          .filter(([key]) => !pinnedRounds.has(key))
+          .map(([, entry]) => entry),
         ...keptUnpinned.map((entry) => ({
           roundNumber: entry.roundNumber,
           line: `${childIndent}${entry.line}`,

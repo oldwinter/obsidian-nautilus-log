@@ -53,12 +53,16 @@ test("priority parsing and ranking orders A < B < C < none", () => {
   assert.ok(priorityRank("C") < priorityRank(undefined));
 });
 
-test("fuzzy priority normalization rewrites shorthand entries cleanly", () => {
+test("fuzzy priority normalization rewrites explicit shorthand entries without corrupting lowercase English prose", () => {
   const cases = [
-    ["- todo a Ship v2 spec", "- TODO [#A] Ship v2 spec", "A"],
+    ["- todo A Ship v2 spec", "- TODO [#A] Ship v2 spec", "A"],
+    ["- todo [a] Ship v2 spec", "- TODO [#A] Ship v2 spec", "A"],
+    ["- todo P0 Ship v2 spec", "- TODO [#A] Ship v2 spec", "A"],
     ["- todoa Ship v2 spec", "- TODO [#A] Ship v2 spec", "A"],
-    ["- [ ] b Write tests", "- [ ] [#B] Write tests", "B"],
-    ["- DOING 14:05 c Polish CSS", "- DOING 14:05 [#C] Polish CSS", "C"],
+    ["- [ ] B Write tests", "- [ ] [#B] Write tests", "B"],
+    ["- [ ] b. Write tests", "- [ ] [#B] Write tests", "B"],
+    ["- DOING 14:05 C Polish CSS", "- DOING 14:05 [#C] Polish CSS", "C"],
+    ["- DOING 14:05 #c Polish CSS", "- DOING 14:05 [#C] Polish CSS", "C"],
   ] as const;
 
   for (const [input, expected, priority] of cases) {
@@ -68,13 +72,28 @@ test("fuzzy priority normalization rewrites shorthand entries cleanly", () => {
     assert.equal(result.priority, priority);
   }
 
-  const bareOutside = normalizeFuzzyPriorityLine("- a Bare item");
+  // Bare lowercase a/b/c MUST NEVER be rewritten into [#A]/[#B]/[#C] (English "a quick follow-up")
+  for (const safeLine of [
+    "- [ ] a quick follow-up",
+    "- TODO a new design",
+    "- [ ] b side notes",
+    "- DOING c language bindings",
+  ]) {
+    const res = normalizeFuzzyPriorityLine(safeLine, { underTodosSection: true });
+    assert.equal(res.changed, false, `Must not corrupt: ${safeLine}`);
+    assert.equal(res.line, safeLine);
+  }
+
+  const bareOutside = normalizeFuzzyPriorityLine("- A Bare item");
   assert.equal(bareOutside.changed, false);
 
-  const bareUnderTodos = normalizeFuzzyPriorityLine("- a Bare item", { underTodosSection: true });
+  const bareUnderTodos = normalizeFuzzyPriorityLine("- A Bare item", { underTodosSection: true });
   assert.equal(bareUnderTodos.changed, true);
   assert.equal(bareUnderTodos.line, "- TODO [#A] Bare item");
   assert.equal(bareUnderTodos.priority, "A");
+
+  const bareLowerUnderTodos = normalizeFuzzyPriorityLine("- a Bare item", { underTodosSection: true });
+  assert.equal(bareLowerUnderTodos.changed, false);
 
   // Already canonical stays unchanged
   const canonical = normalizeFuzzyPriorityLine("- TODO [#A] Already canonical");

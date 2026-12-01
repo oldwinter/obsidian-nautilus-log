@@ -183,9 +183,13 @@ export async function normalizeLineOnLeave(
   path: string,
   lineNumber: number,
   underTodosSection = false,
+  expectedLineText?: string,
 ): Promise<BlockWriteOutcome<Readonly<{ priority?: "A" | "B" | "C" }>>> {
   return queue.mutate(port, path, (current) =>
-    normalizeFuzzyPriorityInMarkdown(current, lineNumber, { underTodosSection }),
+    normalizeFuzzyPriorityInMarkdown(current, lineNumber, {
+      underTodosSection,
+      ...(expectedLineText !== undefined ? { expectedLineText } : {}),
+    }),
   );
 }
 

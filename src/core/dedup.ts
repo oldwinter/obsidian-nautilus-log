@@ -256,17 +256,22 @@ export function deduplicateCollectedSessions(
     );
   }
 
-  // Step 3: Compute accurate subsessionCount per parentSessionId
+  // Step 3: Compute accurate subsessionCount across native + merged container parentSessionIds (`P2-6`)
   const childCounts = new Map<string, number>();
   for (const session of provisional) {
-    if (session.parentSessionId) {
-      childCounts.set(session.parentSessionId, (childCounts.get(session.parentSessionId) ?? 0) + 1);
+    const pid = session.parentSessionId;
+    if (pid && pid !== session.sessionId && !session.mergedSourceSessionIds.includes(pid)) {
+      childCounts.set(pid, (childCounts.get(pid) ?? 0) + 1);
     }
   }
 
   const finalSessions = provisional
     .map((session) => {
-      const count = childCounts.get(session.sessionId) ?? 0;
+      const uniqueIds = new Set<string>([session.sessionId, ...session.mergedSourceSessionIds]);
+      let count = 0;
+      for (const id of uniqueIds) {
+        count += childCounts.get(id) ?? 0;
+      }
       if (count === session.subsessionCount) return session;
       return Object.freeze({ ...session, subsessionCount: count });
     })

@@ -83,7 +83,7 @@ test("TOREVIEW confirmation, status/priority updates, fuzzy normalization, organ
     "- TOREVIEW [#A] 审阅模块 50% @claude ^rev1",
     "  - ⏱ 14:00–14:25 · 共 25m",
     "- TODO [#C] 收尾文档 ^doc1",
-    "- todo a 新主线任务",
+    "- todo A 新主线任务",
   ].join("\n");
 
   const port = new MemoryJournalTextPort({ "2026-12-01.md": daily });

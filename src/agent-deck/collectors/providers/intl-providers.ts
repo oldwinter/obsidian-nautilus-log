@@ -16,6 +16,7 @@ import {
   createDirectorySessionCollector,
   normalizeLocalWorkspacePath,
   projectNameFromPath,
+  sanitizeSessionTitle,
   summarizeText,
   summarizeToolInput,
   yieldToEventLoop,
@@ -249,7 +250,8 @@ async function loadAntigravitySummariesMap(
     for (const row of res.rows) {
       const id = asString(row.conversation_id);
       if (!id || map.has(id)) continue;
-      const title = asString(row.title);
+      const rawTitle = asString(row.title);
+      const title = rawTitle ? sanitizeSessionTitle(rawTitle) : undefined;
       const workspacePath = parseWorkspaceUrisField(row.workspace_uris);
       const status = normalizeAntigravityStatus(row.status);
       const parentSessionId = asString(row.parent_conversation_id);
@@ -289,25 +291,40 @@ function normalizeAntigravityRecords(
         rec.input_tokens !== undefined
         || rec.output_tokens !== undefined
         || rec.cache_read_tokens !== undefined;
-      out.push(
-        Object.freeze({
-          ...rec,
-          role: "assistant",
-          ...(rec.content === undefined && typeof rec.thinking === "string"
-            ? { content: rec.thinking }
-            : {}),
-          ...(ts !== undefined ? { timestamp: ts } : {}),
-          ...(hasUsage
-            ? {
-                usage: Object.freeze({
-                  ...(rec.input_tokens !== undefined ? { input_tokens: rec.input_tokens } : {}),
-                  ...(rec.output_tokens !== undefined ? { output_tokens: rec.output_tokens } : {}),
-                  ...(rec.cache_read_tokens !== undefined ? { cache_read_tokens: rec.cache_read_tokens } : {}),
-                }),
-              }
-            : {}),
-        }),
-      );
+      const usageObj = hasUsage
+        ? Object.freeze({
+            ...(rec.input_tokens !== undefined ? { input_tokens: rec.input_tokens } : {}),
+            ...(rec.output_tokens !== undefined ? { output_tokens: rec.output_tokens } : {}),
+            ...(rec.cache_read_tokens !== undefined ? { cache_read_tokens: rec.cache_read_tokens } : {}),
+          })
+        : undefined;
+      // Never promote raw internal `thinking` / reasoning blocks into user-facing conclusions.
+      const visibleContent =
+        asString(rec.content)
+        ?? asString(rec.response)
+        ?? asString(rec.text)
+        ?? asString(rec.output);
+      if (visibleContent) {
+        out.push(
+          Object.freeze({
+            ...rec,
+            role: "assistant",
+            content: visibleContent,
+            ...(ts !== undefined ? { timestamp: ts } : {}),
+            ...(usageObj ? { usage: usageObj } : {}),
+          }),
+        );
+      } else {
+        // Keep timestamp, model, tool calls, and token usage without emitting a fake thought round.
+        out.push(
+          Object.freeze({
+            ...(ts !== undefined ? { timestamp: ts } : {}),
+            ...(rec.model !== undefined ? { model: rec.model } : {}),
+            ...(rec.tool_calls !== undefined ? { tool_calls: rec.tool_calls } : {}),
+            ...(usageObj ? { usage: usageObj } : {}),
+          }),
+        );
+      }
       continue;
     }
     if (type === "SYSTEM_MESSAGE" || type === "GENERIC") {
@@ -502,7 +519,8 @@ export const antigravityCollector: AgentCollector = Object.freeze({
           if (!explicitTitle && (await host.pathExists(taskPath))) {
             const taskMd = await host.readText(taskPath);
             const heading = taskMd?.match(/^#[ \t]+(.+)$/m)?.[1];
-            if (heading) explicitTitle = summarizeText(heading, 64);
+            const cleanHeading = heading ? sanitizeSessionTitle(heading) : "";
+            if (cleanHeading) explicitTitle = summarizeText(cleanHeading, 64);
           }
 
           const raw = await readAllJsonlRecordsIncremental(host, transcriptPath, options.cursorStore);
@@ -536,7 +554,8 @@ export const antigravityCollector: AgentCollector = Object.freeze({
           if (!explicitTitle && (await host.pathExists(taskPath))) {
             const taskMd = await host.readText(taskPath);
             const heading = taskMd?.match(/^#[ \t]+(.+)$/m)?.[1];
-            if (heading) explicitTitle = summarizeText(heading, 64);
+            const cleanHeading = heading ? sanitizeSessionTitle(heading) : "";
+            if (cleanHeading) explicitTitle = summarizeText(cleanHeading, 64);
           }
 
           const text = await host.readText(metaPath);
@@ -605,12 +624,19 @@ async function scanCursorSqliteVscdb(
     foundDb = true;
     if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
 
-    const queryRes = await host.querySqliteReadOnly(
-      dbPath,
+    const queryOrderedOrFallback = async (
+      orderedSql: string,
+      fallbackSql: string,
+    ) => {
+      const ordered = await host.querySqliteReadOnly(dbPath, orderedSql);
+      return ordered.ok ? ordered : host.querySqliteReadOnly(dbPath, fallbackSql);
+    };
+    const queryRes = await queryOrderedOrFallback(
+      "SELECT key, value FROM ItemTable WHERE key IN ('composer.composerData', 'aiService.prompts', 'aiService.generations') OR key LIKE 'composerData:%' ORDER BY rowid DESC LIMIT 100",
       "SELECT key, value FROM ItemTable WHERE key IN ('composer.composerData', 'aiService.prompts', 'aiService.generations') OR key LIKE 'composerData:%' LIMIT 100",
     );
-    const diskKvRes = await host.querySqliteReadOnly(
-      dbPath,
+    const diskKvRes = await queryOrderedOrFallback(
+      "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%' ORDER BY rowid DESC LIMIT 100",
       "SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%' LIMIT 100",
     );
     const seenKeys = new Set<string>();

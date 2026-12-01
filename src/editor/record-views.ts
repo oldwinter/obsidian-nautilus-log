@@ -112,8 +112,13 @@ function escapeHtml(raw: string): string {
 }
 
 function escapeCsvCell(raw: string): string {
-  const escaped = raw.replaceAll('"', '""');
+  const neutralized = /^[\t\r]*[=+\-@]/.test(raw) ? `'${raw}` : raw;
+  const escaped = neutralized.replaceAll('"', '""');
   return /[",\n\r]/.test(escaped) ? `"${escaped}"` : escaped;
+}
+
+function sanitizeMarkdownTableCell(raw: string): string {
+  return raw.replace(/\r?\n/g, "<br>").replaceAll("|", "\\|");
 }
 
 function exportMessages(locale?: string): KanbanMessages {
@@ -131,7 +136,7 @@ export function exportRoundsAsMarkdown(task: JournalTaskNode, locale?: string): 
     `| ${m.t("kanban", "records.colRound")} | ${m.t("kanban", "records.colTask")} | ${m.t("kanban", "records.colConclusion")} | ${m.t("kanban", "records.colTokens")} | ${m.t("kanban", "records.colPinned")} |`,
     "| --- | --- | --- | --- | --- |",
     ...task.rounds.map((r) =>
-      `| #${r.roundNumber} | ${r.taskSummary.replaceAll("|", "\\|")} | ${r.conclusion.replaceAll("|", "\\|")} | ${r.tokens !== undefined ? formatMetricTokens(r.tokens) : "—"} | ${r.pinned ? "📌" : ""} |`,
+      `| #${r.roundNumber} | ${sanitizeMarkdownTableCell(r.taskSummary)} | ${sanitizeMarkdownTableCell(r.conclusion)} | ${r.tokens !== undefined ? formatMetricTokens(r.tokens) : "—"} | ${r.pinned ? "📌" : ""} |`,
     ),
     "",
   ];
@@ -222,6 +227,7 @@ export function exportRoundsByFormat(
 export function toggleRoundPinInMarkdown(
   markdown: string,
   roundLineNumber: number,
+  expectedLineText?: string,
 ): BlockMutationTransformResult<Readonly<{ readonly pinned: boolean }>> {
   const eol = detectLineEnding(markdown);
   const lines = markdown.split(/\r?\n/);
@@ -229,16 +235,33 @@ export function toggleRoundPinInMarkdown(
     return Object.freeze({ ok: false, code: "line-out-of-range" });
   }
   const raw = lines[roundLineNumber]!;
+  if (expectedLineText !== undefined && raw !== expectedLineText) {
+    return Object.freeze({ ok: false, code: "source-changed" });
+  }
   const parsed = parseStructuredRoundChild(raw, roundLineNumber);
   if (!parsed) return Object.freeze({ ok: false, code: "invalid-target" });
+
+  const blockMatch = /([ \t]+\^[A-Za-z0-9-]+)?[ \t]*$/.exec(raw);
+  const blockSuffix = blockMatch?.[1] ?? "";
+  const bodyPart = raw.slice(0, raw.length - (blockMatch?.[0].length ?? 0)).trimEnd();
 
   let nextLine: string;
   let pinned: boolean;
   if (parsed.pinned) {
-    nextLine = raw.replace(/\s*📌/g, "").trimEnd();
+    const strippedTrailing = bodyPart.replace(/[ \t]+📌$/, "");
+    const nextBody =
+      strippedTrailing !== bodyPart
+        ? strippedTrailing.trimEnd()
+        : bodyPart
+            .replace(
+              /[ \t]+📌(?=[ \t]+(?:(?:·[ \t]+)?(?:[0-9]+(?:\.[0-9]+)?[kKmM](?:[ \t]*tok(?:ens?)?)?|\[\[[^\]]+\]\])[ \t]*)+$)/,
+              "",
+            )
+            .trimEnd();
+    nextLine = `${nextBody}${blockSuffix}`;
     pinned = false;
   } else {
-    nextLine = `${raw.trimEnd()} 📌`;
+    nextLine = `${bodyPart} 📌${blockSuffix}`;
     pinned = true;
   }
   lines[roundLineNumber] = nextLine;
@@ -255,8 +278,11 @@ export async function toggleRoundPin(
   port: JournalTextPort,
   path: string,
   roundLineNumber: number,
+  expectedLineText?: string,
 ): Promise<BlockWriteOutcome<Readonly<{ readonly pinned: boolean }>>> {
-  return queue.mutate(port, path, (current) => toggleRoundPinInMarkdown(current, roundLineNumber));
+  return queue.mutate(port, path, (current) =>
+    toggleRoundPinInMarkdown(current, roundLineNumber, expectedLineText),
+  );
 }
 
 export interface RenderRecordViewOptions {
@@ -603,13 +629,14 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
       const st = deps.stateStore.get(key);
       // In expanded Outline mode, show only the compact toolbar and let Obsidian's native ①/②/③ lines be the outline.
       // In Table/Cards/Timeline or Collapsed mode, replace the raw ①/②/③ round lines in-place when cursor is away.
+      const locale = deps.getLocale();
       const toolbarOnly = !st.collapsed && st.mode === "outline";
-      const sig = `${key}|${st.mode}|${st.collapsed}|${toolbarOnly}|${task.rounds.map((r) => `${r.roundNumber}:${r.pinned}:${r.conclusion}`).join("|")}`;
+      const sig = `${key}|L${task.lineNumber}|${locale}|${st.mode}|${st.collapsed}|${toolbarOnly}|${task.rounds.map((r) => `L${r.lineNumber}:${r.roundNumber}:${r.pinned}:${r.taskSummary}:${r.conclusion}`).join("|")}`;
       const renderOpts: RenderRecordViewOptions = {
         path,
         task,
         stateStore: deps.stateStore,
-        locale: deps.getLocale(),
+        locale,
         ...(toolbarOnly ? { toolbarOnly: true } : {}),
         onTogglePin: (round) => deps.onTogglePin(path, round),
         ...(deps.onDelegateRound ? { onDelegateRound: deps.onDelegateRound } : {}),

@@ -117,9 +117,28 @@ export function clusterActiveIntervals(
   return mergeTimeIntervals(intervals);
 }
 
+const NON_WORKSPACE_FILE_EXT_RE =
+  /\.(?:db|sqlite|sqlite3|vscdb|jsonl|json|log|zstd|md|txt|lock|wal|shm|blob|tmp|bak|plist)$/i;
+
+/**
+ * Returns `true` when `rawPath` looks like a local workspace/project directory path
+ * rather than a database, transcript, or artifact file (e.g. `store.db`, `state.vscdb`).
+ */
+export function isPlausibleWorkspaceDirPath(rawPath: string | undefined): rawPath is string {
+  if (typeof rawPath !== "string") return false;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!normalized) return false;
+  const base = normalized.split("/").pop() ?? "";
+  if (!base) return false;
+  return !NON_WORKSPACE_FILE_EXT_RE.test(base);
+}
+
 /**
  * Decodes `file://` workspace URIs (e.g. from Antigravity CLI `conversation_summaries.db`)
- * into clean local filesystem paths without throwing on malformed percent encodings.
+ * into clean local filesystem paths without throwing on malformed percent encodings,
+ * and rejects obvious non-directory database/log files such as `store.db`.
  */
 export function normalizeLocalWorkspacePath(raw?: string): string | undefined {
   if (!raw) return undefined;
@@ -134,7 +153,7 @@ export function normalizeLocalWorkspacePath(raw?: string): string | undefined {
     }
     if (/^\/[A-Za-z]:\//.test(cleaned)) cleaned = cleaned.slice(1);
   }
-  return cleaned;
+  return isPlausibleWorkspaceDirPath(cleaned) ? cleaned : undefined;
 }
 
 export function parseJsonlText(text: string): readonly Readonly<Record<string, unknown>>[] {
@@ -171,15 +190,37 @@ export function asNumber(value: unknown): number | undefined {
   return undefined;
 }
 
+const MIN_VALID_EPOCH_MS = 946_684_800_000; // 2000-01-01T00:00:00Z
+const MAX_VALID_EPOCH_MS = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+const MAX_FUTURE_STATUS_SKEW_MS = 60_000;
+
 export function asEpochMs(value: unknown): number | undefined {
   const num = asNumber(value);
   if (num !== undefined) {
-    // Heuristic: epoch seconds (< 1e11) vs epoch milliseconds
-    return num > 0 && num < 100_000_000_000 ? Math.round(num * 1_000) : Math.round(num);
+    if (num <= 0) return undefined;
+    let ms: number;
+    if (num >= 1e17) {
+      // Epoch nanoseconds -> milliseconds
+      ms = Math.round(num / 1_000_000);
+    } else if (num >= 1e14) {
+      // Epoch microseconds -> milliseconds
+      ms = Math.round(num / 1_000);
+    } else if (num >= 1e11) {
+      // Epoch milliseconds
+      ms = Math.round(num);
+    } else {
+      // Epoch seconds -> milliseconds
+      ms = Math.round(num * 1_000);
+    }
+    return Number.isFinite(ms) && ms >= MIN_VALID_EPOCH_MS && ms <= MAX_VALID_EPOCH_MS
+      ? ms
+      : undefined;
   }
   if (typeof value === "string") {
     const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
+    if (Number.isFinite(parsed) && parsed >= MIN_VALID_EPOCH_MS && parsed <= MAX_VALID_EPOCH_MS) {
+      return parsed;
+    }
   }
   return undefined;
 }
@@ -188,6 +229,25 @@ export function asRecord(value: unknown): Readonly<Record<string, unknown>> | un
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Readonly<Record<string, unknown>>)
     : undefined;
+}
+
+export function sanitizeSessionTitle(raw: string): string {
+  let cleaned = raw
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ")
+    .replace(/<SYSTEM_INSTRUCTION>[\s\S]*?<\/SYSTEM_INSTRUCTION>/gi, " ")
+    .replace(/<\/?USER_REQUEST>/gi, " ")
+    .trim();
+
+  // If the text starts with an Orca worker dispatch preamble, extract the actual task body after === TASK ===
+  const taskMarker = /===\s*TASK\s*===/i.exec(cleaned);
+  if (taskMarker && /You are working inside Orca|orca orchestration/i.test(cleaned.slice(0, taskMarker.index))) {
+    cleaned = cleaned.slice(taskMarker.index + taskMarker[0].length).trim();
+  }
+
+  // Strip leading `[Orca: ...]` context tags (possibly repeated)
+  cleaned = cleaned.replace(/^(?:\[Orca:[^\]]*\]\s*)+/i, "").trim();
+
+  return cleaned.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
 export function summarizeText(raw: string, maxChars = 72): string {
@@ -226,11 +286,23 @@ export function normalizeSessionStatus(
   if (lower === "completed" || lower === "done" || lower === "idle" || lower === "finished") {
     return "completed";
   }
+  const deltaMs = nowEpochMs - lastActiveAtEpochMs;
   if (lower === "running" || lower === "active" || lower === "in_progress") {
-    return nowEpochMs - lastActiveAtEpochMs <= RUNNING_THRESHOLD_MS * 2 ? "running" : "completed";
+    return deltaMs >= -MAX_FUTURE_STATUS_SKEW_MS && deltaMs <= RUNNING_THRESHOLD_MS * 2
+      ? "running"
+      : "completed";
   }
-  return nowEpochMs - lastActiveAtEpochMs <= RUNNING_THRESHOLD_MS ? "running" : "completed";
+  return deltaMs >= -MAX_FUTURE_STATUS_SKEW_MS && deltaMs <= RUNNING_THRESHOLD_MS
+    ? "running"
+    : "completed";
 }
+
+const HIDDEN_THOUGHT_BLOCK_TYPES = new Set([
+  "thinking",
+  "reasoning",
+  "thought",
+  "redacted_thinking",
+]);
 
 export function extractTextContent(content: unknown): string {
   if (typeof content === "string") return content;
@@ -241,6 +313,8 @@ export function extractTextContent(content: unknown): string {
         parts.push(item);
       } else {
         const rec = asRecord(item);
+        const blockType = asString(rec?.type)?.toLowerCase();
+        if (blockType && HIDDEN_THOUGHT_BLOCK_TYPES.has(blockType)) continue;
         const txt = asString(rec?.text) ?? asString(rec?.content) ?? asString(rec?.value);
         if (txt) parts.push(txt);
       }
@@ -248,37 +322,44 @@ export function extractTextContent(content: unknown): string {
     return parts.join("\n").trim();
   }
   const rec = asRecord(content);
+  const blockType = asString(rec?.type)?.toLowerCase();
+  if (blockType && HIDDEN_THOUGHT_BLOCK_TYPES.has(blockType)) return "";
   return asString(rec?.text) ?? asString(rec?.content) ?? "";
+}
+
+function asNonNegativeNumber(value: unknown): number | undefined {
+  const num = asNumber(value);
+  return num !== undefined && num >= 0 ? num : undefined;
 }
 
 export function extractTokenUsageFromRecord(record: Readonly<Record<string, unknown>>): TokenUsage {
   const usageObj = asRecord(record.usage) ?? asRecord(asRecord(record.message)?.usage) ?? record;
   const inputTokens =
-    asNumber(usageObj.input_tokens)
-    ?? asNumber(usageObj.inputTokens)
-    ?? asNumber(usageObj.tokens_input)
-    ?? asNumber(usageObj.prompt_tokens)
-    ?? asNumber(usageObj.promptTokens);
+    asNonNegativeNumber(usageObj.input_tokens)
+    ?? asNonNegativeNumber(usageObj.inputTokens)
+    ?? asNonNegativeNumber(usageObj.tokens_input)
+    ?? asNonNegativeNumber(usageObj.prompt_tokens)
+    ?? asNonNegativeNumber(usageObj.promptTokens);
   const outputTokens =
-    asNumber(usageObj.output_tokens)
-    ?? asNumber(usageObj.outputTokens)
-    ?? asNumber(usageObj.tokens_output)
-    ?? asNumber(usageObj.completion_tokens)
-    ?? asNumber(usageObj.completionTokens);
+    asNonNegativeNumber(usageObj.output_tokens)
+    ?? asNonNegativeNumber(usageObj.outputTokens)
+    ?? asNonNegativeNumber(usageObj.tokens_output)
+    ?? asNonNegativeNumber(usageObj.completion_tokens)
+    ?? asNonNegativeNumber(usageObj.completionTokens);
   const cacheReadTokens =
-    asNumber(usageObj.cache_read_input_tokens)
-    ?? asNumber(usageObj.cache_read_tokens)
-    ?? asNumber(usageObj.cached_input_tokens)
-    ?? asNumber(usageObj.tokens_cache_read)
-    ?? asNumber(usageObj.cacheReadTokens)
-    ?? asNumber(usageObj.cached_tokens);
+    asNonNegativeNumber(usageObj.cache_read_input_tokens)
+    ?? asNonNegativeNumber(usageObj.cache_read_tokens)
+    ?? asNonNegativeNumber(usageObj.cached_input_tokens)
+    ?? asNonNegativeNumber(usageObj.tokens_cache_read)
+    ?? asNonNegativeNumber(usageObj.cacheReadTokens)
+    ?? asNonNegativeNumber(usageObj.cached_tokens);
   const cacheWriteTokens =
-    asNumber(usageObj.cache_creation_input_tokens)
-    ?? asNumber(usageObj.cache_write_input_tokens)
-    ?? asNumber(usageObj.cache_write_tokens)
-    ?? asNumber(usageObj.tokens_cache_write)
-    ?? asNumber(usageObj.cacheWriteTokens);
-  const explicitTotal = asNumber(usageObj.total_tokens) ?? asNumber(usageObj.totalTokens);
+    asNonNegativeNumber(usageObj.cache_creation_input_tokens)
+    ?? asNonNegativeNumber(usageObj.cache_write_input_tokens)
+    ?? asNonNegativeNumber(usageObj.cache_write_tokens)
+    ?? asNonNegativeNumber(usageObj.tokens_cache_write)
+    ?? asNonNegativeNumber(usageObj.cacheWriteTokens);
+  const explicitTotal = asNonNegativeNumber(usageObj.total_tokens) ?? asNonNegativeNumber(usageObj.totalTokens);
   const summedParts = [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens].filter(
     (v): v is number => v !== undefined,
   );
@@ -535,7 +616,8 @@ export function buildSessionFromTranscriptRecords(
 
     if (role === "user" || role === "human" || role === "prompt") {
       if (text) {
-        if (!firstPrompt) firstPrompt = text;
+        const cleanPrompt = sanitizeSessionTitle(text) || text;
+        if (!firstPrompt) firstPrompt = cleanPrompt;
         if (currentPrompt) {
           // Close previous round without explicit assistant message
           rounds.push(
@@ -550,7 +632,7 @@ export function buildSessionFromTranscriptRecords(
             }),
           );
         }
-        currentPrompt = text;
+        currentPrompt = cleanPrompt;
         currentRoundStart = ts;
         currentRoundTools = [];
       }
@@ -561,7 +643,7 @@ export function buildSessionFromTranscriptRecords(
           Object.freeze({
             roundNumber: rounds.length + 1,
             userPrompt: promptForRound,
-            taskSummary: summarizeText(promptForRound || "Agent turn", 48),
+            taskSummary: summarizeText(sanitizeSessionTitle(promptForRound) || "Agent turn", 48),
             conclusion: summarizeText(text || "Completed step", 96),
             ...(text ? { assistantReply: text } : {}),
             ...(currentRoundStart !== undefined ? { startedAtEpochMs: currentRoundStart } : {}),
@@ -597,7 +679,8 @@ export function buildSessionFromTranscriptRecords(
     eventTimestamps.length > 0 ? eventTimestamps : [startedAtEpochMs, lastActiveAtEpochMs],
   );
   const activeMinutes = Math.max(1, sumUnionMinutes(intervals));
-  const resolvedTitle = title ?? (firstPrompt ? summarizeText(firstPrompt, 56) : sessionId);
+  const cleanTitle = title ? sanitizeSessionTitle(title) : "";
+  const resolvedTitle = cleanTitle || (firstPrompt ? summarizeText(firstPrompt, 56) : sessionId);
   const projectName = projectNameFromPath(workspacePath);
   const status = normalizeSessionStatus(rawStatus, lastActiveAtEpochMs, nowEpochMs, hasPendingQuestion);
 
@@ -717,8 +800,11 @@ export function buildSessionFromJsonDocument(
   const lastActiveAt =
     asEpochMs(root.lastActiveAt ?? root.lastUpdatedAt ?? root.updatedAt ?? root.updated_at)
     ?? Math.max(startedAt, fileMtimeMs);
-  const firstPrompt = asString(root.firstPrompt ?? root.prompt ?? root.userPrompt);
-  const title = asString(root.title ?? root.name ?? root.subtitle) ?? (firstPrompt ? summarizeText(firstPrompt, 56) : fallbackSessionId);
+  const rawFirstPrompt = asString(root.firstPrompt ?? root.prompt ?? root.userPrompt);
+  const firstPrompt = rawFirstPrompt ? (sanitizeSessionTitle(rawFirstPrompt) || rawFirstPrompt) : undefined;
+  const rawTitle = asString(root.title ?? root.name ?? root.subtitle);
+  const cleanTitle = rawTitle ? sanitizeSessionTitle(rawTitle) : "";
+  const title = cleanTitle || (firstPrompt ? summarizeText(firstPrompt, 56) : fallbackSessionId);
   const workspacePath = normalizeLocalWorkspacePath(
     asString(root.workspacePath ?? root.workspaceUri ?? root.cwd ?? root.workspace ?? root.projectPath),
   );
@@ -779,10 +865,15 @@ export function buildSessionFromSqliteRow(
   if (!sid) return undefined;
   const startedAt = asEpochMs(row.started_at ?? row.created_at ?? row.createdAt ?? row.time_created) ?? nowEpochMs - 60_000;
   const lastActiveAt = asEpochMs(row.updated_at ?? row.last_active_at ?? row.updatedAt ?? row.time_updated) ?? startedAt;
-  const workspacePath = asString(row.cwd ?? row.workspace_path ?? row.workspacePath ?? row.directory ?? row.project_path);
+  const workspacePath = normalizeLocalWorkspacePath(
+    asString(row.cwd ?? row.workspace_path ?? row.workspacePath ?? row.directory ?? row.project_path),
+  );
   const projectName = asString(row.project_name ?? row.projectName) ?? projectNameFromPath(workspacePath);
-  const firstPrompt = asString(row.first_prompt ?? row.firstPrompt ?? row.prompt);
-  const title = asString(row.title ?? row.name) ?? (firstPrompt ? summarizeText(firstPrompt, 56) : sid);
+  const rawFirstPrompt = asString(row.first_prompt ?? row.firstPrompt ?? row.prompt);
+  const firstPrompt = rawFirstPrompt ? (sanitizeSessionTitle(rawFirstPrompt) || rawFirstPrompt) : undefined;
+  const rawTitle = asString(row.title ?? row.name);
+  const cleanTitle = rawTitle ? sanitizeSessionTitle(rawTitle) : "";
+  const title = cleanTitle || (firstPrompt ? summarizeText(firstPrompt, 56) : sid);
   const nativeSessionId = asString(row.native_session_id ?? row.nativeSessionId ?? row.underlying_session_id);
   const parentSessionId = asString(row.parent_session_id ?? row.parentSessionId ?? row.parent_id);
   const model = asString(row.model);

@@ -532,7 +532,14 @@ function extractLeadingInlineLineText(li: HTMLElement): string {
  */
 function stripTagifiedPriorityNodes(leadingTextNode: Text, priority: TaskPriority): void {
   const afterStatus = leadingTextNode.textContent ?? "";
-  if (!/^\s*\[\s*$/.test(afterStatus)) return;
+  // Also strip untagified inline `[#A]` that appeared after a leading timestamp (e.g. `09:00 [#A] Standup`)
+  const inlinePrioRe = new RegExp(`[ \\t]+\\[#${priority}\\](?=[ \\t]|$)`, "i");
+  if (inlinePrioRe.test(afterStatus)) {
+    leadingTextNode.textContent = afterStatus.replace(inlinePrioRe, "");
+    return;
+  }
+  const openBracketMatch = /([ \t]*)\[[ \t]*$/.exec(afterStatus);
+  if (!openBracketMatch) return;
   const nextEl = leadingTextNode.nextSibling;
   if (!nextEl || nextEl.nodeType !== 1) return;
   const tagEl = nextEl as HTMLElement;
@@ -541,7 +548,7 @@ function stripTagifiedPriorityNodes(leadingTextNode: Text, priority: TaskPriorit
   if (!afterTag || afterTag.nodeType !== 3) return;
   const afterTagText = afterTag.textContent ?? "";
   if (!afterTagText.startsWith("]")) return;
-  leadingTextNode.textContent = "";
+  leadingTextNode.textContent = afterStatus.slice(0, openBracketMatch.index);
   tagEl.remove();
   afterTag.textContent = afterTagText.slice(1);
 }
@@ -609,6 +616,20 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
                 widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
               }),
             });
+            // If `[#A]` appeared later on the line (e.g. after `09:00` or `09:00-10:00`), hide it at its exact offset
+            if (item.priority && !/\[#[ABCabc]\]/.test(tokenMatch[2])) {
+              const rest = line.text.slice(tokenMatch[1].length + tokenMatch[2].length);
+              const prioMatch = /([ \t]+)\[#[ABCabc]\](?=[ \t]|$)/.exec(rest);
+              if (prioMatch) {
+                const prioFrom = tokenTo + prioMatch.index;
+                const prioTo = prioFrom + prioMatch[0].length;
+                widgets.push({
+                  from: prioFrom,
+                  to: prioTo,
+                  dec: Decoration.replace({}),
+                });
+              }
+            }
           }
         } else if (!lineTouched) {
           widgets.push({
@@ -722,7 +743,8 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       const raw = event.dataTransfer?.getData(SPIRAL_SESSION_DRAG_MIME);
       if (!raw) return false;
       const session = decodeSessionDragPayload(raw);
-      const path = deps.getActiveFilePath();
+      const fieldPath = view.state.field(docField, false)?.path;
+      const path = fieldPath && fieldPath.length > 0 ? fieldPath : deps.getActiveFilePath();
       if (!session || !path || !deps.onSessionDroppedOnLine) return false;
       event.preventDefault();
       const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head;

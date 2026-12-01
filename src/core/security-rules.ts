@@ -240,21 +240,85 @@ function isDestructiveCommand(summary: string): boolean {
   );
 }
 
+function escapeRegexLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isPathLikeToken(candidate: string): boolean {
+  return (
+    candidate.startsWith("/")
+    || candidate.startsWith("~/")
+    || candidate.startsWith("./")
+    || candidate.startsWith("../")
+    || /^[A-Za-z]:[/\\]/.test(candidate)
+  );
+}
+
 /**
- * Extracts every path-like token from a command or tool summary (POSIX, `~/`, relative traversal, Windows).
+ * Extracts every path-like token from a command or tool summary (POSIX, `~/`, relative traversal, Windows),
+ * supporting quoted paths with spaces, Unicode/CJK path segments, and unquoted spaced workspace paths.
  */
-export function extractAllPaths(text: string): readonly string[] {
+export function extractAllPaths(text: string, workspacePath?: string): readonly string[] {
   const found: string[] = [];
   const seen = new Set<string>();
-  const pathPattern =
-    /(?:^|[\s"'=:(,])((?:~\/[^\s"'`;&|<>(),]+)|(?:[A-Za-z]:[\\/][^\s"'`;&|<>(),]+)|(?:\.\.(?:[/\\][^\s"'`;&|<>(),]+)+)|(?:\.\/[^\s"'`;&|<>(),]+)|(?:\/[A-Za-z0-9._@~+-]+(?:\/[A-Za-z0-9._@~+-]+)*))/g;
+  const chars = text.split("");
+  const maskSpan = (start: number, end: number): void => {
+    for (let i = start; i < end && i < chars.length; i += 1) {
+      chars[i] = " ";
+    }
+  };
+
+  // 1. Extract quoted paths ("..." or '...') first so spaces & Unicode inside quotes stay intact
+  const quotedPattern = /"([^"\r\n]+)"|'([^'\r\n]+)'/g;
   let match: RegExpExecArray | null;
-  while ((match = pathPattern.exec(text)) !== null) {
+  while ((match = quotedPattern.exec(text)) !== null) {
+    const inner = (match[1] ?? match[2] ?? "").trim();
+    if (!inner || !isPathLikeToken(inner)) continue;
+    if (/^https?:\/\//i.test(inner)) continue;
+    if (!seen.has(inner)) {
+      seen.add(inner);
+      found.push(inner);
+    }
+    maskSpan(match.index, match.index + match[0].length);
+  }
+
+  let remaining = chars.join("");
+
+  // 2. Preserve unquoted paths under a space-containing workspacePath (e.g. `Mobile Documents`, `My Projects`)
+  if (workspacePath && /\s/.test(workspacePath)) {
+    const normWs = normalizePathSlashes(workspacePath).replace(/\/+$/, "");
+    if (normWs) {
+      const wsEscaped = escapeRegexLiteral(normWs).replaceAll("/", "[/\\\\]");
+      const wsPattern = new RegExp(
+        `(?:^|[\\s"'=:(,])(${wsEscaped}(?:[/\\\\][^\\s"'\`;|&<>(),]+(?:[ \\t]+(?![/~-]|\\.\\.?[/\\\\]|[A-Za-z]:[/\\\\])[^\\s"'\`;|&<>(),]+)*)?)`,
+        "giu",
+      );
+      const remChars = remaining.split("");
+      while ((match = wsPattern.exec(remaining)) !== null) {
+        const candidate = match[1]?.trim();
+        if (!candidate) continue;
+        if (!seen.has(candidate)) {
+          seen.add(candidate);
+          found.push(candidate);
+        }
+        const start = match.index + match[0].indexOf(candidate);
+        for (let i = start; i < start + candidate.length && i < remChars.length; i += 1) {
+          remChars[i] = " ";
+        }
+      }
+      remaining = remChars.join("");
+    }
+  }
+
+  // 3. Extract remaining unquoted Unicode/ASCII path tokens
+  const pathPattern =
+    /(?:^|[\s"'=:(,])((?:~\/[^\s"'`;&|<>(),]+)|(?:[A-Za-z]:[\\/][^\s"'`;&|<>(),]+)|(?:\.\.(?:[/\\][^\s"'`;&|<>(),]+)+)|(?:\.\/[^\s"'`;&|<>(),]+)|(?:\/[\p{L}\p{N}._@~+-]+(?:\/[\p{L}\p{N}._@~+-]+)*))/gu;
+  while ((match = pathPattern.exec(remaining)) !== null) {
     const candidate = match[1]?.trim();
     if (!candidate) continue;
     // Ignore URL paths (`https://...`)
     const idx = match.index + match[0].indexOf(candidate);
-    const prefix = text.slice(Math.max(0, idx - 8), idx);
+    const prefix = remaining.slice(Math.max(0, idx - 8), idx);
     if (/https?:\/?$/i.test(prefix)) continue;
     if (!seen.has(candidate)) {
       seen.add(candidate);
@@ -535,7 +599,7 @@ export function classifyToolInvocationRisk(
 }> {
   const summary = rawSummary.trim();
   const hasCompoundMeta = COMPOUND_SHELL_META_PATTERN.test(summary);
-  const extractedPaths = extractAllPaths(summary);
+  const extractedPaths = extractAllPaths(summary, workspacePath);
   const canonicalPaths = extractedPaths.map((p) => canonicalizePath(p, workspacePath));
   const extractedPath = canonicalPaths[0];
   const matches: SecurityRuleMatch[] = [];
@@ -740,6 +804,9 @@ export function replaySecurityAudit(
   for (const session of inWindow) {
     const toolCalls = collectSessionToolCalls(session);
     for (const tc of toolCalls) {
+      if (tc.timestampEpochMs !== undefined && tc.timestampEpochMs < cutoffMs) {
+        continue;
+      }
       replayedToolCalls += 1;
       const rawText = `${tc.name} ${tc.summary ?? ""}`.trim();
       const classified = classifyToolInvocationRisk(tc.name, rawText, session.workspacePath);

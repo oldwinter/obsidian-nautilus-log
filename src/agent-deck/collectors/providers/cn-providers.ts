@@ -231,7 +231,12 @@ export const deepseekHarnessCollector: AgentCollector = Object.freeze({
         const raw = parseJsonlText(decompressed);
         if (raw.length === 0) continue;
         const normalized = normalizeDeepSeekHarnessRecords(raw);
-        const fallbackId = host.basename(host.dirname(filePath)) || host.basename(filePath).replace(/\.zstd$/i, "");
+        const parentDirName = host.basename(host.dirname(filePath));
+        const stem = host.basename(filePath).replace(/\.zstd$/i, "");
+        const fallbackId =
+          parentDirName && parentDirName !== "." && parentDirName.toLowerCase() !== "sessions"
+            ? parentDirName
+            : stem;
         const session = buildSessionFromTranscriptRecords(
           "deepseek-harness",
           filePath,

@@ -15,11 +15,12 @@ import {
   transitionLineToDoneWithRange,
   type NormalizeFuzzyPriorityOptions,
 } from "../core/task-state";
-import { detectLineEnding } from "../core/text-lines";
+import { detectLineEnding, isFenceClose, matchFenceOpen } from "../core/text-lines";
 import type { TaskPriority, TimingWriteStyle, V2TaskStatus } from "../core/v2-types";
 import {
   computeContentHash,
   locateAnchoredLine,
+  normalizeQueuePath,
   type BlockAnchor,
   type BlockMutationTransformResult,
   type BlockWriteOutcome,
@@ -228,6 +229,34 @@ export function setTaskPriorityInMarkdown(
   });
 }
 
+function findFrontmatterEndLine(lines: readonly string[]): number {
+  if (lines[0]?.replace(/^\uFEFF/, "") !== "---") return -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i] === "---" || lines[i] === "...") return i;
+  }
+  return -1;
+}
+
+function isLineInsideFence(lines: readonly string[], startFrom: number, targetLine: number): boolean {
+  let openFence: { char: "`" | "~"; length: number } | undefined;
+  for (let i = startFrom; i <= targetLine && i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (openFence) {
+      if (i === targetLine) return true;
+      if (isFenceClose(line, openFence.char, openFence.length)) {
+        openFence = undefined;
+      }
+      continue;
+    }
+    const opened = matchFenceOpen(line);
+    if (opened) {
+      openFence = { char: opened.char, length: opened.length };
+      if (i === targetLine) return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeFuzzyPriorityInMarkdown(
   markdown: string,
   lineNumber: number,
@@ -239,6 +268,16 @@ export function normalizeFuzzyPriorityInMarkdown(
     return Object.freeze({ ok: false, code: "line-out-of-range" });
   }
   const currentLine = lines[lineNumber]!;
+  if (options.expectedLineText !== undefined && currentLine !== options.expectedLineText) {
+    return Object.freeze({ ok: false, code: "source-changed" });
+  }
+  const fmEnd = findFrontmatterEndLine(lines);
+  if (fmEnd >= 0 && lineNumber <= fmEnd) {
+    return Object.freeze({ ok: true, changed: false, markdown });
+  }
+  if (isLineInsideFence(lines, fmEnd + 1, lineNumber)) {
+    return Object.freeze({ ok: true, changed: false, markdown });
+  }
   const result = normalizeFuzzyPriorityLine(currentLine, options);
   if (!result.changed) {
     return Object.freeze({ ok: true, changed: false, markdown });
@@ -349,7 +388,9 @@ export async function applyArchiveCompletedAiTasks(
   archivePath: string,
   dateKey: string,
 ): Promise<ArchiveTransactionOutcome> {
-  if (sourcePath === archivePath) {
+  const normalizedSource = normalizeQueuePath(sourcePath);
+  const normalizedArchive = normalizeQueuePath(archivePath);
+  if (normalizedSource === normalizedArchive) {
     return Object.freeze({
       ok: false,
       code: "write-failed",
@@ -357,11 +398,11 @@ export async function applyArchiveCompletedAiTasks(
     });
   }
 
-  // Acquire both file locks in deterministic lexicographical order to prevent AB/BA deadlocks
+  // Acquire both file locks in deterministic lexicographical order (using normalized keys) to prevent AB/BA deadlocks
   const [firstPath, secondPath] =
-    sourcePath.localeCompare(archivePath) < 0
-      ? [sourcePath, archivePath]
-      : [archivePath, sourcePath];
+    normalizedSource.localeCompare(normalizedArchive) < 0
+      ? [normalizedSource, normalizedArchive]
+      : [normalizedArchive, normalizedSource];
 
   return queue.enqueue(firstPath, () =>
     queue.enqueue(secondPath, async () => {

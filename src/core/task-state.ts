@@ -199,15 +199,34 @@ export interface FuzzyPriorityNormalizationResult {
 
 export interface NormalizeFuzzyPriorityOptions {
   readonly underTodosSection?: boolean;
+  readonly expectedLineText?: string;
+}
+
+function parseFuzzyPriorityToken(token: string): TaskPriority | undefined {
+  // Accept uppercase bare A/B/C (NEVER bare lowercase a/b/c which collides with English "a ...")
+  if (token === "A" || token === "B" || token === "C") return token;
+  // Accept explicit priority shorthands: [a]/[A], #a/#A, a./a:/a)/A./A:/A)
+  const explicitLetter = /^(?:\[([abcABC])\]|#([abcABC])|([abcABC])[.:)])$/.exec(token);
+  if (explicitLetter) {
+    const letter = (explicitLetter[1] ?? explicitLetter[2] ?? explicitLetter[3])!.toUpperCase();
+    return letter as TaskPriority;
+  }
+  // Accept P0 / P1 / P2 (case-insensitive)
+  const pMatch = /^[pP]([012])$/.exec(token);
+  if (pMatch) {
+    return pMatch[1] === "0" ? "A" : pMatch[1] === "1" ? "B" : "C";
+  }
+  return undefined;
 }
 
 /**
  * Normalizes quick fuzzy priority entry on line blur into canonical `[#A]` / `[#B]` / `[#C]`:
- * - `- todo a Write docs` -> `- TODO [#A] Write docs`
+ * - `- todo A Write docs` / `- todo [a] Write docs` / `- todo P0 Write docs` -> `- TODO [#A] Write docs`
  * - `- todoa Write docs` -> `- TODO [#A] Write docs`
- * - `- [ ] b Ship release` -> `- [ ] [#B] Ship release`
- * - `- DOING 14:05 a Debug parser` -> `- DOING 14:05 [#A] Debug parser`
- * - `- a Write docs` (when under `todos:` section) -> `- TODO [#A] Write docs`
+ * - `- [ ] B Ship release` / `- [ ] b. Ship release` -> `- [ ] [#B] Ship release`
+ * - `- DOING 14:05 C Debug parser` -> `- DOING 14:05 [#C] Debug parser`
+ * - `- A Write docs` (when under `todos:` section) -> `- TODO [#A] Write docs`
+ * Never turns bare lowercase `"a "` / `"b "` / `"c "` into priority badges.
  */
 export function normalizeFuzzyPriorityLine(
   line: string,
@@ -222,15 +241,17 @@ export function normalizeFuzzyPriorityLine(
     });
   }
 
-  // Case 1: `- [ ] a ...` or `- [ ] b ...`
-  const checkboxMatch = /^([ \t]*[-+*][ \t]+\[ \][ \t]+)([abcABC])([ \t]+.+)$/.exec(line);
+  // Case 1: `- [ ] A ...` / `- [ ] [a] ...` / `- [ ] P0 ...` / `- [ ] a. ...`
+  const checkboxMatch = /^([ \t]*[-+*][ \t]+\[ \][ \t]+)(\S+)([ \t]+.+)$/.exec(line);
   if (checkboxMatch) {
-    const priority = checkboxMatch[2]!.toUpperCase() as TaskPriority;
-    return Object.freeze({
-      changed: true,
-      line: `${checkboxMatch[1]}[#${priority}]${checkboxMatch[3]}`,
-      priority,
-    });
+    const priority = parseFuzzyPriorityToken(checkboxMatch[2]!);
+    if (priority) {
+      return Object.freeze({
+        changed: true,
+        line: `${checkboxMatch[1]}[#${priority}]${checkboxMatch[3]}`,
+        priority,
+      });
+    }
   }
 
   // Case 2: `- todoa ...` / `- todob ...` / `- todoc ...`
@@ -244,31 +265,35 @@ export function normalizeFuzzyPriorityLine(
     });
   }
 
-  // Case 3: `- <KEYWORD> [HH:MM[-HH:MM]] a ...`
+  // Case 3: `- <KEYWORD> [HH:MM[-HH:MM]] <PRIORITY_TOKEN> ...`
   const keywordMatch =
-    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)((?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+)([abcABC])([ \t]+.+)$/i.exec(
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)((?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+)(\S+)([ \t]+.+)$/i.exec(
       line,
     );
   if (keywordMatch) {
-    const keyword = keywordMatch[2]!.toUpperCase() as V2TaskStatus;
-    const priority = keywordMatch[5]!.toUpperCase() as TaskPriority;
-    return Object.freeze({
-      changed: true,
-      line: `${keywordMatch[1]}${keyword}${keywordMatch[3]}${keywordMatch[4]}[#${priority}]${keywordMatch[6]}`,
-      priority,
-    });
-  }
-
-  // Case 4: `- a ...` directly under `todos:` section
-  if (options.underTodosSection) {
-    const bareMatch = /^([ \t]*[-+*][ \t]+)([abcABC])([ \t]+.+)$/.exec(line);
-    if (bareMatch) {
-      const priority = bareMatch[2]!.toUpperCase() as TaskPriority;
+    const priority = parseFuzzyPriorityToken(keywordMatch[5]!);
+    if (priority) {
+      const keyword = keywordMatch[2]!.toUpperCase() as V2TaskStatus;
       return Object.freeze({
         changed: true,
-        line: `${bareMatch[1]}TODO [#${priority}]${bareMatch[3]}`,
+        line: `${keywordMatch[1]}${keyword}${keywordMatch[3]}${keywordMatch[4]}[#${priority}]${keywordMatch[6]}`,
         priority,
       });
+    }
+  }
+
+  // Case 4: `- A ...` / `- [a] ...` / `- P0 ...` directly under `todos:` section
+  if (options.underTodosSection) {
+    const bareMatch = /^([ \t]*[-+*][ \t]+)(\S+)([ \t]+.+)$/.exec(line);
+    if (bareMatch) {
+      const priority = parseFuzzyPriorityToken(bareMatch[2]!);
+      if (priority) {
+        return Object.freeze({
+          changed: true,
+          line: `${bareMatch[1]}TODO [#${priority}]${bareMatch[3]}`,
+          priority,
+        });
+      }
     }
   }
 

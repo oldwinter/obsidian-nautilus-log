@@ -106,31 +106,78 @@ function statusLabelKey(status: SessionStatus): keyof AgentDeckCatalog {
   return "status.completed";
 }
 
-function buildSessionTree(
+function sessionTreeKey(session: Readonly<{ readonly provider: string; readonly sessionId: string }>): string {
+  return `${session.provider}::${session.sessionId}`;
+}
+
+export function buildSessionTree(
   sessions: readonly DeduplicatedSession[],
 ): readonly Readonly<{ readonly session: DeduplicatedSession; readonly depth: number }>[] {
-  const byId = new Map(sessions.map((s) => [s.sessionId, s]));
+  const byKey = new Map<string, DeduplicatedSession>();
+  const keysBySessionId = new Map<string, string[]>();
+  for (const s of sessions) {
+    const key = sessionTreeKey(s);
+    if (!byKey.has(key)) {
+      byKey.set(key, s);
+      const list = keysBySessionId.get(s.sessionId) ?? [];
+      list.push(key);
+      keysBySessionId.set(s.sessionId, list);
+    }
+  }
+
+  const resolveParentKey = (session: DeduplicatedSession): string | undefined => {
+    const pid = session.parentSessionId;
+    if (!pid || pid === session.sessionId) return undefined;
+    const selfKey = sessionTreeKey(session);
+    const sameProviderKey = `${session.provider}::${pid}`;
+    if (sameProviderKey !== selfKey && byKey.has(sameProviderKey)) {
+      return sameProviderKey;
+    }
+    const candidates = (keysBySessionId.get(pid) ?? []).filter((k) => k !== selfKey);
+    return candidates.length === 1 ? candidates[0] : undefined;
+  };
+
   const childrenMap = new Map<string, DeduplicatedSession[]>();
   const roots: DeduplicatedSession[] = [];
+  const uniqueSessions = [...byKey.values()];
 
-  for (const session of sessions) {
-    if (session.parentSessionId && byId.has(session.parentSessionId)) {
-      const list = childrenMap.get(session.parentSessionId) ?? [];
+  for (const session of uniqueSessions) {
+    const parentKey = resolveParentKey(session);
+    if (parentKey) {
+      const list = childrenMap.get(parentKey) ?? [];
       list.push(session);
-      childrenMap.set(session.parentSessionId, list);
+      childrenMap.set(parentKey, list);
     } else {
       roots.push(session);
     }
   }
 
   const ordered: Array<{ readonly session: DeduplicatedSession; readonly depth: number }> = [];
-  const visit = (node: DeduplicatedSession, depth: number): void => {
+  const visited = new Set<string>();
+  const visit = (node: DeduplicatedSession, depth: number, stack: Set<string>): void => {
+    const key = sessionTreeKey(node);
+    if (visited.has(key) || stack.has(key)) return;
+    visited.add(key);
+    stack.add(key);
     ordered.push(Object.freeze({ session: node, depth }));
-    for (const child of childrenMap.get(node.sessionId) ?? []) {
-      visit(child, Math.min(3, depth + 1));
+    for (const child of childrenMap.get(key) ?? []) {
+      visit(child, Math.min(3, depth + 1), stack);
     }
+    stack.delete(key);
   };
-  for (const root of roots) visit(root, 0);
+
+  for (const root of roots) {
+    visit(root, 0, new Set<string>());
+  }
+
+  // Promote any unvisited cyclic components (e.g. A <-> B) so no sessions are silently dropped (`P1-18`)
+  for (const session of uniqueSessions) {
+    const key = sessionTreeKey(session);
+    if (!visited.has(key)) {
+      visit(session, 0, new Set<string>());
+    }
+  }
+
   return Object.freeze(ordered);
 }
 
@@ -164,6 +211,7 @@ export function mountAgentDeckSurface(
     error: "",
   };
   const replyDrafts = new Map<string, string>();
+  let passiveToggleInFlight = false;
   let destroyed = false;
 
   const permanentCleanups: Array<() => void> = [];
@@ -815,14 +863,26 @@ export function mountAgentDeckSurface(
     passiveTitle.textContent = messages.t("agentDeck", "passive.title");
     const passiveToggle = el(doc, "button", "spiral-day-deck__mini-btn");
     passiveToggle.type = "button";
+    passiveToggle.disabled = passiveToggleInFlight;
     passiveToggle.dataset.passiveToggle = String(settings.passiveAutoLogEnabled);
     passiveToggle.textContent = messages.t(
       "agentDeck",
       settings.passiveAutoLogEnabled ? "passive.toggleOn" : "passive.toggleOff",
     );
-    bind(passiveToggle, "click", () =>
-      void options.onTogglePassiveAutoLog?.(!settings.passiveAutoLogEnabled),
-    );
+    bind(passiveToggle, "click", () => {
+      if (passiveToggleInFlight) return;
+      passiveToggleInFlight = true;
+      passiveToggle.disabled = true;
+      void Promise.resolve(options.onTogglePassiveAutoLog?.(!settings.passiveAutoLogEnabled))
+        .catch(() => undefined)
+        .finally(() => {
+          passiveToggleInFlight = false;
+          if (!destroyed) {
+            passiveToggle.disabled = false;
+            render();
+          }
+        });
+    });
     passiveHeader.append(passiveTitle, passiveToggle);
     passiveSection.append(passiveHeader);
 

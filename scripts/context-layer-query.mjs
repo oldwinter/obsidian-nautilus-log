@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const SKIP_DIRS = new Set([".obsidian", ".git", ".trash", "node_modules", ".stfolder"]);
 const EXCLUDED_VAULT_PREFIXES = ["agent deck/派发/", "agent deck/长回复/"];
 const AI_CHILD_MARKER_RE =
-  /^[ \t]*[-+*][ \t]+(?:🤖|🔗|⏱|❓|✍️|⬆️|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,2}[ \t])/;
+  /^[ \t]*[-+*][ \t]+(?:🤖|🔗|⏱|❓|✍️|⬆️|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t])/;
 const PRIVATE_BLOCK_MARKER_RE = /<!--\s*(?:private|spiral-day:private|encrypted)\s*-->|%%[ \t]*private[ \t]*%%/i;
 const PRIVATE_TAG_RE = /(?:^|[\s,(（])#private(?:\/[^\s,.)），。；;]+)?(?=$|[\s,.)），。；;])/i;
 const MIN_FUZZY_TRIGRAM_OVERLAP_RATIO = 0.25;
@@ -125,10 +125,10 @@ function isPrivateMarkdown(relPath, content) {
         bodyStart = i + 1;
         break;
       }
-      if (/^[ \t]*private[ \t]*:[ \t]*true(?=[ \t]*(?:#.*)?$)/i.test(line)) return true;
+      if (/^[ \t]*private[ \t]*:[ \t]*(?:true|"true"|'true')(?=[ \t]*(?:#.*)?$)/i.test(line)) return true;
       const trimmed = line.trim();
       if (!inTagsList) {
-        const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+        const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
         if (inlineMatch) {
           const rest = (inlineMatch[1] ?? "").trim();
           if (rest === "" || rest.startsWith("#")) {
@@ -146,7 +146,7 @@ function isPrivateMarkdown(relPath, content) {
         if (/^#?private(?:\/.+)?$/i.test(item)) return true;
       } else if (trimmed.length > 0 && !trimmed.startsWith("#")) {
         inTagsList = false;
-        const inlineMatch = /^tags[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
+        const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
         if (inlineMatch?.[1] && inlineYamlTagsHasPrivate(inlineMatch[1])) return true;
       }
     }
@@ -214,7 +214,15 @@ function parseFrontmatterFields(content) {
   return fields;
 }
 
-function walkVaultMarkdownStats(vaultDir, currentDir = vaultDir, results = []) {
+function walkVaultMarkdownStats(vaultDir, currentDir = vaultDir, results = [], visitedDirs = new Set()) {
+  if (visitedDirs.size === 0) {
+    try {
+      const rootStat = statSync(currentDir);
+      visitedDirs.add(`${rootStat.dev}:${rootStat.ino}`);
+    } catch {
+      return results;
+    }
+  }
   let entries;
   try {
     entries = readdirSync(currentDir, { withFileTypes: true });
@@ -224,13 +232,33 @@ function walkVaultMarkdownStats(vaultDir, currentDir = vaultDir, results = []) {
   for (const entry of entries) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
-    if (entry.isDirectory()) {
-      walkVaultMarkdownStats(vaultDir, full, results);
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    let resolvedStat = null;
+    if (entry.isSymbolicLink()) {
+      try {
+        resolvedStat = statSync(full);
+        isDir = resolvedStat.isDirectory();
+        isFile = resolvedStat.isFile();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) {
+      try {
+        const dirStat = resolvedStat ?? statSync(full);
+        const dirKey = `${dirStat.dev}:${dirStat.ino}`;
+        if (visitedDirs.has(dirKey)) continue;
+        visitedDirs.add(dirKey);
+      } catch {
+        continue;
+      }
+      walkVaultMarkdownStats(vaultDir, full, results, visitedDirs);
+    } else if (isFile && entry.name.toLowerCase().endsWith(".md")) {
       const relPath = path.relative(vaultDir, full).replaceAll("\\", "/");
       if (isExcludedAutoArtifact(relPath)) continue;
       try {
-        const st = statSync(full);
+        const st = resolvedStat ?? statSync(full);
         if (st.size > 2 * 1024 * 1024) continue;
         results.push({ relPath, full, mtimeMs: st.mtimeMs, size: st.size });
       } catch {

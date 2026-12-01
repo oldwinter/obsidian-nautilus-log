@@ -136,6 +136,8 @@ export function mountDashboardSurface(
       btn.textContent = messages.t("insights", key);
       bind(btn, "click", () => {
         preset = id;
+        customStartDate = "";
+        customEndDate = "";
         render();
       });
       rangeRow.append(btn);

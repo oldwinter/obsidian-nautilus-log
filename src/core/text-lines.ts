@@ -22,7 +22,7 @@ export function detectLineEnding(markdown: string): "\r\n" | "\n" {
 function measureLeadingIndent(ws: string): number {
   let width = 0;
   for (let i = 0; i < ws.length; i += 1) {
-    width += ws[i] === "\t" ? 2 : 1;
+    width = ws[i] === "\t" ? width + (4 - (width % 4)) : width + 1;
   }
   return width;
 }

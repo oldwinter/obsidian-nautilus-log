@@ -42,7 +42,7 @@ test("interval-union duration, cache hit rate, cylinder gauge, compact tokens, a
 });
 
 test("multi-session combiner and 24h concurrency buckets compute exact overlap minutes and peak concurrency", () => {
-  const dayStart = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const dayStart = new Date(2026, 11, 1, 0, 0, 0).getTime();
   const h = (hour: number, min = 0) => dayStart + (hour * 60 + min) * 60_000;
 
   const sessions: readonly CollectedSession[] = [

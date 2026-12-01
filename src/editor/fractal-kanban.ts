@@ -121,6 +121,7 @@ export interface KanbanCardModel {
   readonly isMirror: boolean;
   readonly sourcePath: string;
   readonly lineNumber?: number;
+  readonly rawLine?: string;
   readonly blockId?: string;
   readonly mirrorCard?: ResolvedMirrorCard;
   readonly conclusion?: string;
@@ -182,6 +183,7 @@ export function buildKanbanCards(
         isMirror: false,
         sourcePath: child.path,
         lineNumber: child.lineNumber,
+        rawLine: child.rawFirstLine,
         ...(child.blockId ? { blockId: child.blockId } : {}),
         ...(conclusion ? { conclusion } : {}),
       }),
@@ -709,7 +711,7 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
       const mirrorSig = mirrors
         .map((m) => `${m.resolvedPath}:${m.ref.targetBlockId}:${m.status}:${m.title}:${m.available ? 1 : 0}:${m.priority ?? ""}:${m.provider ?? ""}`)
         .join(",");
-      const sig = `${key}|${locale}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${parentNode.mirrorRefs.length}|${mirrors.length}|${parentNode.children.map((c) => `${c.status}:${c.title}`).join(",")}|${mirrorSig}`;
+      const sig = `${key}|L${parentNode.lineNumber}|${parentNode.title}|${locale}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${parentNode.mirrorRefs.length}|${mirrors.length}|${parentNode.children.map((c) => `L${c.lineNumber}:${c.status}:${c.priority ?? ""}:${c.mention?.provider ?? ""}:${c.title}`).join(",")}|${mirrorSig}`;
       const renderOpts: RenderFractalKanbanOptions = {
         path,
         parentNode,

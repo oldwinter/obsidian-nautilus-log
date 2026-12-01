@@ -138,6 +138,10 @@ export function locateAnchoredLine(markdown: string, anchor: BlockAnchor): Ancho
   return Object.freeze({ ok: false, code: "anchor-missing" });
 }
 
+export function normalizeQueuePath(rawPath: string): string {
+  return rawPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
 /**
  * Per-file FIFO atomic write queue.
  * Guarantees concurrent operations targeting the same Markdown note execute strictly sequentially,
@@ -151,17 +155,18 @@ export class BlockWriteQueue {
   }
 
   enqueue<T>(path: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.#tails.get(path) ?? Promise.resolve();
+    const lockKey = normalizeQueuePath(path);
+    const previous = this.#tails.get(lockKey) ?? Promise.resolve();
     const run = previous.catch(() => undefined).then(operation);
     const cleanup = run.then(
       () => {
-        if (this.#tails.get(path) === cleanup) this.#tails.delete(path);
+        if (this.#tails.get(lockKey) === cleanup) this.#tails.delete(lockKey);
       },
       () => {
-        if (this.#tails.get(path) === cleanup) this.#tails.delete(path);
+        if (this.#tails.get(lockKey) === cleanup) this.#tails.delete(lockKey);
       },
     );
-    this.#tails.set(path, cleanup);
+    this.#tails.set(lockKey, cleanup);
     return run;
   }
 

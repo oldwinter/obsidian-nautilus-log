@@ -69,9 +69,13 @@ function pickFailoverProvider(
   return undefined;
 }
 
+function sanitizeOneLine(raw: string): string {
+  return raw.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
 /**
  * Writes the parent project task + staged child subtask lines (`B1/B2/B3` badges) into the target note
- * atomically via `BlockWriteQueue`.
+ * atomically via `BlockWriteQueue`, preserving the file's existing line ending (LF/CRLF).
  */
 async function writeSquadSubtasksToNote(
   queue: BlockWriteQueue,
@@ -84,26 +88,31 @@ async function writeSquadSubtasksToNote(
 ): Promise<ReadonlyMap<string, string>> {
   const blockIds = new Map<string, string>();
   const parentBlockId = `${runPrefix}-root`;
+  const safeProject = sanitizeOneLine(projectName) || "Untitled Project";
+  const safeGoal = sanitizeOneLine(goal) || safeProject;
 
   const childLines = subtasks.map((sub, idx) => {
     const childId = `${runPrefix}-t${idx + 1}`;
     blockIds.set(sub.id, childId);
-    return `  - TODO [B${sub.batch}] @${sub.provider} ${sub.title} ^${childId}`;
+    return `  - TODO [B${sub.batch}] @${sub.provider} ${sanitizeOneLine(sub.title)} ^${childId}`;
   });
-  const blockText = [
-    `- DOING [#A] [[${projectName}]] ${goal} ^${parentBlockId}`,
+  const blockLines = [
+    `- DOING [#A] [[${safeProject}]] ${safeGoal} ^${parentBlockId}`,
     ...childLines,
-  ].join("\n");
+  ];
 
   await queue.enqueue(targetNotePath, async () => {
     const existing = await port.read(targetNotePath);
     if (existing === undefined) {
       if (!port.create) return;
-      await port.create(targetNotePath, `# ${projectName}\n\n${blockText}\n`);
+      await port.create(targetNotePath, `# ${safeProject}\n\n${blockLines.join("\n")}\n`);
       return;
     }
-    const sep = existing.endsWith("\n") ? "\n" : "\n\n";
-    await port.write(targetNotePath, existing, `${existing}${sep}${blockText}\n`);
+    const eol = detectLineEnding(existing);
+    const blockText = blockLines.join(eol);
+    const endsWithNewline = existing.endsWith("\r\n") || existing.endsWith("\n");
+    const sep = endsWithNewline ? eol : `${eol}${eol}`;
+    await port.write(targetNotePath, existing, `${existing}${sep}${blockText}${eol}`);
   });
 
   return blockIds;
@@ -128,7 +137,7 @@ async function appendFollowUpSubtasksToNote(
     const childId = `${runId}-f${followUpRound}-t${idx + 1}`;
     blockIds.set(sub.id, childId);
     const mention = sub.model ? `@${sub.provider}/${sub.model}` : `@${sub.provider}`;
-    linesToInsert.push(`  - TODO [F${followUpRound}] ${mention} ${sub.title} ^${childId}`);
+    linesToInsert.push(`  - TODO [F${followUpRound}] ${mention} ${sanitizeOneLine(sub.title)} ^${childId}`);
   });
   if (linesToInsert.length === 0) return;
 

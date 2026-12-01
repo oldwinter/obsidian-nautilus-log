@@ -371,16 +371,25 @@ function sweepWindowStats(
 export function computeHourlyConcurrencyBuckets(
   sessions: readonly CollectedSession[],
   dayStartEpochMs: number,
+  dayEndEpochMs = dayStartEpochMs + 24 * 3_600_000,
+  hourOfEpochMs: (epochMs: number) => number = (ms) => new Date(ms).getHours(),
 ): readonly HourlyConcurrencyBucket[] {
   const perSessionIntervals = sessions.map((session) => ({
     provider: session.provider,
     intervals: mergeTimeIntervals(extractSessionIntervals(session)),
   }));
 
-  const buckets: HourlyConcurrencyBucket[] = [];
-  for (let hour = 0; hour < 24; hour += 1) {
-    const hourStart = dayStartEpochMs + hour * 3_600_000;
-    const hourEnd = hourStart + 3_600_000;
+  const byHour = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    activeMs: 0,
+    concurrentMs: 0,
+    peakConcurrency: 0,
+    providers: new Set<AgentProviderId>(),
+  }));
+
+  const safeEnd = Math.max(dayStartEpochMs + 3_600_000, dayEndEpochMs);
+  for (let hourStart = dayStartEpochMs; hourStart < safeEnd; hourStart += 3_600_000) {
+    const hourEnd = Math.min(safeEnd, hourStart + 3_600_000);
     const clipped: TimeRangeInterval[] = [];
     const providerSet = new Set<AgentProviderId>();
 
@@ -395,24 +404,35 @@ export function computeHourlyConcurrencyBuckets(
       }
     }
 
+    const wallHour = ((Math.floor(hourOfEpochMs(hourStart)) % 24) + 24) % 24;
+    const target = byHour[wallHour]!;
     const stats = sweepWindowStats(clipped);
-    buckets.push(
-      Object.freeze({
-        hour,
-        activeMinutes: Math.round(stats.activeMs / 60_000),
-        concurrentMinutes: Math.round(stats.concurrentMs / 60_000),
-        peakConcurrency: stats.peakConcurrency,
-        providers: Object.freeze([...providerSet].sort()),
-      }),
-    );
+    target.activeMs += stats.activeMs;
+    target.concurrentMs += stats.concurrentMs;
+    if (stats.peakConcurrency > target.peakConcurrency) {
+      target.peakConcurrency = stats.peakConcurrency;
+    }
+    for (const p of providerSet) target.providers.add(p);
   }
-  return Object.freeze(buckets);
+
+  return Object.freeze(
+    byHour.map((h) =>
+      Object.freeze({
+        hour: h.hour,
+        activeMinutes: Math.round(h.activeMs / 60_000),
+        concurrentMinutes: Math.round(h.concurrentMs / 60_000),
+        peakConcurrency: h.peakConcurrency,
+        providers: Object.freeze([...h.providers].sort()),
+      }),
+    ),
+  );
 }
 
 export interface AgentDeckDayMetricsOptions {
   readonly dayStartEpochMs: number;
   readonly dayEndEpochMs?: number;
   readonly previousSevenDayDailyMinutes?: readonly number[];
+  readonly hourOfEpochMs?: (epochMs: number) => number;
 }
 
 export function computeAgentDeckDayMetrics(
@@ -425,7 +445,12 @@ export function computeAgentDeckDayMetrics(
     (s) => s.lastActiveAtEpochMs >= options.dayStartEpochMs && s.startedAtEpochMs < dayEndEpochMs,
   );
   const combined = combineTaskSessionMetrics(todaySessions, { window });
-  const hourlyBuckets = computeHourlyConcurrencyBuckets(todaySessions, options.dayStartEpochMs);
+  const hourlyBuckets = computeHourlyConcurrencyBuckets(
+    todaySessions,
+    options.dayStartEpochMs,
+    dayEndEpochMs,
+    options.hourOfEpochMs,
+  );
   const maxConcurrency = hourlyBuckets.reduce((max, b) => Math.max(max, b.peakConcurrency), 0);
   const runningCount = todaySessions.filter((s) => s.status === "running").length;
   const waitingCount = todaySessions.filter((s) => s.status === "waiting-reply").length;

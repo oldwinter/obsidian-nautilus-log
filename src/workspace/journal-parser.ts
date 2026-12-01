@@ -187,7 +187,7 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
     }
 
     if (line.trim() === "") {
-      taskStack.length = 0;
+      // Preserve loose-list hierarchy until the next non-empty line's indentation proves the list ended
       continue;
     }
 
@@ -269,8 +269,9 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
     }
 
     if (parsed.timeRange && parsed.indent <= 3) {
-      const endMinutes = parsed.timeRange.endMinutes;
       const startMinutes = parsed.timeRange.startMinutes;
+      const rawEnd = parsed.timeRange.endMinutes;
+      const endMinutes = rawEnd < startMinutes ? rawEnd + 1440 : rawEnd;
       if (endMinutes > startMinutes) {
         fixedEvents.push(
           Object.freeze({
@@ -375,7 +376,9 @@ function walkTasks(
  */
 export function extractInnerTrackSpansFromJournal(
   doc: JournalDocument,
+  dayCutoffHour = 0,
 ): readonly InnerTrackSpan[] {
+  const cutoffMin = Math.max(0, Math.min(12, Math.floor(dayCutoffHour))) * 60;
   const spans: InnerTrackSpan[] = [];
   walkTasks(doc.tasks, (task) => {
     if (!task.isAiLinked) return;
@@ -385,10 +388,17 @@ export function extractInnerTrackSpansFromJournal(
 
     if (task.timingBlocks.length > 0) {
       task.timingBlocks.forEach((timing, index) => {
-        let effectiveEnd = timing.endMinutes;
-        if (effectiveEnd <= timing.startMinutes) {
+        const startMinutes =
+          cutoffMin > 0 && timing.startMinutes < cutoffMin
+            ? timing.startMinutes + 1440
+            : timing.startMinutes;
+        let effectiveEnd =
+          cutoffMin > 0 && timing.endMinutes < cutoffMin
+            ? timing.endMinutes + 1440
+            : timing.endMinutes;
+        if (effectiveEnd <= startMinutes) {
           if (timing.durationMinutes > 0) {
-            effectiveEnd = 1440;
+            effectiveEnd = cutoffMin > 0 ? startMinutes + timing.durationMinutes : 1440;
           } else {
             return;
           }
@@ -401,7 +411,7 @@ export function extractInnerTrackSpansFromJournal(
             sessionId,
             provider,
             title: task.title,
-            startMinutes: timing.startMinutes,
+            startMinutes,
             endMinutes: effectiveEnd,
             status: task.status,
             ...(includeTokens && task.tokens !== undefined ? { tokens: task.tokens } : {}),
@@ -415,20 +425,30 @@ export function extractInnerTrackSpansFromJournal(
     }
 
     if (task.timeRange) {
+      const startMinutes =
+        cutoffMin > 0 && task.timeRange.startMinutes < cutoffMin
+          ? task.timeRange.startMinutes + 1440
+          : task.timeRange.startMinutes;
+      const mappedEnd =
+        cutoffMin > 0 && task.timeRange.endMinutes < cutoffMin
+          ? task.timeRange.endMinutes + 1440
+          : task.timeRange.endMinutes;
       const effectiveEnd =
-        task.timeRange.endMinutes > task.timeRange.startMinutes
-          ? task.timeRange.endMinutes
+        mappedEnd > startMinutes
+          ? mappedEnd
           : task.timeRange.endMinutes < task.timeRange.startMinutes
-            ? 1440
-            : task.timeRange.endMinutes;
-      if (effectiveEnd > task.timeRange.startMinutes) {
+            ? cutoffMin > 0
+              ? task.timeRange.endMinutes + 1440
+              : 1440
+            : mappedEnd;
+      if (effectiveEnd > startMinutes) {
         spans.push(
           Object.freeze({
             id: `${task.id}-range`,
             sessionId,
             provider,
             title: task.title,
-            startMinutes: task.timeRange.startMinutes,
+            startMinutes,
             endMinutes: effectiveEnd,
             status: task.status,
             ...(task.tokens !== undefined ? { tokens: task.tokens } : {}),

@@ -2,6 +2,7 @@ import type { CollectedSession } from "../agent-deck/collectors/collector-types"
 import {
   combineTaskSessionMetrics,
   computeHourlyConcurrencyBuckets,
+  extractSessionIntervals,
   formatMetricTokens,
   type HourlyConcurrencyBucket,
   type TimeRangeInterval,
@@ -330,7 +331,11 @@ export function buildCollaborationDashboard(
       (s) => s.lastActiveAtEpochMs >= slot.dayStartEpochMs && s.startedAtEpochMs < slot.dayEndEpochMs,
     );
     if (daySessions.length === 0) continue;
-    const dayBuckets = computeHourlyConcurrencyBuckets(daySessions, slot.dayStartEpochMs);
+    const dayBuckets = computeHourlyConcurrencyBuckets(
+      daySessions,
+      slot.dayStartEpochMs,
+      slot.dayEndEpochMs,
+    );
     for (const b of dayBuckets) {
       const target = aggHours[b.hour]!;
       target.activeMinutes += b.activeMinutes;
@@ -425,46 +430,48 @@ export function buildCollaborationDashboard(
       const m = combineTaskSessionMetrics(list, { window: rangeWindow });
       const workspacePath = list.find((s) => s.workspacePath)?.workspacePath;
 
-      const byDate = new Map<string, CollectedSession[]>();
-      for (const s of list) {
-        const key = formatCalendarDateKey(effectiveLogicalDayAt(s.startedAtEpochMs, cutoffHour));
-        const group = byDate.get(key) ?? [];
-        group.push(s);
-        byDate.set(key, group);
-      }
-
-      const dayGroups: ProjectDrilldownDayGroup[] = [...byDate.entries()]
-        .sort((a, b) => b[0].localeCompare(a[0]))
-        .map(([dateKey, dayList]) => {
-          const parsedDay = parseCalendarDateKey(dateKey);
-          const dayWin: TimeRangeInterval = parsedDay
-            ? {
-                startMs: Math.max(rangeStartMs, dayBoundaryEpochMs(parsedDay, cutoffHour)),
-                endMs: Math.min(rangeEndMs, dayBoundaryEpochMs(shiftCalendarDay(parsedDay, 1), cutoffHour)),
-              }
-            : rangeWindow;
-          const dm = combineTaskSessionMetrics(dayList, { window: dayWin });
-          const refs: ProjectDrilldownSessionRef[] = dayList.map((s) => {
-            const sm = combineTaskSessionMetrics([s], { window: dayWin });
-            return Object.freeze({
+      const dayGroups: ProjectDrilldownDayGroup[] = [];
+      for (const slot of [...daySlots].reverse()) {
+        const dayWin: TimeRangeInterval = {
+          startMs: slot.dayStartEpochMs,
+          endMs: slot.dayEndEpochMs,
+        };
+        const overlappingSessions: CollectedSession[] = [];
+        const refs: ProjectDrilldownSessionRef[] = [];
+        for (const s of list) {
+          if (s.lastActiveAtEpochMs < dayWin.startMs || s.startedAtEpochMs >= dayWin.endMs) continue;
+          const intervals = extractSessionIntervals(s);
+          const hasOverlap = intervals.some(
+            (iv) => Math.min(dayWin.endMs, iv.endMs) > Math.max(dayWin.startMs, iv.startMs),
+          );
+          const sm = combineTaskSessionMetrics([s], { window: dayWin });
+          if (!hasOverlap && sm.dedupActiveMinutes <= 0) continue;
+          overlappingSessions.push(s);
+          refs.push(
+            Object.freeze({
               sessionId: s.sessionId,
               provider: s.provider,
               title: s.title,
-              dateKey,
+              dateKey: slot.dateKey,
               activeMinutes: sm.dedupActiveMinutes,
               tokens: sm.totalTokens,
               ...(s.boundNotePath ? { boundNotePath: s.boundNotePath } : {}),
               ...(s.boundBlockId ? { boundBlockId: s.boundBlockId } : {}),
               ...(s.workspacePath ? { workspacePath: s.workspacePath } : {}),
-            });
-          });
-          return Object.freeze({
-            dateKey,
+            }),
+          );
+        }
+        if (refs.length === 0) continue;
+        const dm = combineTaskSessionMetrics(overlappingSessions, { window: dayWin });
+        dayGroups.push(
+          Object.freeze({
+            dateKey: slot.dateKey,
             activeMinutes: dm.dedupActiveMinutes,
             tokens: dm.totalTokens,
             sessions: Object.freeze(refs),
-          });
-        });
+          }),
+        );
+      }
 
       return Object.freeze({
         projectName,

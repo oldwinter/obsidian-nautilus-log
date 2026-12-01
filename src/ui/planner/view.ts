@@ -1907,8 +1907,32 @@ class PlannerSurfaceController implements PlannerSurface {
     for (const item of model.items) svg.append(this.#renderTimelineTarget(item, model.mode, projection, v2Snapshot));
     if (this.#v2 && v2Snapshot) {
       const playbackMinute = this.#playbackFrame?.minute;
+      const preset = v2Snapshot.schedulePreset ?? "standard";
+      const cutoffCfg = resolveDayCutoffConfig(preset, {
+        startHour: Math.floor(model.geometry.bounds.startMinutes / 60),
+        endHour: Math.ceil(model.geometry.bounds.endMinutes / 60),
+        cutoffHour: v2Snapshot.dayCutoffHour ?? 4,
+      });
+      const displayPomoState =
+        cutoffCfg.cutoffHour > 0
+          ? Object.freeze({
+              ...v2Snapshot.pomodoroState,
+              startMinutesOfDay:
+                v2Snapshot.pomodoroState.startMinutesOfDay !== null
+                  ? mapToExtendedDayMinute(v2Snapshot.pomodoroState.startMinutesOfDay, cutoffCfg)
+                  : null,
+              completedArcs: Object.freeze(
+                v2Snapshot.pomodoroState.completedArcs.map((arc) => {
+                  const mappedStart = mapToExtendedDayMinute(arc.startMinutes, cutoffCfg);
+                  const rawEnd = mapToExtendedDayMinute(arc.endMinutes, cutoffCfg);
+                  const mappedEnd = rawEnd <= mappedStart ? mappedStart + arc.durationMinutes : rawEnd;
+                  return Object.freeze({ ...arc, startMinutes: mappedStart, endMinutes: mappedEnd });
+                }),
+              ),
+            })
+          : v2Snapshot.pomodoroState;
       const pomoProjection = projectPomodoro(
-        v2Snapshot.pomodoroState,
+        displayPomoState,
         v2Snapshot.nowEpochMs,
         v2Snapshot.journal.fixedEvents,
         model.geometry.bounds,
@@ -1916,7 +1940,7 @@ class PlannerSurfaceController implements PlannerSurface {
       svg.append(
         renderPomodoroRailLayer(document, model.geometry, {
           projection: pomoProjection,
-          completedArcs: v2Snapshot.pomodoroState.completedArcs,
+          completedArcs: displayPomoState.completedArcs,
           ...(playbackMinute !== undefined ? { playbackMinute } : {}),
           formatOverlapNote: (titles) =>
             this.#messages.t("planner", "v2.pomoOverlapDetail", { titles }),

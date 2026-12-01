@@ -1,9 +1,12 @@
-import { parseWikiLinks } from "../../core/grammar-v2";
+import { indentationWidth, parseWikiLinks } from "../../core/grammar-v2";
 import { redactText } from "../../core/redactor";
 import type { JournalTaskNode, MemoryEntry } from "../../core/v2-types";
 import { parseJournalDocument } from "../../workspace/journal-parser";
 import {
   filterContextNotesForPrivacy,
+  isAiChildMarkerLine,
+  isNoteLevelPrivate,
+  isPrivateLine,
   isPrivateNote,
   type CandidateContextNote,
 } from "../../workspace/privacy-filter";
@@ -197,25 +200,54 @@ export async function composeDispatchContext(
 
   const task = found?.task;
   const ancestors = found?.ancestors ?? [];
-  const taskTitle = task?.title ?? fallbackRawLine.replace(/^[ \t]*[-+*][ \t]+/, "").trim();
-  const parentBreadcrumbs = ancestors.map((a) => a.title);
+  const sourceIsPrivate =
+    isNoteLevelPrivate(sourcePath, markdown, options.excludeGlobs)
+    || isPrivateLine(fallbackRawLine)
+    || ancestors.some((a) => isPrivateLine(a.rawFirstLine));
+  const rawTaskTitle = task?.title ?? fallbackRawLine.replace(/^[ \t]*[-+*][ \t]+/, "").trim();
+  const taskTitle = sourceIsPrivate ? redactText(rawTaskTitle) : rawTaskTitle;
+  const parentBreadcrumbs = sourceIsPrivate ? [] : ancestors.map((a) => a.title);
 
-  // Gather direct child prose/subtasks from raw markdown beneath the target task
+  // Gather direct child prose/subtasks from raw markdown beneath the target task,
+  // stripping AI auto-logged subtrees (①..⑳, #1..#9999, ⏱, 🔗, ❓, ✍️, ⬆️, 🤖, … 已折叠) and #private bullets.
   const childBlocks: string[] = [];
-  if (task && task.endLineNumber > task.lineNumber) {
+  let extraPrivateSkips = sourceIsPrivate ? 1 : 0;
+  const extraSkippedPaths: string[] = sourceIsPrivate ? [sourcePath] : [];
+
+  if (!sourceIsPrivate && task && task.endLineNumber > task.lineNumber) {
+    let skipIndent: number | null = null;
     for (let i = task.lineNumber + 1; i <= task.endLineNumber; i += 1) {
       const childLine = lines[i]!;
-      if (/^[ \t]*[-+*][ \t]+(?:⏱|🔗|🤖|[①②③④⑤⑥⑦⑧⑨⑩])/.test(childLine)) continue;
-      if (childLine.trim().length > 0) childBlocks.push(childLine.trim());
+      if (childLine.trim().length === 0) {
+        skipIndent = null;
+        continue;
+      }
+      const indent = indentationWidth(/^([ \t]*)/.exec(childLine)![1]!);
+      if (skipIndent !== null) {
+        if (indent > skipIndent) continue;
+        skipIndent = null;
+      }
+      if (isAiChildMarkerLine(childLine) || childLine.includes("agent-deck://")) {
+        skipIndent = indent;
+        continue;
+      }
+      if (isPrivateLine(childLine)) {
+        skipIndent = indent;
+        extraPrivateSkips += 1;
+        continue;
+      }
+      childBlocks.push(childLine.trim());
     }
   }
 
-  // Combine project & skill wikilinks across task + ancestors
-  const allLinksRaw = [
-    ...(task ? [task.rawFirstLine] : [fallbackRawLine]),
-    ...ancestors.map((a) => a.rawFirstLine),
-    ...childBlocks,
-  ].join("\n");
+  // Combine project & skill wikilinks across task + ancestors (withheld when source note is private)
+  const allLinksRaw = sourceIsPrivate
+    ? ""
+    : [
+        ...(task ? [task.rawFirstLine] : [fallbackRawLine]),
+        ...ancestors.map((a) => a.rawFirstLine),
+        ...childBlocks,
+      ].join("\n");
   const { projectLinks, skillLinks } = parseWikiLinks(allLinksRaw);
   // Also catch `[[skills/...]]` English skill path convention
   const extraSkillLinks = projectLinks.filter((l) => /^skills\//i.test(l));
@@ -263,8 +295,6 @@ export async function composeDispatchContext(
 
   // Mount skills (also respecting privacy gate + secret redaction!)
   const mountedSkills: MountedSkill[] = [];
-  let extraPrivateSkips = 0;
-  const extraSkippedPaths: string[] = [];
   for (const skillLink of combinedSkills) {
     const note = await options.vault.readNoteByLink(skillLink);
     if (!note) continue;

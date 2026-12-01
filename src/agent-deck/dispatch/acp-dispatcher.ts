@@ -7,6 +7,7 @@ import type {
   DispatchDestination,
   EffortLevel,
   PermissionMode,
+  V2TaskStatus,
 } from "../../core/v2-types";
 import {
   locateAnchoredLine,
@@ -130,10 +131,13 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
   }
 
   if (provider === "antigravity") {
-    const args: string[] = ["run", "--mode", permissionMode];
+    const args: string[] = [];
+    if (permissionMode === "plan" || permissionMode === "auto" || permissionMode === "accept-edits") {
+      args.push("--mode", permissionMode);
+    }
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
-    args.push(prompt);
+    args.push("-p", prompt);
     return Object.freeze({ command: "agy", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
   }
 
@@ -157,6 +161,20 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
   return Object.freeze({ command: cmd, args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
 }
 
+interface DelegationMutationMeta {
+  readonly blockId: string;
+  readonly previousStatus?: V2TaskStatus;
+}
+
+function sanitizeLinkLabel(raw: string): string {
+  return raw
+    .replace(/[\r\n]+/g, " ")
+    .replaceAll("[", "(")
+    .replaceAll("]", ")")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 async function markSourceTaskDelegated(
   queue: BlockWriteQueue,
   port: JournalTextPort,
@@ -165,8 +183,8 @@ async function markSourceTaskDelegated(
   provider: AgentProviderId,
   title: string,
   sessionId: string,
-): Promise<string | undefined> {
-  const outcome = await queue.mutate<string | undefined>(port, sourcePath, (current) => {
+): Promise<DelegationMutationMeta | undefined> {
+  const outcome = await queue.mutate<DelegationMutationMeta | undefined>(port, sourcePath, (current) => {
     const located = locateAnchoredLine(current, anchor);
     if (!located.ok) return located;
     const eol = detectLineEnding(current);
@@ -175,6 +193,7 @@ async function markSourceTaskDelegated(
     const parsed = parseV2ListLine(line);
     if (!parsed) return Object.freeze({ ok: false, code: "invalid-target" });
 
+    const previousStatus = parsed.status;
     let nextLine = rewriteLineStatus(line, "DELEGATED");
     let blockId = parsed.blockId;
     if (!blockId) {
@@ -185,7 +204,8 @@ async function markSourceTaskDelegated(
 
     const parentWs = /^([ \t]*)/.exec(line)![1]!;
     const childIndent = `${parentWs}  `;
-    const linkLine = `${childIndent}- 🔗 [${provider}: ${title}](agent-deck://session/${provider}/${sessionId})`;
+    const safeTitle = sanitizeLinkLabel(title) || sessionId;
+    const linkLine = `${childIndent}- 🔗 [${provider}: ${safeTitle}](agent-deck://session/${provider}/${sessionId})`;
 
     // Insert link line beneath task if not already present
     let hasLink = false;
@@ -206,11 +226,57 @@ async function markSourceTaskDelegated(
       ok: true,
       changed: true,
       markdown: lines.join(eol),
-      meta: blockId,
+      meta: Object.freeze({
+        blockId,
+        ...(previousStatus ? { previousStatus } : {}),
+      }),
     });
   });
 
   return outcome.ok ? outcome.meta : undefined;
+}
+
+async function rollbackSourceTaskDelegation(
+  queue: BlockWriteQueue,
+  port: JournalTextPort,
+  sourcePath: string,
+  anchor: BlockAnchor,
+  previousStatus: V2TaskStatus | undefined,
+  sessionId: string,
+): Promise<void> {
+  await queue.mutate(port, sourcePath, (current) => {
+    const located = locateAnchoredLine(current, anchor);
+    if (!located.ok) return located;
+    const eol = detectLineEnding(current);
+    const lines = current.split(/\r?\n/);
+    const line = lines[located.lineNumber]!;
+    const parsed = parseV2ListLine(line);
+    if (!parsed) return Object.freeze({ ok: false, code: "invalid-target" });
+
+    let changed = false;
+    if (previousStatus && parsed.status === "DELEGATED") {
+      lines[located.lineNumber] = rewriteLineStatus(line, previousStatus);
+      changed = true;
+    }
+
+    // Remove the dead 🔗 session link created for the failed spawn
+    for (let i = located.lineNumber + 1; i < lines.length; i += 1) {
+      const candidate = lines[i]!;
+      if (candidate.trim() === "") break;
+      if (indentationWidth(/^([ \t]*)/.exec(candidate)![1]!) <= parsed.indent) break;
+      if (parseSessionLinkChild(candidate, i)?.sessionId === sessionId) {
+        lines.splice(i, 1);
+        changed = true;
+        break;
+      }
+    }
+
+    return Object.freeze({
+      ok: true,
+      changed,
+      markdown: changed ? lines.join(eol) : current,
+    });
+  });
 }
 
 export interface AcpDispatcherDependencies {
@@ -223,6 +289,7 @@ export interface AcpDispatcherDependencies {
 }
 
 const DEFAULT_DISPATCH_TIMEOUT_MS = 900_000;
+const MAX_RETAINED_COMPLETED_JOBS = 100;
 
 /**
  * Builds a shell-injection-safe terminal launch invocation for `destination: "terminal"`.
@@ -295,6 +362,9 @@ export class AcpDispatcher {
       controller.abort();
     }
     this.#controllers.clear();
+    this.#jobs.clear();
+    this.#requests.clear();
+    this.#cancelled.clear();
     this.#listeners.clear();
   }
 
@@ -349,9 +419,9 @@ export class AcpDispatcher {
     const jobId = `job-${nowMs}-${this.#seq}`;
     const sessionId = `disp-${nowMs.toString(36)}-${this.#seq}`;
 
-    let boundBlockId: string | undefined;
+    let delegationMeta: DelegationMutationMeta | undefined;
     if (effectiveReq.sourcePath && effectiveReq.sourceAnchor) {
-      boundBlockId = await markSourceTaskDelegated(
+      delegationMeta = await markSourceTaskDelegated(
         this.#deps.queue,
         this.#deps.textPort,
         effectiveReq.sourcePath,
@@ -361,6 +431,7 @@ export class AcpDispatcher {
         sessionId,
       );
     }
+    const boundBlockId = delegationMeta?.blockId;
 
     const runningJob: DispatchJobRecord = Object.freeze({
       jobId,
@@ -430,6 +501,29 @@ export class AcpDispatcher {
 
     const endedAtEpochMs = this.#deps.now ? this.#deps.now() : Date.now();
     const wasCancelled = this.#cancelled.has(jobId) || spawnResult.aborted === true;
+    const isImmediateSpawnFailure =
+      !spawnResult.ok
+      && !wasCancelled
+      && (spawnResult.errorCode === "ENOENT"
+        || spawnResult.errorCode === "EACCES"
+        || spawnResult.errorCode === "spawn-failed"
+        || spawnResult.errorCode === "spawn-error"
+        || spawnResult.exitCode === -1);
+    if (isImmediateSpawnFailure && effectiveReq.sourcePath && effectiveReq.sourceAnchor && delegationMeta) {
+      await rollbackSourceTaskDelegation(
+        this.#deps.queue,
+        this.#deps.textPort,
+        effectiveReq.sourcePath,
+        {
+          blockId: delegationMeta.blockId,
+          ...(effectiveReq.sourceAnchor.lineNumber !== undefined
+            ? { lineNumber: effectiveReq.sourceAnchor.lineNumber }
+            : {}),
+        },
+        delegationMeta.previousStatus,
+        sessionId,
+      );
+    }
     const finalJob: DispatchJobRecord = Object.freeze({
       ...runningJob,
       state: wasCancelled ? "cancelled" : spawnResult.ok ? "completed" : "failed",
@@ -441,6 +535,7 @@ export class AcpDispatcher {
         : {}),
     });
     this.#jobs.set(jobId, finalJob);
+    this.#pruneCompletedJobs();
     this.#emit();
 
     if (!spawnResult.ok && !wasCancelled) {
@@ -484,6 +579,24 @@ export class AcpDispatcher {
       });
     }
     return this.dispatch(prior);
+  }
+
+  #pruneCompletedJobs(): void {
+    const finished: DispatchJobRecord[] = [];
+    for (const job of this.#jobs.values()) {
+      if (job.state !== "running" && job.state !== "queued") {
+        finished.push(job);
+      }
+    }
+    if (finished.length <= MAX_RETAINED_COMPLETED_JOBS) return;
+    finished.sort((a, b) => (a.endedAtEpochMs ?? a.startedAtEpochMs) - (b.endedAtEpochMs ?? b.startedAtEpochMs));
+    const excess = finished.length - MAX_RETAINED_COMPLETED_JOBS;
+    for (let i = 0; i < excess; i += 1) {
+      const id = finished[i]!.jobId;
+      this.#jobs.delete(id);
+      this.#requests.delete(id);
+      this.#cancelled.delete(id);
+    }
   }
 
   #emit(): void {

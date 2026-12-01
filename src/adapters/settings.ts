@@ -341,6 +341,18 @@ export class SpiralDaySettingTab extends PluginSettingTab {
               customEndHour: presetCfg.endHour,
               dayCutoffHour: nextCutoff,
             });
+            const v1Patch: Partial<PluginSettings> = {};
+            if (CHART_START.includes(presetCfg.startHour as PluginSettings["chartStartHour"])) {
+              (v1Patch as { chartStartHour?: PluginSettings["chartStartHour"] }).chartStartHour =
+                presetCfg.startHour as PluginSettings["chartStartHour"];
+            }
+            if (CHART_END.includes(presetCfg.endHour as PluginSettings["chartEndHour"])) {
+              (v1Patch as { chartEndHour?: PluginSettings["chartEndHour"] }).chartEndHour =
+                presetCfg.endHour as PluginSettings["chartEndHour"];
+            }
+            if (Object.keys(v1Patch).length > 0) {
+              await this.#dependencies.update(v1Patch);
+            }
             this.display();
           } else {
             await v2.update({ dayCutoffHour: nextCutoff });
