@@ -12,6 +12,7 @@ export const V2_TASK_STATUSES: readonly V2TaskStatus[] = Object.freeze([
   "DOING",
   "DELEGATED",
   "NEEDOK?",
+  "HITLIMIT",
   "TOREVIEW",
   "PAUSED",
   "WAITING",
@@ -85,6 +86,18 @@ export const V2_STATUS_META: Readonly<Record<V2TaskStatus, V2TaskStatusMeta>> = 
     isTerminal: false,
     isSchedulable: false,
     isHumanSettable: false,
+  }),
+  HITLIMIT: Object.freeze({
+    status: "HITLIMIT",
+    icon: "◔",
+    cssTone: "hitlimit",
+    spiralColorVar: "--sd-status-hitlimit",
+    kanbanLane: "REVIEW",
+    organizerSection: "doing",
+    isActive: true,
+    isTerminal: false,
+    isSchedulable: false,
+    isHumanSettable: true,
   }),
   TOREVIEW: Object.freeze({
     status: "TOREVIEW",
@@ -267,7 +280,7 @@ export function normalizeFuzzyPriorityLine(
 
   // Case 3: `- <KEYWORD> [HH:MM[-HH:MM]] <PRIORITY_TOKEN> ...`
   const keywordMatch =
-    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)((?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+)(\S+)([ \t]+.+)$/i.exec(
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|HITLIMIT|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)((?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+)(\S+)([ \t]+.+)$/i.exec(
       line,
     );
   if (keywordMatch) {
@@ -408,7 +421,7 @@ export function transitionLineToDoneWithRange(
 ): string {
   const range = `${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)}`;
   const kwPattern =
-    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+)(?:[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?(?:[ \t]*·)?[ \t]+)?(.*)$/;
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|HITLIMIT|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+)(?:[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?(?:[ \t]*·)?[ \t]+)?(.*)$/;
   const kwMatch = kwPattern.exec(line);
   if (kwMatch) {
     return `${kwMatch[1]}DONE${kwMatch[3]}${range} ${kwMatch[4]}`;
@@ -424,7 +437,7 @@ export function transitionLineToDoneWithRange(
 
 export function rewriteLineStatus(line: string, nextStatus: V2TaskStatus): string {
   const kwPattern =
-    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+.*)$/;
+    /^([ \t]*[-+*][ \t]+)(TODO|DOING|DELEGATED|NEEDOK\?|HITLIMIT|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)([ \t]+.*)$/;
   const kwMatch = kwPattern.exec(line);
   if (kwMatch) {
     return `${kwMatch[1]}${nextStatus}${kwMatch[3]}`;
@@ -450,7 +463,7 @@ export function rewriteLinePriority(line: string, priority: TaskPriority | null)
   if (priority === null) return withoutPriority;
 
   const kwMatch =
-    /^([ \t]*[-+*][ \t]+(?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+.*)$/.exec(
+    /^([ \t]*[-+*][ \t]+(?:TODO|DOING|DELEGATED|NEEDOK\?|HITLIMIT|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+[0-9]{1,2}:[0-9]{2}(?:[-–][0-9]{1,2}:[0-9]{2})?)?)([ \t]+.*)$/.exec(
       withoutPriority,
     );
   if (kwMatch) {

@@ -1,5 +1,6 @@
 import type {
   AgentProviderId,
+  SessionProgressSnapshot,
   SessionStatus,
   TokenUsage,
 } from "../../core/v2-types";
@@ -56,6 +57,9 @@ export interface CollectedSession {
   readonly usage: TokenUsage;
   readonly rounds: readonly CollectedRound[];
   readonly toolCalls: readonly CollectedToolCall[];
+  readonly progress?: SessionProgressSnapshot;
+  readonly toolCallCount?: number;
+  readonly userPromptCount?: number;
   readonly sourcePath?: string;
   readonly boundBlockId?: string;
   readonly boundNotePath?: string;

@@ -3,9 +3,12 @@ import { normalizePrimaryAgents } from "../agent-deck/collectors/builtin-registr
 import { normalizeProviderId } from "../core/grammar-v2";
 import type {
   AgentProviderId,
+  ArchiveInsertOrder,
   CustomAcpProviderEntry,
+  OrganizeGroupMode,
   RecordViewMode,
   SchedulePresetId,
+  SessionLinkClickAction,
   TimingWriteStyle,
   V2Settings,
 } from "../core/v2-types";
@@ -21,6 +24,11 @@ export const DEFAULT_V2_SETTINGS: Readonly<V2Settings> = Object.freeze({
   pomodoroChimeEnabled: true,
   timingWriteStyle: "child-block",
   archiveNotePath: "AI 任务归档.md",
+  archiveInsertOrder: "top",
+  notifyOnWaiting: true,
+  notifyOnReview: true,
+  sessionLinkClickAction: "deck",
+  defaultOrganizeGroupMode: "status",
   agentDeckEnabled: true,
   passiveAutoLogEnabled: false,
   primaryAgents: Object.freeze(["claude", "codex"] as const),
@@ -43,6 +51,9 @@ const SCHEDULE_PRESETS = new Set<SchedulePresetId>(["early-bird", "standard", "n
 const TIMING_STYLES = new Set<TimingWriteStyle>(["child-block", "inline-prefix"]);
 const RECORD_VIEWS = new Set<RecordViewMode>(["outline", "table", "cards", "timeline"]);
 const VERBOSITIES = new Set<V2Settings["recordVerbosity"]>(["concise", "standard", "detailed"]);
+const ARCHIVE_INSERT_ORDERS = new Set<ArchiveInsertOrder>(["top", "bottom"]);
+const SESSION_LINK_CLICK_ACTIONS = new Set<SessionLinkClickAction>(["deck", "terminal-resume", "ask"]);
+const ORGANIZE_GROUP_MODES = new Set<OrganizeGroupMode>(["status", "status-detailed", "rounds"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -233,6 +244,29 @@ export function validateV2Settings(raw: unknown): V2SettingsValidationResult {
       markRepaired,
     ),
     archiveNotePath: readNonEmptyString(raw, "archiveNotePath", DEFAULT_V2_SETTINGS.archiveNotePath, markRepaired),
+    archiveInsertOrder: readEnum(
+      raw,
+      "archiveInsertOrder",
+      ARCHIVE_INSERT_ORDERS,
+      DEFAULT_V2_SETTINGS.archiveInsertOrder,
+      markRepaired,
+    ),
+    notifyOnWaiting: readBool(raw, "notifyOnWaiting", DEFAULT_V2_SETTINGS.notifyOnWaiting, markRepaired),
+    notifyOnReview: readBool(raw, "notifyOnReview", DEFAULT_V2_SETTINGS.notifyOnReview, markRepaired),
+    sessionLinkClickAction: readEnum(
+      raw,
+      "sessionLinkClickAction",
+      SESSION_LINK_CLICK_ACTIONS,
+      DEFAULT_V2_SETTINGS.sessionLinkClickAction,
+      markRepaired,
+    ),
+    defaultOrganizeGroupMode: readEnum(
+      raw,
+      "defaultOrganizeGroupMode",
+      ORGANIZE_GROUP_MODES,
+      DEFAULT_V2_SETTINGS.defaultOrganizeGroupMode,
+      markRepaired,
+    ),
     agentDeckEnabled: readBool(raw, "agentDeckEnabled", DEFAULT_V2_SETTINGS.agentDeckEnabled, markRepaired),
     passiveAutoLogEnabled: readBool(raw, "passiveAutoLogEnabled", DEFAULT_V2_SETTINGS.passiveAutoLogEnabled, markRepaired),
     primaryAgents,

@@ -1,5 +1,7 @@
 import type { CollectedSession } from "../agent-deck/collectors/collector-types";
-import type { AgentProviderId } from "./v2-types";
+import type { LogicalDate } from "./day";
+import type { DeduplicatedSession } from "./dedup";
+import type { AgentProviderId, JournalTaskNode, SessionStatus } from "./v2-types";
 
 export interface TimeRangeInterval {
   readonly startMs: number;
@@ -11,6 +13,7 @@ export interface ProviderMetricSummary {
   readonly sessionCount: number;
   readonly runningCount: number;
   readonly waitingCount: number;
+  readonly hitLimitCount: number;
   readonly dedupActiveMinutes: number;
   readonly totalTokens: number | null;
 }
@@ -25,6 +28,8 @@ export interface CombinedTaskMetrics {
   readonly totalTokens: number | null;
   readonly cacheHitRate: number | null;
   readonly tokenCylinders: number;
+  readonly totalCalls: number;
+  readonly totalPrompts: number;
   readonly providers: readonly ProviderMetricSummary[];
 }
 
@@ -44,9 +49,95 @@ export interface AgentDeckDayMetrics {
   readonly sessionCount: number;
   readonly runningCount: number;
   readonly waitingCount: number;
+  readonly hitLimitCount: number;
+  readonly totalCalls: number;
+  readonly totalPrompts: number;
   readonly maxConcurrency: number;
   readonly providers: readonly ProviderMetricSummary[];
   readonly hourlyBuckets: readonly HourlyConcurrencyBucket[];
+}
+
+export type DayCollaborationMetrics = AgentDeckDayMetrics;
+
+export type TaskAggregateSessionStatus =
+  | "NEEDOK?"
+  | "HITLIMIT"
+  | "running"
+  | "TOREVIEW"
+  | "completed";
+
+export interface ResolvedTaskSessions {
+  readonly matchedSessions: readonly DeduplicatedSession[];
+  readonly primarySession: DeduplicatedSession | undefined;
+  readonly aggregatedTokens: number | null;
+  readonly subagents: readonly DeduplicatedSession[];
+  readonly aggregateStatus: TaskAggregateSessionStatus | null;
+}
+
+export interface DailyProviderHistoryBreakdown {
+  readonly provider: AgentProviderId;
+  readonly activeMinutes: number;
+  readonly totalTokens: number | null;
+  readonly sessionCount: number;
+}
+
+export interface DailyProviderHistoryPoint {
+  readonly dateKey: string;
+  readonly dayStartEpochMs: number;
+  readonly totalMinutes: number;
+  readonly totalTokens: number | null;
+  readonly sessionCount: number;
+  readonly byProvider: readonly DailyProviderHistoryBreakdown[];
+}
+
+export interface FourteenDayHistoryOptions {
+  readonly cutoffHour?: number;
+  readonly resolveDayWindow?: (date: LogicalDate) => TimeRangeInterval;
+}
+
+export interface SwimlaneHumanBlock {
+  readonly id?: string;
+  readonly title?: string;
+  readonly startMinutes: number;
+  readonly endMinutes: number;
+  readonly blockId?: string;
+  readonly sourcePath?: string;
+  readonly lineNumber?: number;
+}
+
+export interface SwimlaneDayBounds {
+  readonly dayStartEpochMs: number;
+  readonly dayEndEpochMs?: number;
+  readonly cutoffHour?: number;
+  readonly startMinutes?: number;
+  readonly endMinutes?: number;
+  readonly epochMsToMinute?: (epochMs: number) => number;
+  readonly mergeGapMinutes?: number;
+}
+
+export type SwimlaneTrackKey = AgentProviderId | "human";
+
+export interface SwimlaneSegment {
+  readonly startMinutes: number;
+  readonly endMinutes: number;
+  readonly durationMinutes: number;
+  readonly startRatio: number;
+  readonly widthRatio: number;
+  readonly title: string;
+  readonly sessionIds: readonly string[];
+  readonly blockId?: string;
+  readonly sourcePath?: string;
+  readonly lineNumber?: number;
+}
+
+export interface SwimlaneTrack {
+  readonly key: SwimlaneTrackKey;
+  readonly kind: "agent" | "human";
+  readonly provider?: AgentProviderId;
+  readonly totalMinutes: number;
+  readonly sessionCount: number;
+  readonly totalTokens: number | null;
+  readonly segments: readonly SwimlaneSegment[];
 }
 
 const EMPTY_INTERVALS: readonly TimeRangeInterval[] = Object.freeze([]);
@@ -74,6 +165,8 @@ const EMPTY_COMBINED_METRICS: CombinedTaskMetrics = Object.freeze({
   totalTokens: null,
   cacheHitRate: null,
   tokenCylinders: 0,
+  totalCalls: 0,
+  totalPrompts: 0,
   providers: EMPTY_PROVIDERS,
 });
 
@@ -289,6 +382,40 @@ export function computeSevenDayDeltaPercent(
   return Math.round(((todayMinutes - average) / average) * 100);
 }
 
+function resolveSessionCallCount(session: CollectedSession): number {
+  if (session.toolCallCount !== undefined && Number.isFinite(session.toolCallCount) && session.toolCallCount >= 0) {
+    return Math.round(session.toolCallCount);
+  }
+  const progressCalls = session.progress?.toolCallCount;
+  if (progressCalls !== undefined && Number.isFinite(progressCalls) && progressCalls >= 0) {
+    return Math.round(progressCalls);
+  }
+  if (session.toolCalls.length > 0) return session.toolCalls.length;
+  let roundToolSum = 0;
+  for (let i = 0; i < session.rounds.length; i += 1) {
+    roundToolSum += session.rounds[i]!.toolCalls.length;
+  }
+  if (roundToolSum > 0) return roundToolSum;
+  return session.rounds.length;
+}
+
+function resolveSessionPromptCount(session: CollectedSession): number {
+  if (session.userPromptCount !== undefined && Number.isFinite(session.userPromptCount) && session.userPromptCount >= 0) {
+    return Math.round(session.userPromptCount);
+  }
+  const progressPrompts = session.progress?.userPromptCount;
+  if (progressPrompts !== undefined && Number.isFinite(progressPrompts) && progressPrompts >= 0) {
+    return Math.round(progressPrompts);
+  }
+  let promptCount = 0;
+  for (let i = 0; i < session.rounds.length; i += 1) {
+    if (session.rounds[i]!.userPrompt.trim().length > 0) promptCount += 1;
+  }
+  if (promptCount > 0) return promptCount;
+  if (session.rounds.length > 0) return session.rounds.length;
+  return session.firstPrompt && session.firstPrompt.trim().length > 0 ? 1 : 0;
+}
+
 export interface CombineMetricsOptions {
   readonly window?: TimeRangeInterval;
   readonly intervalCache?: ReadonlyMap<CollectedSession, readonly TimeRangeInterval[]>;
@@ -320,11 +447,14 @@ export function combineTaskSessionMetrics(
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
   let totalTokens = 0;
+  let totalCalls = 0;
+  let totalPrompts = 0;
 
   interface MutableProviderAcc {
     sessionCount: number;
     runningCount: number;
     waitingCount: number;
+    hitLimitCount: number;
     hasTokens: boolean;
     tokens: number;
     readonly intervals: TimeRangeInterval[];
@@ -347,6 +477,7 @@ export function combineTaskSessionMetrics(
         sessionCount: 0,
         runningCount: 0,
         waitingCount: 0,
+        hitLimitCount: 0,
         hasTokens: false,
         tokens: 0,
         intervals: [],
@@ -356,9 +487,13 @@ export function combineTaskSessionMetrics(
     acc.sessionCount += 1;
     if (session.status === "running") acc.runningCount += 1;
     if (session.status === "waiting-reply") acc.waitingCount += 1;
+    if (session.status === "rate-limited") acc.hitLimitCount += 1;
     for (let j = 0; j < clipped.length; j += 1) {
       acc.intervals.push(clipped[j]!);
     }
+
+    totalCalls += Math.round(resolveSessionCallCount(session) * fraction);
+    totalPrompts += Math.round(resolveSessionPromptCount(session) * fraction);
 
     if (session.usage.inputTokens !== undefined && Number.isFinite(session.usage.inputTokens)) {
       hasInput = true;
@@ -402,6 +537,7 @@ export function combineTaskSessionMetrics(
         sessionCount: acc.sessionCount,
         runningCount: acc.runningCount,
         waitingCount: acc.waitingCount,
+        hitLimitCount: acc.hitLimitCount,
         dedupActiveMinutes: singleProvider ? dedupActiveMinutes : sumUnionMinutes(acc.intervals),
         totalTokens: acc.hasTokens ? acc.tokens : null,
       }),
@@ -424,6 +560,8 @@ export function combineTaskSessionMetrics(
     totalTokens: finalTotal,
     cacheHitRate,
     tokenCylinders: computeTokenCylinders(finalTotal),
+    totalCalls,
+    totalPrompts,
     providers: Object.freeze(providers),
   });
 }
@@ -766,10 +904,12 @@ export function computeAgentDeckDayMetrics(
     : 0;
   let runningCount = 0;
   let waitingCount = 0;
+  let hitLimitCount = 0;
   for (let i = 0; i < todaySessions.length; i += 1) {
     const status = todaySessions[i]!.status;
     if (status === "running") runningCount += 1;
     else if (status === "waiting-reply") waitingCount += 1;
+    else if (status === "rate-limited") hitLimitCount += 1;
   }
 
   return Object.freeze({
@@ -783,8 +923,605 @@ export function computeAgentDeckDayMetrics(
     sessionCount: todaySessions.length,
     runningCount,
     waitingCount,
+    hitLimitCount,
+    totalCalls: combined.totalCalls,
+    totalPrompts: combined.totalPrompts,
     maxConcurrency,
     providers: combined.providers,
     hourlyBuckets,
   });
+}
+
+function sessionPriorityRank(status: SessionStatus): number {
+  switch (status) {
+    case "waiting-reply":
+      return 0;
+    case "rate-limited":
+      return 1;
+    case "running":
+      return 2;
+    case "error":
+      return 3;
+    case "unclaimed":
+      return 4;
+    case "completed":
+      return 5;
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
+  }
+}
+
+function compareResolvedSessions(left: DeduplicatedSession, right: DeduplicatedSession): number {
+  const rankDiff = sessionPriorityRank(left.status) - sessionPriorityRank(right.status);
+  if (rankDiff !== 0) return rankDiff;
+  if (right.lastActiveAtEpochMs !== left.lastActiveAtEpochMs) {
+    return right.lastActiveAtEpochMs - left.lastActiveAtEpochMs;
+  }
+  return left.provider.localeCompare(right.provider) || left.sessionId.localeCompare(right.sessionId);
+}
+
+/**
+ * Builds a fast lookup index mapping each session's canonical and merged IDs to its `DeduplicatedSession`.
+ */
+export function buildSessionIndex(
+  sessions: readonly DeduplicatedSession[],
+): ReadonlyMap<string, DeduplicatedSession> {
+  const index = new Map<string, DeduplicatedSession>();
+  for (let i = 0; i < sessions.length; i += 1) {
+    const session = sessions[i]!;
+    index.set(session.sessionId, session);
+    for (const mergedId of session.mergedSourceSessionIds) {
+      if (mergedId && !index.has(mergedId)) index.set(mergedId, session);
+    }
+    if (session.nativeSessionId && !index.has(session.nativeSessionId)) {
+      index.set(session.nativeSessionId, session);
+    }
+    if (session.sessionUuid && !index.has(session.sessionUuid)) {
+      index.set(session.sessionUuid, session);
+    }
+  }
+  return index;
+}
+
+/**
+ * Resolves all sessions bound to a task (across multiple `- 🔗` links, folded `- ⏱` links,
+ * and `^blockId` bindings), rolls up their child subagents, sums tokens without double-counting,
+ * and computes aggregate attention priority (`NEEDOK? > HITLIMIT > running > TOREVIEW > completed`).
+ */
+export function resolveTaskSessions(
+  task: JournalTaskNode,
+  sessionIndex: ReadonlyMap<string, DeduplicatedSession> | readonly DeduplicatedSession[],
+): ResolvedTaskSessions {
+  const uniqueByKey = new Map<string, DeduplicatedSession>();
+  const allSessions: DeduplicatedSession[] = [];
+  const collectUnique = (session: DeduplicatedSession): void => {
+    const key = `${session.provider}::${session.sessionId}`;
+    if (!uniqueByKey.has(key)) {
+      uniqueByKey.set(key, session);
+      allSessions.push(session);
+    }
+  };
+  if (Array.isArray(sessionIndex)) {
+    for (let i = 0; i < sessionIndex.length; i += 1) collectUnique(sessionIndex[i]!);
+  } else {
+    for (const session of (sessionIndex as ReadonlyMap<string, DeduplicatedSession>).values()) {
+      collectUnique(session);
+    }
+  }
+
+  const linkedIds = new Set<string>();
+  for (let i = 0; i < task.sessionLinks.length; i += 1) {
+    const id = task.sessionLinks[i]!.sessionId;
+    if (id) linkedIds.add(id);
+  }
+  for (let i = 0; i < task.timingBlocks.length; i += 1) {
+    const timing = task.timingBlocks[i]!;
+    if (timing.sessionLink?.sessionId) linkedIds.add(timing.sessionLink.sessionId);
+    if (timing.subagentId) linkedIds.add(timing.subagentId);
+  }
+
+  const matchedKeys = new Set<string>();
+  const matched: DeduplicatedSession[] = [];
+  const addMatched = (session: DeduplicatedSession): void => {
+    const key = `${session.provider}::${session.sessionId}`;
+    if (matchedKeys.has(key)) return;
+    matchedKeys.add(key);
+    matched.push(session);
+  };
+
+  if (!Array.isArray(sessionIndex)) {
+    const indexMap = sessionIndex as ReadonlyMap<string, DeduplicatedSession>;
+    for (const id of linkedIds) {
+      const hit = indexMap.get(id);
+      if (hit) addMatched(hit);
+    }
+  }
+
+  for (let i = 0; i < allSessions.length; i += 1) {
+    const session = allSessions[i]!;
+    const key = `${session.provider}::${session.sessionId}`;
+    if (matchedKeys.has(key)) continue;
+
+    let isHit =
+      linkedIds.has(session.sessionId)
+      || (session.nativeSessionId !== undefined && linkedIds.has(session.nativeSessionId))
+      || (session.sessionUuid !== undefined && linkedIds.has(session.sessionUuid))
+      || session.mergedSourceSessionIds.some((id) => linkedIds.has(id));
+
+    if (
+      !isHit
+      && task.blockId !== undefined
+      && session.boundBlockId === task.blockId
+      && (!session.boundNotePath || !task.path || session.boundNotePath === task.path)
+    ) {
+      isHit = true;
+    }
+
+    if (isHit) addMatched(session);
+  }
+
+  if (matched.length === 0) {
+    return Object.freeze({
+      matchedSessions: Object.freeze([]),
+      primarySession: undefined,
+      aggregatedTokens: null,
+      subagents: Object.freeze([]),
+      aggregateStatus: null,
+    });
+  }
+
+  matched.sort(compareResolvedSessions);
+
+  const parentIdPool = new Set<string>();
+  for (let i = 0; i < matched.length; i += 1) {
+    const session = matched[i]!;
+    parentIdPool.add(session.sessionId);
+    if (session.nativeSessionId) parentIdPool.add(session.nativeSessionId);
+    if (session.sessionUuid) parentIdPool.add(session.sessionUuid);
+    for (const mergedId of session.mergedSourceSessionIds) {
+      if (mergedId) parentIdPool.add(mergedId);
+    }
+  }
+
+  const subagents: DeduplicatedSession[] = [];
+  for (let i = 0; i < allSessions.length; i += 1) {
+    const candidate = allSessions[i]!;
+    const key = `${candidate.provider}::${candidate.sessionId}`;
+    if (matchedKeys.has(key)) continue;
+    if (
+      candidate.parentSessionId
+      && candidate.parentSessionId !== candidate.sessionId
+      && parentIdPool.has(candidate.parentSessionId)
+    ) {
+      subagents.push(candidate);
+    }
+  }
+  subagents.sort(compareResolvedSessions);
+
+  let hasTokens = false;
+  let tokenSum = 0;
+  let hasWaitingReply = false;
+  let hasRateLimited = false;
+  let hasRunning = false;
+
+  const allCombined = [...matched, ...subagents];
+  for (let i = 0; i < allCombined.length; i += 1) {
+    const session = allCombined[i]!;
+    const resolvedTokens = resolvedSessionTotalTokens(session);
+    if (resolvedTokens !== null) {
+      hasTokens = true;
+      tokenSum += resolvedTokens;
+    }
+    if (session.status === "waiting-reply") hasWaitingReply = true;
+    else if (session.status === "rate-limited") hasRateLimited = true;
+    else if (session.status === "running") hasRunning = true;
+  }
+
+  let aggregateStatus: TaskAggregateSessionStatus;
+  if (hasWaitingReply) aggregateStatus = "NEEDOK?";
+  else if (hasRateLimited) aggregateStatus = "HITLIMIT";
+  else if (hasRunning) aggregateStatus = "running";
+  else if (task.status === "TOREVIEW") aggregateStatus = "TOREVIEW";
+  else aggregateStatus = "completed";
+
+  return Object.freeze({
+    matchedSessions: Object.freeze(matched),
+    primarySession: matched[0],
+    aggregatedTokens: hasTokens ? tokenSum : null,
+    subagents: Object.freeze(subagents),
+    aggregateStatus,
+  });
+}
+
+function parseLogicalDateInput(input: LogicalDate | string): LogicalDate {
+  if (typeof input !== "string") {
+    return Object.freeze({ year: input.year, month: input.month, day: input.day });
+  }
+  const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(input.trim());
+  if (!match) {
+    throw new RangeError(`Invalid logical date string: ${input}`);
+  }
+  return Object.freeze({
+    year: Number.parseInt(match[1]!, 10),
+    month: Number.parseInt(match[2]!, 10),
+    day: Number.parseInt(match[3]!, 10),
+  });
+}
+
+function shiftLogicalDate(date: LogicalDate, deltaDays: number): LogicalDate {
+  const shifted = new Date(Date.UTC(date.year, date.month - 1, date.day + deltaDays));
+  return Object.freeze({
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+  });
+}
+
+function formatLogicalDateKey(date: LogicalDate): string {
+  return `${String(date.year).padStart(4, "0")}-${String(date.month).padStart(2, "0")}-${String(date.day).padStart(2, "0")}`;
+}
+
+/**
+ * Computes a chronological multi-day (default 14-day) stacked provider history series ending at `endLogicalDate`,
+ * powering both the Agent Deck 14-day stacked bar chart and per-agent mini sparklines.
+ */
+export function computeFourteenDayHistory(
+  sessions: readonly CollectedSession[],
+  endLogicalDate: LogicalDate | string,
+  days = 14,
+  options: FourteenDayHistoryOptions = {},
+): readonly DailyProviderHistoryPoint[] {
+  const endDate = parseLogicalDateInput(endLogicalDate);
+  const dayCount = Math.max(1, Math.min(365, Math.floor(Number.isFinite(days) ? days : 14)));
+  const safeCutoff = Math.max(0, Math.min(12, Math.floor(options.cutoffHour ?? 0)));
+
+  const dayWindows: Array<{ readonly dateKey: string; readonly window: TimeRangeInterval }> = [];
+  for (let offset = -(dayCount - 1); offset <= 0; offset += 1) {
+    const date = shiftLogicalDate(endDate, offset);
+    const window: TimeRangeInterval = options.resolveDayWindow
+      ? options.resolveDayWindow(date)
+      : {
+          startMs: new Date(date.year, date.month - 1, date.day, safeCutoff, 0, 0, 0).getTime(),
+          endMs: new Date(date.year, date.month - 1, date.day + 1, safeCutoff, 0, 0, 0).getTime(),
+        };
+    dayWindows.push({ dateKey: formatLogicalDateKey(date), window });
+  }
+
+  const overallStartMs = dayWindows[0]!.window.startMs;
+  const overallEndMs = dayWindows[dayWindows.length - 1]!.window.endMs;
+  const intervalCache = new Map<CollectedSession, readonly TimeRangeInterval[]>();
+  const relevantSessions: CollectedSession[] = [];
+  for (let i = 0; i < sessions.length; i += 1) {
+    const session = sessions[i]!;
+    if (session.lastActiveAtEpochMs < overallStartMs || session.startedAtEpochMs >= overallEndMs) {
+      continue;
+    }
+    relevantSessions.push(session);
+    intervalCache.set(session, extractSessionIntervals(session));
+  }
+
+  const points: DailyProviderHistoryPoint[] = [];
+  for (let i = 0; i < dayWindows.length; i += 1) {
+    const { dateKey, window } = dayWindows[i]!;
+    const daySessions = relevantSessions.filter(
+      (s) => s.lastActiveAtEpochMs >= window.startMs && s.startedAtEpochMs < window.endMs,
+    );
+    if (daySessions.length === 0) {
+      points.push(
+        Object.freeze({
+          dateKey,
+          dayStartEpochMs: window.startMs,
+          totalMinutes: 0,
+          totalTokens: null,
+          sessionCount: 0,
+          byProvider: Object.freeze([]),
+        }),
+      );
+      continue;
+    }
+    const combined = combineTaskSessionMetrics(daySessions, { window, intervalCache });
+    const byProvider: DailyProviderHistoryBreakdown[] = combined.providers.map((p) =>
+      Object.freeze({
+        provider: p.provider,
+        activeMinutes: p.dedupActiveMinutes,
+        totalTokens: p.totalTokens,
+        sessionCount: p.sessionCount,
+      }),
+    );
+    points.push(
+      Object.freeze({
+        dateKey,
+        dayStartEpochMs: window.startMs,
+        totalMinutes: combined.dedupActiveMinutes,
+        totalTokens: combined.totalTokens,
+        sessionCount: daySessions.length,
+        byProvider: Object.freeze(byProvider),
+      }),
+    );
+  }
+
+  return Object.freeze(points);
+}
+
+interface RawSwimlanePiece {
+  readonly startMinutes: number;
+  readonly endMinutes: number;
+  readonly title: string;
+  readonly sessionId?: string;
+  readonly blockId?: string;
+  readonly sourcePath?: string;
+  readonly lineNumber?: number;
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
+function mergeSwimlanePieces(
+  pieces: readonly RawSwimlanePiece[],
+  rangeStart: number,
+  rangeEnd: number,
+  mergeGapMinutes: number,
+): Readonly<{ readonly segments: readonly SwimlaneSegment[]; readonly unionMinutes: number }> {
+  const span = Math.max(1, rangeEnd - rangeStart);
+  const clipped: RawSwimlanePiece[] = [];
+  for (let i = 0; i < pieces.length; i += 1) {
+    const piece = pieces[i]!;
+    if (!Number.isFinite(piece.startMinutes) || !Number.isFinite(piece.endMinutes)) continue;
+    const startMinutes = Math.max(rangeStart, piece.startMinutes);
+    const endMinutes = Math.min(rangeEnd, piece.endMinutes);
+    if (endMinutes <= startMinutes) continue;
+    clipped.push({
+      ...piece,
+      startMinutes,
+      endMinutes,
+    });
+  }
+  if (clipped.length === 0) {
+    return Object.freeze({ segments: Object.freeze([]), unionMinutes: 0 });
+  }
+
+  clipped.sort((a, b) => a.startMinutes - b.startMinutes || a.endMinutes - b.endMinutes);
+
+  // Exact interval-union active minutes (without bridging micro-gaps)
+  let unionStart = clipped[0]!.startMinutes;
+  let unionEnd = clipped[0]!.endMinutes;
+  let unionTotal = 0;
+  for (let i = 1; i < clipped.length; i += 1) {
+    const cur = clipped[i]!;
+    if (cur.startMinutes <= unionEnd) {
+      if (cur.endMinutes > unionEnd) unionEnd = cur.endMinutes;
+    } else {
+      unionTotal += unionEnd - unionStart;
+      unionStart = cur.startMinutes;
+      unionEnd = cur.endMinutes;
+    }
+  }
+  unionTotal += unionEnd - unionStart;
+
+  // Visual swimlane segments bridging micro-gaps <= mergeGapMinutes
+  interface MutableMergedSeg {
+    startMinutes: number;
+    endMinutes: number;
+    dominantDuration: number;
+    title: string;
+    readonly sessionIds: string[];
+    readonly sessionIdSet: Set<string>;
+    blockId?: string;
+    sourcePath?: string;
+    lineNumber?: number;
+  }
+
+  const merged: MutableMergedSeg[] = [];
+  for (let i = 0; i < clipped.length; i += 1) {
+    const cur = clipped[i]!;
+    const curDur = cur.endMinutes - cur.startMinutes;
+    const prev = merged[merged.length - 1];
+    if (prev && cur.startMinutes - prev.endMinutes <= mergeGapMinutes) {
+      if (cur.endMinutes > prev.endMinutes) prev.endMinutes = cur.endMinutes;
+      if (cur.sessionId && !prev.sessionIdSet.has(cur.sessionId)) {
+        prev.sessionIdSet.add(cur.sessionId);
+        prev.sessionIds.push(cur.sessionId);
+      }
+      if (curDur > prev.dominantDuration && cur.title) {
+        prev.dominantDuration = curDur;
+        prev.title = cur.title;
+        if (cur.blockId !== undefined) prev.blockId = cur.blockId;
+        if (cur.sourcePath !== undefined) prev.sourcePath = cur.sourcePath;
+        if (cur.lineNumber !== undefined) prev.lineNumber = cur.lineNumber;
+      }
+    } else {
+      const sessionIdSet = new Set<string>();
+      const sessionIds: string[] = [];
+      if (cur.sessionId) {
+        sessionIdSet.add(cur.sessionId);
+        sessionIds.push(cur.sessionId);
+      }
+      merged.push({
+        startMinutes: cur.startMinutes,
+        endMinutes: cur.endMinutes,
+        dominantDuration: curDur,
+        title: cur.title,
+        sessionIds,
+        sessionIdSet,
+        ...(cur.blockId !== undefined ? { blockId: cur.blockId } : {}),
+        ...(cur.sourcePath !== undefined ? { sourcePath: cur.sourcePath } : {}),
+        ...(cur.lineNumber !== undefined ? { lineNumber: cur.lineNumber } : {}),
+      });
+    }
+  }
+
+  const segments: SwimlaneSegment[] = merged.map((seg) => {
+    const startRatio = clamp01((seg.startMinutes - rangeStart) / span);
+    const endRatio = clamp01((seg.endMinutes - rangeStart) / span);
+    return Object.freeze({
+      startMinutes: seg.startMinutes,
+      endMinutes: seg.endMinutes,
+      durationMinutes: Math.round(seg.endMinutes - seg.startMinutes),
+      startRatio,
+      widthRatio: Math.max(0, endRatio - startRatio),
+      title: seg.title,
+      sessionIds: Object.freeze(seg.sessionIds),
+      ...(seg.blockId !== undefined ? { blockId: seg.blockId } : {}),
+      ...(seg.sourcePath !== undefined ? { sourcePath: seg.sourcePath } : {}),
+      ...(seg.lineNumber !== undefined ? { lineNumber: seg.lineNumber } : {}),
+    });
+  });
+
+  return Object.freeze({
+    segments: Object.freeze(segments),
+    unionMinutes: Math.round(unionTotal),
+  });
+}
+
+/**
+ * Computes normalized horizontal swimlane tracks per active AI provider plus an optional
+ * bottom `"human"` track from Pomodoro/human timing blocks, merging micro-gaps (`<= 2m` by default).
+ */
+export function computeSwimlaneTracks(
+  sessions: readonly CollectedSession[],
+  humanBlocks: readonly SwimlaneHumanBlock[],
+  dayBounds: SwimlaneDayBounds,
+): readonly SwimlaneTrack[] {
+  const dayStartMs = dayBounds.dayStartEpochMs;
+  const dayEndMs = dayBounds.dayEndEpochMs ?? (dayStartMs + 24 * 3_600_000);
+  const safeCutoffMin = Math.max(0, Math.min(12, Math.floor(dayBounds.cutoffHour ?? 0))) * 60;
+  const dayDurationMin = Math.max(60, (dayEndMs - dayStartMs) / 60_000);
+  const rangeStart = dayBounds.startMinutes ?? safeCutoffMin;
+  const rangeEnd = dayBounds.endMinutes ?? (safeCutoffMin + dayDurationMin);
+  if (!Number.isFinite(rangeStart) || !Number.isFinite(rangeEnd) || rangeEnd <= rangeStart) {
+    return Object.freeze([]);
+  }
+
+  const mergeGapMinutes = Math.max(0, dayBounds.mergeGapMinutes ?? 2);
+  const toMinute =
+    dayBounds.epochMsToMinute
+    ?? ((epochMs: number) => safeCutoffMin + (epochMs - dayStartMs) / 60_000);
+  const window: TimeRangeInterval = { startMs: dayStartMs, endMs: dayEndMs };
+
+  interface MutableAgentLane {
+    readonly pieces: RawSwimlanePiece[];
+    readonly sessionIds: Set<string>;
+    hasTokens: boolean;
+    totalTokens: number;
+  }
+  const byProvider = new Map<AgentProviderId, MutableAgentLane>();
+
+  for (let i = 0; i < sessions.length; i += 1) {
+    const session = sessions[i]!;
+    if (session.lastActiveAtEpochMs < dayStartMs || session.startedAtEpochMs >= dayEndMs) continue;
+    const rawIntervals = extractSessionIntervals(session);
+    const clippedIntervals = clipIntervalsToWindow(rawIntervals, window);
+    if (clippedIntervals.length === 0) continue;
+
+    let lane = byProvider.get(session.provider);
+    if (!lane) {
+      lane = {
+        pieces: [],
+        sessionIds: new Set<string>(),
+        hasTokens: false,
+        totalTokens: 0,
+      };
+      byProvider.set(session.provider, lane);
+    }
+
+    let addedForSession = false;
+    for (let j = 0; j < clippedIntervals.length; j += 1) {
+      const iv = clippedIntervals[j]!;
+      const startMin = toMinute(iv.startMs);
+      const endMin = toMinute(iv.endMs);
+      if (endMin <= rangeStart || startMin >= rangeEnd || endMin <= startMin) continue;
+      addedForSession = true;
+      lane.pieces.push({
+        startMinutes: startMin,
+        endMinutes: endMin,
+        title: session.title,
+        sessionId: session.sessionId,
+        ...(session.boundBlockId !== undefined ? { blockId: session.boundBlockId } : {}),
+        ...(session.boundNotePath !== undefined ? { sourcePath: session.boundNotePath } : {}),
+      });
+    }
+
+    if (addedForSession) {
+      lane.sessionIds.add(session.sessionId);
+      const resolvedTotal = resolvedSessionTotalTokens(session);
+      if (resolvedTotal !== null) {
+        const fraction = sessionWindowTokenFraction(session, rawIntervals, clippedIntervals, window);
+        lane.hasTokens = true;
+        lane.totalTokens += Math.round(resolvedTotal * fraction);
+      }
+    }
+  }
+
+  const agentTracks: SwimlaneTrack[] = [];
+  for (const [provider, lane] of byProvider.entries()) {
+    const { segments, unionMinutes } = mergeSwimlanePieces(
+      lane.pieces,
+      rangeStart,
+      rangeEnd,
+      mergeGapMinutes,
+    );
+    if (segments.length === 0) continue;
+    agentTracks.push(
+      Object.freeze({
+        key: provider,
+        kind: "agent" as const,
+        provider,
+        totalMinutes: unionMinutes,
+        sessionCount: lane.sessionIds.size,
+        totalTokens: lane.hasTokens ? lane.totalTokens : null,
+        segments,
+      }),
+    );
+  }
+  agentTracks.sort(
+    (left, right) => right.totalMinutes - left.totalMinutes || left.key.localeCompare(right.key),
+  );
+
+  const humanPieces: RawSwimlanePiece[] = [];
+  for (let i = 0; i < humanBlocks.length; i += 1) {
+    const block = humanBlocks[i]!;
+    if (!Number.isFinite(block.startMinutes) || !Number.isFinite(block.endMinutes)) continue;
+    if (block.endMinutes <= block.startMinutes) continue;
+    humanPieces.push({
+      startMinutes: block.startMinutes,
+      endMinutes: block.endMinutes,
+      title: block.title ?? "",
+      ...(block.id !== undefined ? { sessionId: block.id } : {}),
+      ...(block.blockId !== undefined ? { blockId: block.blockId } : {}),
+      ...(block.sourcePath !== undefined ? { sourcePath: block.sourcePath } : {}),
+      ...(block.lineNumber !== undefined ? { lineNumber: block.lineNumber } : {}),
+    });
+  }
+
+  const tracks: SwimlaneTrack[] = [...agentTracks];
+  if (humanPieces.length > 0) {
+    const { segments, unionMinutes } = mergeSwimlanePieces(
+      humanPieces,
+      rangeStart,
+      rangeEnd,
+      mergeGapMinutes,
+    );
+    if (segments.length > 0) {
+      tracks.push(
+        Object.freeze({
+          key: "human",
+          kind: "human" as const,
+          totalMinutes: unionMinutes,
+          sessionCount: humanPieces.filter(
+            (p) => Math.min(rangeEnd, p.endMinutes) > Math.max(rangeStart, p.startMinutes),
+          ).length,
+          totalTokens: null,
+          segments,
+        }),
+      );
+    }
+  }
+
+  return Object.freeze(tracks);
 }

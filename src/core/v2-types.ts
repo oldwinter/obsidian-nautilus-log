@@ -3,6 +3,7 @@ export type V2TaskStatus =
   | "DOING"
   | "DELEGATED"
   | "NEEDOK?"
+  | "HITLIMIT"
   | "TOREVIEW"
   | "PAUSED"
   | "WAITING"
@@ -15,6 +16,14 @@ export type TaskPriority = "A" | "B" | "C";
 export type KanbanLane = "TODO" | "DOING" | "REVIEW" | "DONE";
 
 export type RecordViewMode = "outline" | "table" | "cards" | "timeline";
+
+export type ArchiveInsertOrder = "top" | "bottom";
+
+export type OrganizeGroupMode = "status" | "status-detailed" | "rounds";
+
+export type DispatchMode = "new" | "continue" | "redelegate";
+
+export type SessionLinkClickAction = "deck" | "terminal-resume" | "ask";
 
 export type SchedulePresetId = "early-bird" | "standard" | "night-owl" | "custom";
 
@@ -56,6 +65,10 @@ export interface TimingBlock {
   readonly startMinutes: number;
   readonly endMinutes: number;
   readonly durationMinutes: number;
+  readonly tokensText?: string;
+  readonly tokens?: number;
+  readonly sessionLink?: SessionLinkRef;
+  readonly subagentId?: string;
   readonly lineNumber: number;
   readonly rawLine: string;
 }
@@ -65,6 +78,7 @@ export interface SessionLinkRef {
   readonly label: string;
   readonly uri: string;
   readonly sessionId?: string;
+  readonly isSubagent?: boolean;
   readonly lineNumber: number;
   readonly rawLine: string;
 }
@@ -74,6 +88,15 @@ export interface JournalRoundRecord {
   readonly provider?: AgentProviderId;
   readonly taskSummary: string;
   readonly conclusion: string;
+  readonly pinned: boolean;
+  readonly tokens?: number;
+  readonly lineNumber: number;
+  readonly rawLine: string;
+}
+
+export interface JournalConclusionRecord {
+  readonly summary: string;
+  readonly provider?: AgentProviderId;
   readonly pinned: boolean;
   readonly tokens?: number;
   readonly lineNumber: number;
@@ -136,12 +159,14 @@ export interface JournalTaskNode {
   readonly timingBlocks: readonly TimingBlock[];
   readonly sessionLinks: readonly SessionLinkRef[];
   readonly rounds: readonly JournalRoundRecord[];
+  readonly conclusions?: readonly JournalConclusionRecord[];
   readonly questions: readonly QuestionBlock[];
   readonly answers: readonly AnswerBlock[];
   readonly memoryBacklinks: readonly MemoryBacklink[];
   readonly mirrorRefs: readonly MirrorRef[];
   readonly children: readonly JournalTaskNode[];
   readonly isAiLinked: boolean;
+  readonly isAutoRecorded?: boolean;
   readonly tokens?: number;
 }
 
@@ -185,7 +210,23 @@ export interface TokenUsage {
   readonly totalTokens?: number;
 }
 
-export type SessionStatus = "running" | "waiting-reply" | "unclaimed" | "completed" | "error";
+export type SessionStatus =
+  | "running"
+  | "waiting-reply"
+  | "rate-limited"
+  | "unclaimed"
+  | "completed"
+  | "error";
+
+export interface SessionProgressSnapshot {
+  readonly completedSteps?: number;
+  readonly totalSteps?: number;
+  readonly currentAction?: string;
+  readonly pendingApprovalTool?: string;
+  readonly pendingApprovalTarget?: string;
+  readonly toolCallCount?: number;
+  readonly userPromptCount?: number;
+}
 
 export interface AgentSessionSummary {
   readonly sessionId: string;
@@ -201,6 +242,9 @@ export interface AgentSessionSummary {
   readonly lastActiveAtEpochMs: number;
   readonly activeMinutes: number;
   readonly usage: TokenUsage;
+  readonly progress?: SessionProgressSnapshot;
+  readonly toolCallCount?: number;
+  readonly userPromptCount?: number;
   readonly boundBlockId?: string;
   readonly boundNotePath?: string;
 }
@@ -301,6 +345,11 @@ export interface V2Settings {
   readonly pomodoroChimeEnabled: boolean;
   readonly timingWriteStyle: TimingWriteStyle;
   readonly archiveNotePath: string;
+  readonly archiveInsertOrder: ArchiveInsertOrder;
+  readonly notifyOnWaiting: boolean;
+  readonly notifyOnReview: boolean;
+  readonly sessionLinkClickAction: SessionLinkClickAction;
+  readonly defaultOrganizeGroupMode: OrganizeGroupMode;
   readonly agentDeckEnabled: boolean;
   readonly passiveAutoLogEnabled: boolean;
   readonly primaryAgents: readonly AgentProviderId[];

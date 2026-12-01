@@ -6,6 +6,7 @@ import {
   normalizeProviderId,
   parseAgentMention,
   parseAnswerChild,
+  parseConclusionChild,
   parseMemoryBacklinkChild,
   parseMirrorEmbed,
   parseQuestionChild,
@@ -137,4 +138,120 @@ test("parseV2ListLine parses full task headers and excludes structured child lin
   assert.equal(parseV2ListLine("  - ✍️ 答: OK"), undefined);
   assert.equal(parseV2ListLine("  - ⬆️ [[记忆/foo]]"), undefined);
   assert.equal(parseV2ListLine("  - ![[Note#^id]]"), undefined);
+  assert.equal(parseV2ListLine("  - 💬 Single-line conclusion"), undefined);
+});
+
+test("grammar-v2 parses HITLIMIT, 🤖 auto-record prefix, subagent session links, folded timing metadata, and 💬 conclusions", () => {
+  // HITLIMIT status line
+  const hitlimit = parseV2ListLine("- HITLIMIT [#A] 给读书笔记 App 加全文搜索 @claude 30m ^hl-1");
+  assert.ok(hitlimit);
+  assert.equal(hitlimit.status, "HITLIMIT");
+  assert.equal(hitlimit.priority, "A");
+  assert.equal(hitlimit.isAutoRecorded, false);
+  assert.equal(hitlimit.title, "给读书笔记 App 加全文搜索");
+  assert.equal(hitlimit.mention?.provider, "claude");
+  assert.equal(hitlimit.estimateMinutes, 30);
+  assert.equal(hitlimit.blockId, "hl-1");
+
+  // Optional 🤖 auto-record prefix stripped cleanly from title while preserving @provider & timestamps
+  const autoDoing = parseV2ListLine("- DOING 19:52 🤖 给读书笔记 App 加全文搜索 @claude ^ad-1");
+  assert.ok(autoDoing);
+  assert.equal(autoDoing.status, "DOING");
+  assert.equal(autoDoing.isAutoRecorded, true);
+  assert.equal(autoDoing.title, "给读书笔记 App 加全文搜索");
+  assert.equal(autoDoing.mention?.provider, "claude");
+  assert.equal(autoDoing.timeRange?.startMinutes, 19 * 60 + 52);
+
+  const autoDoneSubagent = parseV2ListLine("  - DONE 19:50-20:05 🤖 扫描代码库 ^ad-sub-1");
+  assert.ok(autoDoneSubagent);
+  assert.equal(autoDoneSubagent.indent, 2);
+  assert.equal(autoDoneSubagent.status, "DONE");
+  assert.equal(autoDoneSubagent.isAutoRecorded, true);
+  assert.equal(autoDoneSubagent.title, "扫描代码库");
+  assert.deepEqual(autoDoneSubagent.timeRange, { startMinutes: 19 * 60 + 50, endMinutes: 20 * 60 + 5 });
+
+  const autoLeading = parseV2ListLine("- HITLIMIT 🤖 Codex 配额耗尽 ^ad-2");
+  assert.ok(autoLeading);
+  assert.equal(autoLeading.status, "HITLIMIT");
+  assert.equal(autoLeading.isAutoRecorded, true);
+  assert.equal(autoLeading.title, "Codex 配额耗尽");
+
+  // Mid-title 🤖 is NOT treated as auto-record marker; bare `- 🤖 ...` (no status) still returns undefined (P2-18)
+  const midRobot = parseV2ListLine("- TODO Support 🤖 icon rendering");
+  assert.ok(midRobot);
+  assert.equal(midRobot.isAutoRecorded, false);
+  assert.equal(midRobot.title, "Support 🤖 icon rendering");
+  assert.equal(parseV2ListLine("- 🤖 Bare summary without status"), undefined);
+
+  // Subagent session link shorthand (zh-CN + en + optional provider)
+  const subZh = parseSessionLinkChild("    - 🔗 子代理 `a1b2c3`", 12);
+  assert.ok(subZh);
+  assert.equal(subZh.isSubagent, true);
+  assert.equal(subZh.sessionId, "a1b2c3");
+  assert.equal(subZh.label, "子代理 a1b2c3");
+
+  const subEn = parseSessionLinkChild("    - 🔗 Subagent `sub-99` · Claude", 13);
+  assert.ok(subEn);
+  assert.equal(subEn.isSubagent, true);
+  assert.equal(subEn.sessionId, "sub-99");
+  assert.equal(subEn.provider, "claude");
+
+  // Folded timing child with tokens + session link (including middle dot inside link label)
+  const foldedTiming = parseTimingChild(
+    "  - ⏱ 19:50–20:40 · 共 50m · 734k tok · [Claude](agent-deck://session/claude/sess_1)",
+    20,
+  );
+  assert.ok(foldedTiming);
+  assert.equal(foldedTiming.startMinutes, 19 * 60 + 50);
+  assert.equal(foldedTiming.endMinutes, 20 * 60 + 40);
+  assert.equal(foldedTiming.durationMinutes, 50);
+  assert.equal(foldedTiming.tokensText, "734k tok");
+  assert.equal(foldedTiming.tokens, 734_000);
+  assert.equal(foldedTiming.sessionLink?.provider, "claude");
+  assert.equal(foldedTiming.sessionLink?.sessionId, "sess_1");
+  assert.equal(foldedTiming.sessionLink?.uri, "agent-deck://session/claude/sess_1");
+
+  const dottedLabelTiming = parseTimingChild(
+    "  - ⏱ 10:00–11:15 · 共 1h15m · 1.2M tok · [Codex · Search](agent-deck://session/codex/c_9)",
+    21,
+  );
+  assert.ok(dottedLabelTiming);
+  assert.equal(dottedLabelTiming.durationMinutes, 75);
+  assert.equal(dottedLabelTiming.tokens, 1_200_000);
+  assert.equal(dottedLabelTiming.sessionLink?.label, "Codex · Search");
+  assert.equal(dottedLabelTiming.sessionLink?.provider, "codex");
+
+  // Subagent timing child (zh-CN + en)
+  const subTimingZh = parseTimingChild("    - ⏱ 19:52–19:57 · 共 5m · 42k tok · 子代理 `a1b2c3`", 22);
+  assert.ok(subTimingZh);
+  assert.equal(subTimingZh.durationMinutes, 5);
+  assert.equal(subTimingZh.tokensText, "42k tok");
+  assert.equal(subTimingZh.tokens, 42_000);
+  assert.equal(subTimingZh.subagentId, "a1b2c3");
+
+  const subTimingEn = parseTimingChild("    - ⏱ 19:52–19:57 · 共 5m · Subagent `sub-99`", 23);
+  assert.ok(subTimingEn);
+  assert.equal(subTimingEn.subagentId, "sub-99");
+
+  // Reject unseparated trailing garbage on timing line
+  assert.equal(parseTimingChild("  - ⏱ 19:50–20:40 garbage without dot", 24), undefined);
+
+  // Single-line 💬 conclusion child
+  const conclusionSimple = parseConclusionChild("  - 💬 已实现倒排索引并补充 12 个单测", 30);
+  assert.ok(conclusionSimple);
+  assert.equal(conclusionSimple.summary, "已实现倒排索引并补充 12 个单测");
+  assert.equal(conclusionSimple.pinned, false);
+  assert.equal(conclusionSimple.tokens, undefined);
+
+  const conclusionRich = parseConclusionChild(
+    "  - 💬 [Claude] 确认采用增量索引方案 · [[Agent Deck/长回复/r1|完整回复]] 42.5k tok 📌 ^c-1",
+    31,
+  );
+  assert.ok(conclusionRich);
+  assert.equal(conclusionRich.provider, "claude");
+  assert.equal(conclusionRich.summary, "确认采用增量索引方案");
+  assert.equal(conclusionRich.tokens, 42_500);
+  assert.equal(conclusionRich.pinned, true);
+
+  assert.equal(parseConclusionChild("  - 💬   ", 32), undefined);
 });

@@ -9,6 +9,7 @@ import type {
   AnswerBlock,
   EffortLevel,
   InlineProgressInfo,
+  JournalConclusionRecord,
   JournalRoundRecord,
   MemoryBacklink,
   MirrorRef,
@@ -218,29 +219,163 @@ export function parseMirrorEmbed(line: string, lineNumber: number): MirrorRef | 
   });
 }
 
+function splitMiddleDotSegments(text: string): string[] {
+  const parts: string[] = [];
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let inCode = false;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === "`") {
+      inCode = !inCode;
+    } else if (!inCode) {
+      if (ch === "[") bracketDepth += 1;
+      else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+      else if (ch === "(") parenDepth += 1;
+      else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+      else if (ch === "·" && bracketDepth === 0 && parenDepth === 0) {
+        parts.push(text.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+  }
+  parts.push(text.slice(start).trim());
+  return parts.filter((part) => part.length > 0);
+}
+
+function parseTokenSegment(segment: string): Readonly<{ readonly text: string; readonly tokens: number }> | undefined {
+  const scaled = /^([0-9]+(?:\.[0-9]+)?)[ \t]*([kKmMbB])(?:[ \t]*tok(?:ens?)?)?$/.exec(segment);
+  if (scaled?.[1] && scaled[2]) {
+    const num = Number.parseFloat(scaled[1]);
+    const unit = scaled[2].toLowerCase();
+    const multiplier = unit === "b" ? 1_000_000_000 : unit === "m" ? 1_000_000 : 1_000;
+    const tokens = Math.round(num * multiplier);
+    if (Number.isFinite(tokens) && tokens >= 0) {
+      return Object.freeze({ text: segment, tokens });
+    }
+  }
+  const plain = /^([0-9]+)[ \t]*tok(?:ens?)?$/i.exec(segment);
+  if (plain?.[1]) {
+    const tokens = Number.parseInt(plain[1], 10);
+    if (Number.isFinite(tokens) && tokens >= 0) {
+      return Object.freeze({ text: segment, tokens });
+    }
+  }
+  return undefined;
+}
+
+function parseMarkdownSessionLink(
+  label: string,
+  uri: string,
+  lineNumber: number,
+  rawLine: string,
+): SessionLinkRef {
+  const uriSession = /^agent-deck:\/\/session\/([^/]+)\/([^/?#]+)/i.exec(uri);
+  const querySession = /[?&]session=([^&#]+)/i.exec(uri);
+  const queryProvider = /[?&]provider=([^&#]+)/i.exec(uri);
+  const labelPrefix = /^([^:：]+)[:：]/.exec(label);
+  const labelLeadingWord = /^([A-Za-z][A-Za-z0-9_-]*)\b/.exec(label);
+  const knownLabelWord = labelLeadingWord?.[1] && PROVIDER_ALIASES[labelLeadingWord[1].toLowerCase()]
+    ? labelLeadingWord[1]
+    : undefined;
+  const isSubagent = /^(?:子代理|subagent)(?:$|[:：\s`])/i.test(label);
+  const provider = normalizeProviderId(
+    uriSession?.[1]
+      ?? queryProvider?.[1]
+      ?? (!isSubagent ? labelPrefix?.[1] : undefined)
+      ?? knownLabelWord
+      ?? (isSubagent ? "acp:subagent" : "acp:custom"),
+  );
+  const sessionId = uriSession?.[2] ?? querySession?.[1];
+  return Object.freeze({
+    provider,
+    label,
+    uri,
+    ...(sessionId ? { sessionId } : {}),
+    ...(isSubagent ? { isSubagent: true } : {}),
+    lineNumber,
+    rawLine,
+  });
+}
+
 export function parseTimingChild(line: string, lineNumber: number): TimingBlock | undefined {
-  // `- ⏱ 19:45–20:38 · 共 53m` or `- ⏱ 19:45-20:38 · 共 1h15m` or `- ⏱ 19:45–20:38`
+  // `- ⏱ 19:45–20:38 · 共 53m`
+  // `- ⏱ 19:50–20:40 · 共 50m · 734k tok · [Claude](agent-deck://session/claude/s1)`
+  // `- ⏱ 19:50–20:40 · 共 5m · 子代理 `a1b2c3``
   const match =
-    /^[ \t]*[-+*][ \t]+⏱[ \t]*([0-9]{1,2}):([0-9]{2})[ \t]*[-–][ \t]*([0-9]{1,2}):([0-9]{2})(?:[ \t]*·[ \t]*共[ \t]*(?:([0-9]+)h)?(?:([0-9]+)m)?)?[ \t]*$/.exec(
+    /^[ \t]*[-+*][ \t]+⏱[ \t]*([0-9]{1,2}):([0-9]{2})[ \t]*[-–][ \t]*([0-9]{1,2}):([0-9]{2})(?:[ \t]*·[ \t]*(.+?))?[ \t]*$/.exec(
       line,
     );
   if (!match) return undefined;
   const startMinutes = parseClockMinutes(match[1]!, match[2]!);
   const endMinutes = parseClockMinutes(match[3]!, match[4]!);
   if (startMinutes === undefined || endMinutes === undefined) return undefined;
-  let durationMinutes: number;
-  if (match[5] || match[6]) {
-    durationMinutes = (match[5] ? Number.parseInt(match[5], 10) * 60 : 0)
-      + (match[6] ? Number.parseInt(match[6], 10) : 0);
-  } else {
-    durationMinutes = endMinutes >= startMinutes
-      ? endMinutes - startMinutes
-      : 1440 - startMinutes + endMinutes;
+
+  let explicitDuration: number | undefined;
+  let tokensText: string | undefined;
+  let tokens: number | undefined;
+  let sessionLink: SessionLinkRef | undefined;
+  let subagentId: string | undefined;
+
+  const trailing = match[5];
+  if (trailing) {
+    const segments = splitMiddleDotSegments(trailing);
+    for (const seg of segments) {
+      const durMatch = /^(?:共|total)[ \t]*(?:([0-9]+)h)?(?:([0-9]+)m)?$/i.exec(seg);
+      if (durMatch && (durMatch[1] || durMatch[2])) {
+        explicitDuration = (durMatch[1] ? Number.parseInt(durMatch[1], 10) * 60 : 0)
+          + (durMatch[2] ? Number.parseInt(durMatch[2], 10) : 0);
+        continue;
+      }
+
+      if (subagentId === undefined) {
+        const subMatch = /^(?:子代理|Subagent)[:：]?[ \t]+`([^`\s]+)`$/i.exec(seg);
+        if (subMatch?.[1]) {
+          subagentId = subMatch[1];
+          continue;
+        }
+      }
+
+      if (sessionLink === undefined) {
+        const linkMatch = /^\[(.+)\]\(([^)\s]+)\)$/.exec(seg);
+        if (linkMatch?.[1] && linkMatch[2]) {
+          sessionLink = parseMarkdownSessionLink(
+            linkMatch[1].trim(),
+            linkMatch[2].trim(),
+            lineNumber,
+            line,
+          );
+          continue;
+        }
+      }
+
+      if (tokensText === undefined) {
+        const parsedTokens = parseTokenSegment(seg);
+        if (parsedTokens) {
+          tokensText = parsedTokens.text;
+          tokens = parsedTokens.tokens;
+          continue;
+        }
+      }
+    }
   }
+
+  const durationMinutes =
+    explicitDuration !== undefined
+      ? explicitDuration
+      : endMinutes >= startMinutes
+        ? endMinutes - startMinutes
+        : 1440 - startMinutes + endMinutes;
+
   return Object.freeze({
     startMinutes,
     endMinutes,
     durationMinutes,
+    ...(tokensText !== undefined ? { tokensText } : {}),
+    ...(tokens !== undefined ? { tokens } : {}),
+    ...(sessionLink !== undefined ? { sessionLink } : {}),
+    ...(subagentId !== undefined ? { subagentId } : {}),
     lineNumber,
     rawLine: line,
   });
@@ -248,33 +383,50 @@ export function parseTimingChild(line: string, lineNumber: number): TimingBlock 
 
 export function parseSessionLinkChild(line: string, lineNumber: number): SessionLinkRef | undefined {
   // `- 🔗 [Claude: 给读书笔记 App 加全文搜索](agent-deck://session/claude/sess_xxx)`
-  // or `- 🔗 [Codex 会话](obsidian://spiral-day?session=ses_123)`
+  // `- 🔗 [Codex 会话](obsidian://spiral-day?session=ses_123)`
   const linkMatch =
     /^[ \t]*[-+*][ \t]+🔗[ \t]+\[(.+)\]\(([^)\s]+)\)[ \t]*$/.exec(line);
   if (linkMatch) {
-    const label = linkMatch[1]!.trim();
-    const uri = linkMatch[2]!.trim();
-    const uriSession = /^agent-deck:\/\/session\/([^/]+)\/([^/?#]+)/i.exec(uri);
-    const querySession = /[?&]session=([^&#]+)/i.exec(uri);
-    const queryProvider = /[?&]provider=([^&#]+)/i.exec(uri);
-    const labelPrefix = /^([^:：]+)[:：]/.exec(label);
-    const labelLeadingWord = /^([A-Za-z][A-Za-z0-9_-]*)\b/.exec(label);
-    const knownLabelWord = labelLeadingWord?.[1] && PROVIDER_ALIASES[labelLeadingWord[1].toLowerCase()]
-      ? labelLeadingWord[1]
-      : undefined;
-    const provider = normalizeProviderId(
-      uriSession?.[1] ?? queryProvider?.[1] ?? labelPrefix?.[1] ?? knownLabelWord ?? "acp:custom",
+    return parseMarkdownSessionLink(linkMatch[1]!.trim(), linkMatch[2]!.trim(), lineNumber, line);
+  }
+
+  // Subagent shorthand: `- 🔗 子代理 `abc123`` or `- 🔗 Subagent `abc123``
+  const subagentMatch =
+    /^[ \t]*[-+*][ \t]+🔗[ \t]+(子代理|Subagent)[:：]?[ \t]+`([^`\s]+)`(?:[ \t]*·[ \t]*(.+?))?[ \t]*$/i.exec(
+      line,
     );
-    const sessionId = uriSession?.[2] ?? querySession?.[1];
+  if (subagentMatch?.[1] && subagentMatch[2]) {
+    const prefix = subagentMatch[1];
+    const shortId = subagentMatch[2];
+    const trailing = subagentMatch[3]?.trim();
+    let provider: AgentProviderId = "acp:subagent";
+    let uri = "";
+    if (trailing) {
+      const trailingLink = /^\[(.+)\]\(([^)\s]+)\)$/.exec(trailing);
+      if (trailingLink?.[1] && trailingLink[2]) {
+        const parsedLink = parseMarkdownSessionLink(
+          trailingLink[1].trim(),
+          trailingLink[2].trim(),
+          lineNumber,
+          line,
+        );
+        provider = parsedLink.provider;
+        uri = parsedLink.uri;
+      } else if (PROVIDER_ALIASES[trailing.toLowerCase()]) {
+        provider = normalizeProviderId(trailing);
+      }
+    }
     return Object.freeze({
       provider,
-      label,
+      label: `${prefix} ${shortId}`,
       uri,
-      ...(sessionId ? { sessionId } : {}),
+      sessionId: shortId,
+      isSubagent: true,
       lineNumber,
       rawLine: line,
     });
   }
+
   // Plain text fallback: `- 🔗 Claude: Title`
   const plainMatch = /^[ \t]*[-+*][ \t]+🔗[ \t]+([^:：]+)[:：][ \t]*(.+?)[ \t]*$/.exec(line);
   if (plainMatch) {
@@ -288,6 +440,63 @@ export function parseSessionLinkChild(line: string, lineNumber: number): Session
     });
   }
   return undefined;
+}
+
+export function parseConclusionChild(
+  line: string,
+  lineNumber: number,
+): JournalConclusionRecord | undefined {
+  // `- 💬 已实现倒排索引并补充单测`
+  // `- 💬 [Claude] 完成全文搜索索引 42k tok 📌`
+  const match = /^[ \t]*[-+*][ \t]+💬[ \t]*(.+)$/.exec(line);
+  if (!match?.[1]) return undefined;
+
+  const { withoutBlockId } = parseTerminalBlockId(match[1]);
+  let body = withoutBlockId.trim();
+  if (!body) return undefined;
+
+  const trailingPinRe = /(?:^|[ \t]+)📌$/;
+  let pinned = false;
+  if (trailingPinRe.test(body)) {
+    pinned = true;
+    body = body.replace(trailingPinRe, "").trim();
+  }
+
+  const offloadLinkRe = /(?:\s*·\s*\[\[[^\]]+\]\])+$/;
+  body = body.replace(offloadLinkRe, "").trim();
+
+  let tokens: number | undefined;
+  const tokenMatch = /(?:(?:\s*·)?\s+)([0-9]+(?:\.[0-9]+)?)([kKmM])(?:\s*tok(?:ens?)?)?$/.exec(body);
+  if (tokenMatch) {
+    const num = Number.parseFloat(tokenMatch[1]!);
+    const unit = tokenMatch[2]!.toLowerCase();
+    tokens = Math.round(num * (unit === "m" ? 1_000_000 : 1_000));
+    body = body.slice(0, tokenMatch.index).trim();
+  }
+
+  body = body.replace(offloadLinkRe, "").trim();
+  if (!pinned && trailingPinRe.test(body)) {
+    pinned = true;
+    body = body.replace(trailingPinRe, "").trim();
+  }
+
+  let provider: AgentProviderId | undefined;
+  const providerBadge = /^\[([^\]]+)\]\s+/.exec(body);
+  if (providerBadge?.[1]) {
+    provider = normalizeProviderId(providerBadge[1]);
+    body = body.slice(providerBadge[0].length).trim();
+  }
+
+  if (!body) return undefined;
+
+  return Object.freeze({
+    summary: body,
+    ...(provider ? { provider } : {}),
+    pinned,
+    ...(tokens !== undefined ? { tokens } : {}),
+    lineNumber,
+    rawLine: line,
+  });
 }
 
 export function parseStructuredRoundChild(
@@ -451,6 +660,7 @@ export interface ParsedV2TaskHeader {
   readonly bullet: "-" | "+" | "*";
   readonly status?: V2TaskStatus;
   readonly isCheckbox: boolean;
+  readonly isAutoRecorded: boolean;
   readonly priority?: TaskPriority;
   readonly timeRange?: Readonly<{ startMinutes: number; endMinutes: number }>;
   readonly estimateMinutes?: number;
@@ -508,7 +718,7 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
 
   // Exclude structured child metadata lines & mirror embeds from task-node classification
   if (
-    /^(?:⏱|🔗|❓|✍️|⬆️|🤖|…[ \t]+已折叠|!\[\[|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t]|LOGBOOK::|CLOCK:)/i.test(
+    /^(?:⏱|🔗|❓|✍️|⬆️|🤖|💬|…[ \t]+已折叠|!\[\[|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t]|LOGBOOK::|CLOCK:)/i.test(
       rawRest,
     )
   ) {
@@ -519,6 +729,7 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
   let cursor = withoutBlockId.trim();
   let status: V2TaskStatus | undefined;
   let isCheckbox = false;
+  let isAutoRecorded = false;
 
   // 1. Standard Markdown checkbox `[ ]`, `[x]`, `[X]`
   if (cursor.charCodeAt(0) === 91 /* [ */) {
@@ -529,7 +740,7 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
       cursor = cbMatch[2]!.trim();
     }
   } else {
-    // 2. V2 keyword prefix (e.g. TODO, DOING, DELEGATED, NEEDOK?, TOREVIEW, PAUSED, WAITING, DONE, SUSPENDED, CANCELLED)
+    // 2. V2 keyword prefix (e.g. TODO, DOING, DELEGATED, NEEDOK?, HITLIMIT, TOREVIEW, PAUSED, WAITING, DONE, SUSPENDED, CANCELLED)
     const firstCode = cursor.charCodeAt(0);
     if (firstCode >= 65 && firstCode <= 90) {
       const kwMatch = /^([A-Z]+\??)(?:[ \t]+(.*)|$)/.exec(cursor);
@@ -543,6 +754,12 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
   // Optional leading single timestamp like `19:52 · ...` (from external auto-logged sessions)
   if (cursor.includes("·")) {
     cursor = cursor.replace(/^[0-9]{1,2}:[0-9]{2}[ \t]*·[ \t]*/, "");
+  }
+
+  // Optional leading `🤖` auto-record marker placed immediately after status / `HH:MM · `
+  if (status && /^🤖(?:[ \t]+|$)/.test(cursor)) {
+    isAutoRecorded = true;
+    cursor = cursor.replace(/^🤖[ \t]*/, "");
   }
 
   const priority = cursor.includes("[#") ? parsePriorityToken(cursor) : undefined;
@@ -588,6 +805,13 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
   if (inlineProgress && !inlineProgress.manual) {
     title = title.replace(inlineProgress.rawText, " ");
   }
+  if (status && !isAutoRecorded) {
+    const trimmedLeading = title.trimStart();
+    if (/^🤖(?:[ \t]+|$)/.test(trimmedLeading)) {
+      isAutoRecorded = true;
+      title = trimmedLeading.replace(/^🤖[ \t]*/, "");
+    }
+  }
   if (title.includes("[[")) {
     title = title
       .replace(/\[\[([^\]|#]+)(?:#[^\]|]+)?\|([^\]]+)\]\]/g, "$2")
@@ -602,6 +826,7 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
     bullet,
     ...(status ? { status } : {}),
     isCheckbox,
+    isAutoRecorded,
     ...(priority ? { priority } : {}),
     ...(resolvedTimeRange ? { timeRange: resolvedTimeRange } : {}),
     ...(duration ? { estimateMinutes: duration.minutes } : {}),
