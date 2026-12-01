@@ -1227,3 +1227,21 @@ body.theme-dark button.spiral-day-cm-status-badge[data-tone="hitlimit"] {
     animation: none;
   }
 }
+
+@media (forced-colors: active) {
+  .spiral-day-cm-status-badge,
+  .spiral-day-cm-status-badge--hitlimit,
+  .spiral-day-cm-subagent-badge,
+  .spiral-day-cm-session-chip,
+  .spiral-day-cm-drop-target,
+  .spiral-day-cm-state-menu__item[data-active="true"] {
+    forced-color-adjust: none;
+    border-color: Highlight;
+  }
+
+  .spiral-day-cm-progress-bar__fill,
+  .spiral-day-cm-progress-bar__fill--overrun,
+  .spiral-day-cm-progress-dot {
+    background: Highlight;
+  }
+}

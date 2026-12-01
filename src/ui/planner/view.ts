@@ -170,7 +170,7 @@ export interface PlannerSurfaceOptions {
   readonly locale?: string;
   readonly messages?: Messages;
   readonly onCopySummary?: (summary: string) => PlannerSummaryCopyOutcome | Promise<PlannerSummaryCopyOutcome>;
-  readonly onNavigateDate?: (target: -1 | 1 | "today") => void | Promise<void>;
+  readonly onNavigateDate?: (target: -1 | 1 | "today", current: LogicalDate) => void | Promise<void>;
   readonly onInsertPrimaryPlan?: () => void | Promise<void>;
   readonly onOpenPrimary?: (path: string) => void | Promise<void>;
   readonly onProgressIntent?: (intent: PlannerProgressIntent) => void | Promise<void>;
@@ -1910,7 +1910,7 @@ class PlannerSurfaceController implements PlannerSurface {
       button.setAttribute("aria-label", label);
       button.textContent = glyph;
       button.addEventListener("click", () => {
-        void Promise.resolve(this.#onNavigateDate?.(target)).catch(() => undefined);
+        void Promise.resolve(this.#onNavigateDate?.(target, this.#context.logicalDate)).catch(() => undefined);
       });
       return button;
     };

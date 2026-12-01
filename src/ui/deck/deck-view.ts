@@ -114,26 +114,29 @@ export interface DeckLocalText {
 }
 
 export function createDeckLocalText(locale: string): DeckLocalText {
-  const zh = locale.toLowerCase().startsWith("zh");
+  const messages = createMessages({
+    locale,
+    namespaces: { agentDeck: agentDeckNamespace },
+  }) as unknown as AgentDeckMessages;
   return Object.freeze({
-    calls: (count: number) => (zh ? `${count} 次调用` : `${count} calls`),
-    prompts: (count: number) => (zh ? `${count} 次提问` : `${count} prompts`),
+    calls: (count: number) => messages.t("agentDeck", "deck.calls", { count }),
+    prompts: (count: number) => messages.t("agentDeck", "deck.prompts", { count }),
     sevenDayAverage: (sign: string, percent: number) =>
-      (zh ? `较7日均 ${sign}${percent}%` : `vs 7d avg ${sign}${percent}%`),
-    statusRateLimited: zh ? "撞限额" : "Rate limited",
-    manage: zh ? "管理" : "Manage",
-    tracking: zh ? "追踪中" : "Tracking",
-    track: zh ? "追踪" : "Track",
-    scan: zh ? "扫描" : "Scan",
-    open: zh ? "打开" : "Open",
-    jumpToSession: zh ? "跳转到会话" : "Jump to session",
-    approvalPrefix: zh ? "等你点允许 · " : "Needs approval · ",
+      messages.t("agentDeck", "deck.sevenDayAverage", { sign, percent }),
+    statusRateLimited: messages.t("agentDeck", "deck.statusRateLimited"),
+    manage: messages.t("agentDeck", "deck.manage"),
+    tracking: messages.t("agentDeck", "deck.tracking"),
+    track: messages.t("agentDeck", "deck.track"),
+    scan: messages.t("agentDeck", "deck.scan"),
+    open: messages.t("agentDeck", "deck.open"),
+    jumpToSession: messages.t("agentDeck", "deck.jumpToSession"),
+    approvalPrefix: messages.t("agentDeck", "deck.approvalPrefix"),
     delegateTo: (agent: string, cwd: string) =>
-      (zh ? `委派给 ${agent} · ${cwd}` : `Delegate to ${agent} · ${cwd}`),
-    organizeMode: zh ? "整理方式" : "Organize mode",
-    organizeStatus: zh ? "按状态" : "By status",
-    organizeStatusDetailed: zh ? "按详细状态" : "By detailed status",
-    organizeRounds: zh ? "按对话轮数" : "By conversation rounds",
+      messages.t("agentDeck", "deck.delegateTo", { agent, cwd }),
+    organizeMode: messages.t("agentDeck", "deck.organizeMode"),
+    organizeStatus: messages.t("agentDeck", "deck.organizeStatus"),
+    organizeStatusDetailed: messages.t("agentDeck", "deck.organizeStatusDetailed"),
+    organizeRounds: messages.t("agentDeck", "deck.organizeRounds"),
   });
 }
 

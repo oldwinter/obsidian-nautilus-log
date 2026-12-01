@@ -159,6 +159,8 @@ function makeSnapshot(
     },
     innerTrackSpans: [],
     sevenDayHistory: [],
+    fourteenDayHistory: [],
+    swimlaneTracks: [],
     warnings: [],
   };
 }

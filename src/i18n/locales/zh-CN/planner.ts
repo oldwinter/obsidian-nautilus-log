@@ -135,6 +135,8 @@ export const zhCNPlanner = Object.freeze({
   "v2.mainlineOverLimit": "主线 [#A] 超过建议的 3 件",
   "v2.mainlineProgress": ({ done, total }) => `主线 ${done}/${total}`,
   "v2.menuClearPriority": "清除优先级",
+  "v2.menuSelectStatus": "切换任务状态",
+  "v2.menuArchiveCompleted": "归档已完成任务",
   "v2.menuPomo15": "🍅 开始番茄钟 (15m)",
   "v2.menuPomo25": "🍅 开始番茄钟 (25m)",
   "v2.menuPomoByEstimate": ({ minutes }) => `🍅 按预估时长开始 (${minutes}m)`,

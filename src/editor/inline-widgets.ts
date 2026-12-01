@@ -15,6 +15,8 @@ import { parseV2ListLine } from "../core/grammar-v2";
 import { computeTokenCylinders, formatMetricTokens, resolveTaskSessions } from "../core/metrics";
 import { V2_STATUS_META } from "../core/task-state";
 import type { JournalDocument, JournalTaskNode, TaskPriority, V2TaskStatus } from "../core/v2-types";
+import { enWave2aInline } from "../i18n/locales/en/wave2a";
+import { zhCNWave2aInline } from "../i18n/locales/zh-CN/wave2a";
 import { createMessages, defineLocaleNamespace } from "../i18n/resolver";
 import { normalizeLocale, type MessageArguments, type SupportedLocale } from "../i18n/types";
 import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
@@ -26,42 +28,6 @@ import {
 } from "./journal-doc-field";
 
 export const refreshInlineWidgetsEffect = StateEffect.define<void>();
-
-const enWave2aInline = {
-  "statusMenuLabel": "Choose a task status",
-  "stateMenuHint": "↑↓ 选择 · Enter 确认 · Esc 取消",
-  "dropMerge": "Release to merge into this task",
-  "dropNest": "Alt: nest as a subtask",
-  "resendTitle": "Re-send to an agent (completed task)",
-  "dragGripTitle": "Drag to an agent card to delegate",
-  "stepCounter": ({ done, total }: Readonly<{ done: number; total: number }>) => `${done}/${total} steps`,
-  "budgetCounter": ({ elapsed, estimate }: Readonly<{ elapsed: number; estimate: number }>) =>
-    `${elapsed}m / ${estimate}m`,
-  "budgetOverrun": ({ minutes }: Readonly<{ minutes: number }>) => `over ${minutes}m`,
-  "waitingApproval": ({ tool }: Readonly<{ tool: string }>) => `Approval needed · ${tool}`,
-  "waitingApprovalGeneric": "Approval needed",
-  "hitlimitStrip": "[  ◔◔   ] rate limited",
-  "hitlimitBadge": "◔ HITLIMIT",
-  "subagentBadgeLabel": ({ title, status }: Readonly<{ title: string; status: string }>) =>
-    `${title} · ${status}`,
-};
-
-const zhCNWave2aInline: typeof enWave2aInline = {
-  "statusMenuLabel": "选择任务状态",
-  "stateMenuHint": "↑↓ 选择 · Enter 确认 · Esc 取消",
-  "dropMerge": "松手合并到此任务",
-  "dropNest": "Alt 嵌套为子项",
-  "resendTitle": "重新发给 Agent（已完成）",
-  "dragGripTitle": "拖拽到右侧 Agent 卡片即可委派",
-  "stepCounter": ({ done, total }) => `${done}/${total} 步`,
-  "budgetCounter": ({ elapsed, estimate }) => `${elapsed}m / ${estimate}m`,
-  "budgetOverrun": ({ minutes }) => `超 ${minutes}m`,
-  "waitingApproval": ({ tool }) => `等你点允许 · ${tool}`,
-  "waitingApprovalGeneric": "等你点允许",
-  "hitlimitStrip": "[  ◔◔   ] 撞限额",
-  "hitlimitBadge": "◔ HITLIMIT",
-  "subagentBadgeLabel": ({ title, status }) => `${title} · ${status}`,
-};
 
 const wave2aInlineNamespace = defineLocaleNamespace("wave2aInline", enWave2aInline, zhCNWave2aInline);
 type Wave2aInlineCatalog = typeof enWave2aInline;

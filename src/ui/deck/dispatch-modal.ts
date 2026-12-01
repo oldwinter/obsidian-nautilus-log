@@ -9,6 +9,8 @@ import type {
   PermissionMode,
 } from "../../core/v2-types";
 import { kanbanNamespace, type KanbanMessages } from "../../editor/fractal-kanban";
+import { enWave2aDispatch } from "../../i18n/locales/en/wave2a";
+import { zhCNWave2aDispatch } from "../../i18n/locales/zh-CN/wave2a";
 import { createMessages, defineLocaleNamespace } from "../../i18n/resolver";
 import type { MessageArguments } from "../../i18n/types";
 
@@ -63,46 +65,6 @@ const MODES: readonly Readonly<{
   Object.freeze({ value: "accept-edits", key: "dispatch.modeAcceptEdits" }),
   Object.freeze({ value: "manual", key: "dispatch.modeManual" }),
 ]);
-
-const enWave2aDispatch = {
-  "header": ({ provider }: Readonly<{ provider: string }>) => `Send to ${provider}`,
-  "sessionPlacement": "Session placement",
-  "sessionNew": "New session",
-  "sessionContinue": "Continue current",
-  "sessionRedelegate": "Re-delegate",
-  "sessionPick": "Pick a session",
-  "taskCardLabel": "Task",
-  "parentContextPill": ({ count }: Readonly<{ count: number }>) => `Parent context attached · ${count} item(s)`,
-  "promptToggleExpand": "Show prompt & context",
-  "promptToggleCollapse": "Hide prompt & context",
-  "optionsToggleExpand": "More options",
-  "optionsToggleCollapse": "Fewer options",
-  "messageFooter": ({ file }: Readonly<{ file: string }>) => `As one message · ${file}`,
-  "cancelHint": "Cancel (Esc)",
-  "sendHint": "Send (Enter / Cmd+Enter)",
-  "send": "➤ Send",
-  "pickerEmpty": "—",
-};
-
-const zhCNWave2aDispatch: typeof enWave2aDispatch = {
-  "header": ({ provider }: Readonly<{ provider: string }>) => `发给 ${provider}`,
-  "sessionPlacement": "会话位置",
-  "sessionNew": "新会话",
-  "sessionContinue": "继续当前会话",
-  "sessionRedelegate": "重新委派",
-  "sessionPick": "指定会话",
-  "taskCardLabel": "任务",
-  "parentContextPill": ({ count }: Readonly<{ count: number }>) => `已附带父任务上下文 · ${count} 条`,
-  "promptToggleExpand": "展开完整上下文 / 编辑提示词",
-  "promptToggleCollapse": "收起提示词",
-  "optionsToggleExpand": "更多选项",
-  "optionsToggleCollapse": "收起选项",
-  "messageFooter": ({ file }: Readonly<{ file: string }>) => `作为一条消息 · ${file}`,
-  "cancelHint": "取消 (Esc)",
-  "sendHint": "发送 (Enter / Cmd+Enter)",
-  "send": "➤ 发送",
-  "pickerEmpty": "—",
-};
 
 const wave2aDispatchNamespace = defineLocaleNamespace("wave2aDispatch", enWave2aDispatch, zhCNWave2aDispatch);
 type Wave2aDispatchCatalog = typeof enWave2aDispatch;

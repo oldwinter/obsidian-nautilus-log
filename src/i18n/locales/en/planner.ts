@@ -135,6 +135,8 @@ export const enPlanner = Object.freeze({
   "v2.mainlineOverLimit": "More than 3 active [#A] tasks",
   "v2.mainlineProgress": ({ done, total }) => `Mainline ${done}/${total}`,
   "v2.menuClearPriority": "Clear priority",
+  "v2.menuSelectStatus": "Change task status",
+  "v2.menuArchiveCompleted": "Archive completed tasks",
   "v2.menuPomo15": "🍅 Start Pomodoro (15m)",
   "v2.menuPomo25": "🍅 Start Pomodoro (25m)",
   "v2.menuPomoByEstimate": ({ minutes }) => `🍅 Start by estimate (${minutes}m)`,

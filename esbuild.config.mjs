@@ -820,6 +820,22 @@ async function createLifecycleBundle() {
           export class Notice {
             constructor() { this.noticeEl = { dataset: {}, classList: classList() }; }
           }
+          export class Menu {
+            constructor() { this.items = []; }
+            addItem(callback) {
+              const item = {
+                setTitle() { return item; },
+                setIcon() { return item; },
+                setChecked() { return item; },
+                onClick() { return item; },
+              };
+              callback(item);
+              this.items.push(item);
+              return this;
+            }
+            showAtPosition() {}
+            showAtMouseEvent() {}
+          }
           export class PluginSettingTab {
             constructor(app, plugin) {
               this.app = app;

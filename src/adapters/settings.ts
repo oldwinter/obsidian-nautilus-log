@@ -418,6 +418,69 @@ export class SpiralDaySettingTab extends PluginSettingTab {
         })));
 
     new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.archiveInsertOrder"))
+      .setDesc(deckMessages.t("agentDeck", "settings.archiveInsertOrderDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          top: deckMessages.t("agentDeck", "settings.archiveInsertOrderTop"),
+          bottom: deckMessages.t("agentDeck", "settings.archiveInsertOrderBottom"),
+        })
+        .setValue(current.archiveInsertOrder)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ archiveInsertOrder: value === "bottom" ? "bottom" : "top" });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.notifyOnWaiting"))
+      .setDesc(deckMessages.t("agentDeck", "settings.notifyOnWaitingDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.notifyOnWaiting)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ notifyOnWaiting: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.notifyOnReview"))
+      .setDesc(deckMessages.t("agentDeck", "settings.notifyOnReviewDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.notifyOnReview)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ notifyOnReview: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.sessionLinkClickAction"))
+      .setDesc(deckMessages.t("agentDeck", "settings.sessionLinkClickActionDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          deck: deckMessages.t("agentDeck", "settings.sessionLinkDeck"),
+          "terminal-resume": deckMessages.t("agentDeck", "settings.sessionLinkTerminalResume"),
+          ask: deckMessages.t("agentDeck", "settings.sessionLinkAsk"),
+        })
+        .setValue(current.sessionLinkClickAction)
+        .onChange((value) => this.#run(generation, async () => {
+          const next: V2Settings["sessionLinkClickAction"] =
+            value === "terminal-resume" || value === "ask" ? value : "deck";
+          await v2.update({ sessionLinkClickAction: next });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.defaultOrganizeGroupMode"))
+      .setDesc(deckMessages.t("agentDeck", "settings.defaultOrganizeGroupModeDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          status: deckMessages.t("agentDeck", "settings.organizeStatus"),
+          "status-detailed": deckMessages.t("agentDeck", "settings.organizeStatusDetailed"),
+          rounds: deckMessages.t("agentDeck", "settings.organizeRounds"),
+        })
+        .setValue(current.defaultOrganizeGroupMode)
+        .onChange((value) => this.#run(generation, async () => {
+          const next: V2Settings["defaultOrganizeGroupMode"] =
+            value === "status-detailed" || value === "rounds" ? value : "status";
+          await v2.update({ defaultOrganizeGroupMode: next });
+        })));
+
+    new Setting(containerEl)
       .setName(deckMessages.t("agentDeck", "settings.longReplyFolder"))
       .setDesc(deckMessages.t("agentDeck", "settings.longReplyFolderDesc"))
       .addText((text) => text

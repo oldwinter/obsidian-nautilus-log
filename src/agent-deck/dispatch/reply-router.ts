@@ -459,6 +459,45 @@ export function buildAgentResumeInvocation(
   });
 }
 
+const RESUME_PROMPT_SENTINEL = "__SPIRAL_DAY_RESUME_PROMPT__";
+const RESUME_PROMPT_FLAGS = new Set(["-p", "--prompt"]);
+
+/**
+ * Terminal-facing resume invocation without the answer prompt, for the
+ * `terminal-resume` session-link click action. Derived from the same provider mapping so the
+ * two builders can never drift; only the prompt argument (and its flag) is removed.
+ */
+export function buildAgentResumeOnlyInvocation(
+  provider: AgentProviderId,
+  sessionId: string,
+  cwd?: string,
+  customAcp?: CustomAcpProviderEntry,
+  commandOverride?: string,
+): DispatchInvocationSpec {
+  const withPrompt = buildAgentResumeInvocation(
+    provider,
+    sessionId,
+    RESUME_PROMPT_SENTINEL,
+    cwd,
+    customAcp,
+    commandOverride,
+  );
+  const args = [...withPrompt.args];
+  const promptIndex = args.lastIndexOf(RESUME_PROMPT_SENTINEL);
+  if (promptIndex >= 0) {
+    args.splice(promptIndex, 1);
+    const maybeFlag = args[promptIndex - 1];
+    if (maybeFlag !== undefined && RESUME_PROMPT_FLAGS.has(maybeFlag)) {
+      args.splice(promptIndex - 1, 1);
+    }
+  }
+  return Object.freeze({
+    command: withPrompt.command,
+    args: Object.freeze(args),
+    ...(withPrompt.cwd ? { cwd: withPrompt.cwd } : {}),
+  });
+}
+
 /**
  * Routes a human reply either to Daily Note only (`先记下回答`) or to Daily Note + live Agent
  * CLI resume (`发回并续跑`), always serializing Markdown mutations via `BlockWriteQueue`.

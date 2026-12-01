@@ -1,5 +1,7 @@
 import { Modal, type App } from "obsidian";
 import type { ArchiveInsertOrder } from "../../core/v2-types";
+import { enWave2aArchive } from "../../i18n/locales/en/wave2a";
+import { zhCNWave2aArchive } from "../../i18n/locales/zh-CN/wave2a";
 import { createMessages, defineLocaleNamespace } from "../../i18n/resolver";
 import type { MessageArguments } from "../../i18n/types";
 
@@ -17,34 +19,6 @@ export interface ArchiveModalMountOptions {
   readonly onConfirm: (payload: ArchiveModalConfirmPayload) => void | Promise<void>;
   readonly onCancel?: () => void;
 }
-
-const enWave2aArchive = {
-  "title": "Archive completed AI tasks",
-  "preview": ({ count }: Readonly<{ count: number }>) => `${count} completed AI task(s) ready to archive`,
-  "targetLabel": "Target archive note",
-  "targetPlaceholder": "Archive/Agent Log.md",
-  "suggestionsLabel": "Quick pick",
-  "orderLabel": "Insert order",
-  "orderTop": "Top (newest first)",
-  "orderBottom": "Bottom (chronological)",
-  "cancel": "Cancel (Esc)",
-  "confirm": "Archive",
-  "emptyTarget": "Enter a target note path",
-};
-
-const zhCNWave2aArchive: typeof enWave2aArchive = {
-  "title": "归档已完成的 AI 任务",
-  "preview": ({ count }: Readonly<{ count: number }>) => `${count} 个已完成 AI 任务待归档`,
-  "targetLabel": "归档目标笔记",
-  "targetPlaceholder": "归档/Agent 日志.md",
-  "suggestionsLabel": "快速选择",
-  "orderLabel": "插入顺序",
-  "orderTop": "顶部插入（最新在前）",
-  "orderBottom": "底部追加（时间正序）",
-  "cancel": "取消 (Esc)",
-  "confirm": "归档",
-  "emptyTarget": "请输入目标笔记路径",
-};
 
 const wave2aArchiveNamespace = defineLocaleNamespace("wave2aArchive", enWave2aArchive, zhCNWave2aArchive);
 type Wave2aArchiveCatalog = typeof enWave2aArchive;

@@ -180,6 +180,8 @@ export type PlannerCatalog = Readonly<{
   "v2.mainlineOverLimit": string;
   "v2.mainlineProgress": MessageFunction<{ done: number; total: number }>;
   "v2.menuClearPriority": string;
+  "v2.menuSelectStatus": string;
+  "v2.menuArchiveCompleted": string;
   "v2.menuPomo15": string;
   "v2.menuPomo25": string;
   "v2.menuPomoByEstimate": MessageFunction<{ minutes: number }>;

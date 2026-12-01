@@ -36,6 +36,7 @@ export interface PlannerItemViewDependencies {
   readonly insertPrimaryPlan?: () => void | Promise<void>;
   readonly openPrimary?: (path: string) => void | Promise<void>;
   readonly dispatchPlannerProgress?: (intent: PlannerProgressIntent) => void | Promise<void>;
+  readonly onNavigateDate?: (target: -1 | 1 | "today", current: LogicalDate) => void | Promise<void>;
   readonly locale?: () => string;
   readonly subscribeLocale?: (listener: (locale: string) => void) => () => void;
   readonly v2?: PlannerV2SurfaceOptions;
@@ -296,6 +297,9 @@ export class SpiralDayPlannerView extends ItemView {
             : {}),
           ...(this.#dependencies.dispatchPlannerProgress
             ? { onProgressIntent: this.#dependencies.dispatchPlannerProgress }
+            : {}),
+          ...(this.#dependencies.onNavigateDate
+            ? { onNavigateDate: this.#dependencies.onNavigateDate }
             : {}),
           ...(this.#dependencies.v2
             ? { v2: this.#dependencies.v2 }
