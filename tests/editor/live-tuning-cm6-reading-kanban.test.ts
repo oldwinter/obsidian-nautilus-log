@@ -818,8 +818,9 @@ test("Wave 4: Source Mode suppresses all CM6 inline/kanban/record decorations; L
         iter.next();
       }
     }
-    // Only line 1 (TODO) and line 2 (DOING) should carry ➤; lines 3..7 (DONE/CANCELLED/①/❓/⏱) must NOT!
-    assert.deepEqual(dispatchLines, [1, 2]);
+    // Lines 1-3 (TODO/DOING/DONE) carry ➤; DONE keeps a subtle re-send handle (Scene 10).
+    // Lines 4..7 (CANCELLED/①/❓/⏱) must NOT get a dispatch handle.
+    assert.deepEqual(dispatchLines, [1, 2, 3]);
     assert.ok(blockIdMarks >= 4, "Expected dimmed ^block-id marks on anchored lines");
   } finally {
     Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true });
