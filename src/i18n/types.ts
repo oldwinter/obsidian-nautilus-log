@@ -202,6 +202,10 @@ export type PlannerCatalog = Readonly<{
   "v2.noticePomodoroStarted": MessageFunction<{ minutes: number }>;
   "v2.noticePomodoroStopped": MessageFunction<{ minutes: number }>;
   "v2.noticeReviewConfirmed": string;
+  "v2.dateNext": string;
+  "v2.datePrevious": string;
+  "v2.dateToday": string;
+  "v2.innerStatusLabel": MessageFunction<{ status: string }>;
   "v2.noticeReviewNotFound": string;
   "v2.noticeWriteConflict": string;
   "v2.playbackPause": string;

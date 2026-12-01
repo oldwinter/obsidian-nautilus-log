@@ -3,6 +3,28 @@ import type {
   SessionProgressSnapshot,
   SessionStatus,
 } from "../../core/v2-types";
+import { enAgentDeck } from "../../i18n/locales/en/agent-deck";
+import { zhCNAgentDeck } from "../../i18n/locales/zh-CN/agent-deck";
+import { createMessages, defineLocaleNamespace } from "../../i18n/resolver";
+
+const agentDeckLocaleNamespace = defineLocaleNamespace("agentDeck", enAgentDeck, zhCNAgentDeck);
+interface NotificationUiMessages {
+  t(namespace: "agentDeck", key: "notification.rateLimitTitle"): string;
+  t(namespace: "agentDeck", key: "notification.reviewTitle"): string;
+  t(namespace: "agentDeck", key: "notification.waitingReplyTitle"): string;
+  t(namespace: "agentDeck", key: "notification.clickToJump"): string;
+  t(
+    namespace: "agentDeck",
+    key: "notification.approvalTitle",
+    arguments_: Readonly<{ provider: string }>,
+  ): string;
+}
+function notificationUiMessages(locale: "zh-CN" | "en"): NotificationUiMessages {
+  return createMessages({
+    locale,
+    namespaces: { agentDeck: agentDeckLocaleNamespace },
+  }) as unknown as NotificationUiMessages;
+}
 
 export type NotificationPermissionState = "granted" | "denied" | "default" | "unsupported";
 
@@ -27,6 +49,8 @@ export interface NotificationJumpTarget {
 
 export interface NotificationHandle {
   onclick: ((event: unknown) => void) | null;
+  /** Notified when the OS dismisses or closes the notification. */
+  onclose?: ((event: unknown) => void) | null;
   close(): void;
 }
 
@@ -50,6 +74,11 @@ export interface NotificationServiceDependencies {
   readonly getSettings: () => NotificationServiceSettings;
   readonly onJump: (target: NotificationJumpTarget) => void;
   readonly createFactory?: () => NotificationFactory;
+  /**
+   * Resolves the live UI locale on every notification so switching zh-CN/en at runtime is
+   * reflected immediately. `locale` remains supported for backwards compatibility.
+   */
+  readonly getLocale?: () => string;
   readonly locale?: "zh-CN" | "en";
   readonly now?: () => number;
   readonly maxDedupEntries?: number;
@@ -68,6 +97,7 @@ export interface FiredNotification {
 
 interface WebNotificationInstance {
   onclick: ((event: unknown) => void) | null;
+  onclose?: ((event: unknown) => void) | null;
   close(): void;
 }
 
@@ -93,6 +123,7 @@ function normalizePermission(raw: string | undefined): NotificationPermissionSta
 class WebNotificationHandle implements NotificationHandle {
   readonly #native: WebNotificationInstance;
   #onclick: ((event: unknown) => void) | null = null;
+  #onclose: ((event: unknown) => void) | null = null;
 
   constructor(native: WebNotificationInstance) {
     this.#native = native;
@@ -110,6 +141,23 @@ class WebNotificationHandle implements NotificationHandle {
             handler(event);
           } finally {
             this.close();
+          }
+        }
+      : null;
+  }
+
+  get onclose(): ((event: unknown) => void) | null {
+    return this.#onclose;
+  }
+
+  set onclose(handler: ((event: unknown) => void) | null) {
+    this.#onclose = handler;
+    this.#native.onclose = handler
+      ? (event: unknown) => {
+          try {
+            handler(event);
+          } finally {
+            this.#onclose = null;
           }
         }
       : null;
@@ -203,6 +251,8 @@ interface TransitionNotification {
   readonly title: string;
   readonly body: string;
 }
+
+const MAX_LIVE_NOTIFICATION_HANDLES = 50;
 
 /**
  * Lazily started, transition-driven OS notification service.
@@ -343,14 +393,16 @@ export class NotificationService {
     session: NotificationSessionView,
   ): TransitionNotification | undefined {
     const settings = this.#deps.getSettings();
-    const locale = this.#deps.locale ?? "zh-CN";
+    const rawLocale = this.#deps.getLocale?.() ?? this.#deps.locale ?? "zh-CN";
+    const locale = rawLocale.toLowerCase().startsWith("en") ? "en" : "zh-CN";
+    const messages = notificationUiMessages(locale);
     const label = providerLabel(session.provider);
 
     if (session.status === "rate-limited") {
       if (settings.notifyOnHitLimit === false) return undefined;
       return Object.freeze({
         status: "rate-limited" as const,
-        title: locale === "en" ? "Spiral Day · Rate limit reached" : "Spiral Day · 撞限额",
+        title: messages.t("agentDeck", "notification.rateLimitTitle"),
         body: `${label} · ${session.title}`,
       });
     }
@@ -360,17 +412,17 @@ export class NotificationService {
       const tool = session.progress?.pendingApprovalTool;
       const target = session.progress?.pendingApprovalTarget;
       if (tool) {
-        const clickHint = locale === "en" ? "Click to jump" : "点击跳转";
+        const clickHint = messages.t("agentDeck", "notification.clickToJump");
         return Object.freeze({
           status: "waiting-reply" as const,
-          title: locale === "en" ? `${label} needs approval` : `${label} 等你允许`,
+          title: messages.t("agentDeck", "notification.approvalTitle", { provider: label }),
           body: `${tool}${target ? `: ${target}` : ""} · ${clickHint}`,
         });
       }
       const conclusion = session.latestConclusion?.trim();
       return Object.freeze({
         status: "waiting-reply" as const,
-        title: locale === "en" ? "Spiral Day · Waiting for your reply" : "Spiral Day · 等你回复",
+        title: messages.t("agentDeck", "notification.waitingReplyTitle"),
         body: conclusion ? `${session.title} · ${conclusion}` : session.title,
       });
     }
@@ -380,7 +432,7 @@ export class NotificationService {
       const conclusion = session.latestConclusion?.trim();
       return Object.freeze({
         status: "completed" as const,
-        title: locale === "en" ? "Spiral Day · Ready for review" : "Spiral Day · 等你回复",
+        title: messages.t("agentDeck", "notification.reviewTitle"),
         body: conclusion ? `${session.title} · ${conclusion}` : session.title,
       });
     }
@@ -405,7 +457,19 @@ export class NotificationService {
       this.#deps.onJump(target);
       handle.close();
     };
+    // OS-dismissed notifications must not retain handles. `onclose` is optional on the
+    // factory contract, so the cap below bounds implementations that never invoke it.
+    handle.onclose = () => {
+      this.#liveHandles.delete(handle);
+    };
     this.#liveHandles.add(handle);
+    while (this.#liveHandles.size > MAX_LIVE_NOTIFICATION_HANDLES) {
+      const oldest = this.#liveHandles.values().next().value as NotificationHandle | undefined;
+      if (!oldest) break;
+      this.#liveHandles.delete(oldest);
+      oldest.onclose = null;
+      oldest.close();
+    }
     return true;
   }
 }

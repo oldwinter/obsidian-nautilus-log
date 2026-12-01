@@ -91,12 +91,16 @@ export class RecordViewStateStore {
   /**
    * Resolves view state with the default-collapsed policy applied for tasks with multiple rounds.
    */
-  getForTask(key: string, task: Pick<JournalTaskNode, "rounds">): RecordBlockViewState {
+  getForTask(
+    key: string,
+    task: Pick<JournalTaskNode, "rounds"> & Partial<Pick<JournalTaskNode, "conclusions">>,
+  ): RecordBlockViewState {
     const existing = this.#state.get(key);
     if (existing) return existing;
+    const historyCount = task.rounds.length + (task.conclusions?.length ?? 0);
     const initial: RecordBlockViewState = Object.freeze({
       mode: this.#defaultMode,
-      collapsed: this.#defaultCollapsed && task.rounds.length > 1,
+      collapsed: this.#defaultCollapsed && historyCount > 1,
     });
     this.#setBounded(key, initial);
     return initial;
@@ -488,9 +492,10 @@ export function renderRecordViewWidget(
   collapseBtn.type = "button";
   collapseBtn.className = "spiral-day-records__collapse-btn";
   collapseBtn.dataset.recordAction = "collapse-toggle";
+  const historyCount = options.task.rounds.length + (options.task.conclusions?.length ?? 0);
   collapseBtn.textContent = state.collapsed
-    ? messages.t("kanban", "records.expandCount", { count: options.task.rounds.length })
-    : messages.t("kanban", "records.collapseCount", { count: options.task.rounds.length });
+    ? messages.t("kanban", "records.expandCount", { count: historyCount })
+    : messages.t("kanban", "records.collapseCount", { count: historyCount });
   collapseBtn.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -882,7 +887,8 @@ function walkTasksWithRounds(
   out: JournalTaskNode[],
 ): void {
   for (const task of tasks) {
-    if (task.rounds.length > 0) out.push(task);
+    // Concise mode writes conclusion-only histories (`- 💬`), so those tasks must mount too.
+    if (task.rounds.length > 0 || (task.conclusions?.length ?? 0) > 0) out.push(task);
     if (task.children.length > 0) walkTasksWithRounds(task.children, out);
   }
 }
@@ -1184,6 +1190,7 @@ export function createRecordViewsPostProcessor(
   createRenderChild?: ReadingViewRenderChildFactory,
   onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>,
   subscribeLocale?: (listener: () => void) => () => void,
+  onFocusSession?: (sessionId: string) => void,
 ): MarkdownPostProcessor {
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
@@ -1225,6 +1232,7 @@ export function createRecordViewsPostProcessor(
           readOnly: true,
           ...(toolbarOnly ? { toolbarOnly: true } : {}),
           ...(onExport ? { onExport } : {}),
+          ...(onFocusSession ? { onFocusSession } : {}),
         });
         setRecordHostChild(host, widget);
         const hideRawRounds = !toolbarOnly;

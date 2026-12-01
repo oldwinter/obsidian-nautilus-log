@@ -26,6 +26,8 @@ export interface DispatchModalConfirmPayload {
   readonly draftPath?: string;
   readonly dispatchMode?: DispatchMode;
   readonly resumeSessionId?: string;
+  /** Provider that owns `resumeSessionId`, when known, so dispatch fails closed on a mismatch. */
+  readonly resumeSessionProvider?: AgentProviderId;
 }
 
 export interface DispatchModalMountOptions {
@@ -128,15 +130,16 @@ export function mountDispatchModalContent(
   let promptText = options.initialPrompt;
   let submitting = false;
 
-  const providerSessions = (): DispatchModalSessionOption[] => {
-    const matching = allSessions.filter((session) => session.provider === selectedProvider);
-    const pool = matching.length > 0 ? matching : allSessions;
-    return [...pool].sort((left, right) => {
-      const linkedDiff = Number(right.linked === true) - Number(left.linked === true);
-      if (linkedDiff !== 0) return linkedDiff;
-      return (right.lastActiveAtEpochMs ?? 0) - (left.lastActiveAtEpochMs ?? 0);
-    });
-  };
+  // Never list foreign-provider sessions as resume candidates: resuming a session through the
+  // wrong provider builds a bad CLI argv and writes a corrupt journal link.
+  const providerSessions = (): DispatchModalSessionOption[] =>
+    allSessions
+      .filter((session) => session.provider === selectedProvider)
+      .sort((left, right) => {
+        const linkedDiff = Number(right.linked === true) - Number(left.linked === true);
+        if (linkedDiff !== 0) return linkedDiff;
+        return (right.lastActiveAtEpochMs ?? 0) - (left.lastActiveAtEpochMs ?? 0);
+      });
 
   let sessionCandidates = providerSessions();
   const requestedMode: "new" | "continue" | "redelegate" | "pick" =
@@ -144,9 +147,21 @@ export function mountDispatchModalContent(
   const initialMode: "new" | "continue" | "redelegate" | "pick" =
     requestedMode === "continue" && sessionCandidates.length === 0 ? "new" : requestedMode;
   let sessionMode: "new" | "continue" | "redelegate" | "pick" = initialMode;
-  let resumeSessionId =
-    options.initialResumeSessionId
-    ?? (sessionMode === "continue" ? sessionCandidates[0]?.sessionId : undefined);
+  let resumeSessionId: string | undefined;
+
+  /** Keeps `resumeSessionId` inside the current provider's candidate list (or clears it). */
+  const reconcileResumeSelection = (): void => {
+    if (sessionCandidates.length === 0) {
+      if (sessionMode === "continue" || sessionMode === "pick") sessionMode = "new";
+      resumeSessionId = undefined;
+      return;
+    }
+    if (!resumeSessionId || !sessionCandidates.some((session) => session.sessionId === resumeSessionId)) {
+      resumeSessionId = sessionCandidates[0]?.sessionId;
+    }
+  };
+  resumeSessionId = options.initialResumeSessionId;
+  reconcileResumeSelection();
 
   container.replaceChildren();
   container.classList.add("spiral-day-dispatch-modal");
@@ -197,7 +212,7 @@ export function mountDispatchModalContent(
     pill.addEventListener("click", () => {
       selectedProvider = pid;
       sessionCandidates = providerSessions();
-      if (sessionMode === "continue") resumeSessionId = sessionCandidates[0]?.sessionId;
+      reconcileResumeSelection();
       syncHeader();
       syncSessionMode();
       rebuildSessionPicker();
@@ -248,22 +263,20 @@ export function mountDispatchModalContent(
       opt.textContent = wave2a.t("wave2aDispatch", "pickerEmpty");
       pickerSelect.append(opt);
     }
-    pickerSelect.value =
-      resumeSessionId && sessionCandidates.some((session) => session.sessionId === resumeSessionId)
-        ? resumeSessionId
-        : (sessionCandidates[0]?.sessionId ?? "");
-    if (!resumeSessionId) resumeSessionId = pickerSelect.value || undefined;
+    if (resumeSessionId && sessionCandidates.some((session) => session.sessionId === resumeSessionId)) {
+      pickerSelect.value = resumeSessionId;
+    } else {
+      pickerSelect.value = sessionCandidates[0]?.sessionId ?? "";
+    }
   };
   const syncSessionMode = (): void => {
+    reconcileResumeSelection();
     for (const button of sessionButtons) {
       button.dataset.active = String(button.dataset.sessionMode === sessionMode);
     }
     pickerSelect.dataset.visible = String(sessionMode === "pick");
     const continueButton = sessionButtons.find((button) => button.dataset.sessionMode === "continue");
     if (continueButton) continueButton.disabled = sessionCandidates.length === 0;
-    if (sessionMode === "continue" && sessionCandidates.length > 0 && !resumeSessionId) {
-      resumeSessionId = sessionCandidates[0]?.sessionId;
-    }
   };
   for (const def of SESSION_MODES) {
     const btn = doc.createElement("button");
@@ -408,7 +421,7 @@ export function mountDispatchModalContent(
   provSelect.addEventListener("change", () => {
     selectedProvider = provSelect.value as AgentProviderId;
     sessionCandidates = providerSessions();
-    if (sessionMode === "continue") resumeSessionId = sessionCandidates[0]?.sessionId;
+    reconcileResumeSelection();
     syncHeader();
     syncSessionMode();
     rebuildSessionPicker();
@@ -548,6 +561,7 @@ export function mountDispatchModalContent(
   sourceInfo.className = "spiral-day-dispatch-modal__source";
   const messageFile = options.draftPath ?? options.context.sourcePath;
   sourceInfo.textContent = wave2a.t("wave2aDispatch", "messageFooter", { file: messageFile });
+  sourceInfo.title = messageFile;
 
   const actions = doc.createElement("div");
   actions.className = "spiral-day-dispatch-modal__actions";
@@ -572,12 +586,17 @@ export function mountDispatchModalContent(
     sendBtn.disabled = true;
     const requestedEffective: "new" | "continue" | "redelegate" =
       sessionMode === "pick" ? "continue" : sessionMode;
+    const chosenSession = resumeSessionId
+      ? allSessions.find((session) => session.sessionId === resumeSessionId)
+      : undefined;
+    // A chosen resume session's provider always wins so provider + resume id can never diverge.
+    const effectiveProvider = chosenSession?.provider ?? selectedProvider;
     const effectiveMode: "new" | "continue" | "redelegate" =
       requestedEffective === "continue" && !resumeSessionId ? "new" : requestedEffective;
     const effectiveResume =
       effectiveMode === "continue" && resumeSessionId ? resumeSessionId : undefined;
     const payload: DispatchModalConfirmPayload = Object.freeze({
-      provider: selectedProvider,
+      provider: effectiveProvider,
       ...(selectedModel ? { model: selectedModel } : {}),
       ...(options.effort ? { effort: options.effort } : {}),
       destination,
@@ -588,6 +607,7 @@ export function mountDispatchModalContent(
       ...(options.draftPath ? { draftPath: options.draftPath } : {}),
       dispatchMode: effectiveMode,
       ...(effectiveResume ? { resumeSessionId: effectiveResume } : {}),
+      ...(effectiveResume && chosenSession ? { resumeSessionProvider: chosenSession.provider } : {}),
     });
     void Promise.resolve(options.onConfirm(payload)).catch(() => {
       submitting = false;
@@ -600,6 +620,27 @@ export function mountDispatchModalContent(
   footer.append(sourceInfo, actions);
   container.append(footer);
 
+  /** Controls that keep their native Enter behavior (Cancel must cancel, `<select>` must open). */
+  const isInteractiveEnterTarget = (target: unknown): boolean => {
+    const elementLike = target as {
+      tagName?: string;
+      closest?: (selector: string) => unknown;
+      getAttribute?: (name: string) => string | null;
+    } | null;
+    if (!elementLike) return false;
+    const tag = elementLike.tagName?.toUpperCase?.() ?? "";
+    if (tag === "BUTTON" || tag === "SELECT" || tag === "A" || tag === "TEXTAREA") return true;
+    const role = elementLike.getAttribute?.("role") ?? "";
+    if (role === "button" || role === "menuitem" || role === "option") return true;
+    if (typeof elementLike.closest === "function") {
+      try {
+        if (elementLike.closest("button,select,a,textarea,[role=\"button\"],[role=\"menuitem\"]")) return true;
+      } catch {
+        // Detached/fake DOM without selector support: fall through to the tag check.
+      }
+    }
+    return false;
+  };
   const onKeyDown = (event: Event): void => {
     const keyboard = event as KeyboardEvent;
     if (keyboard.key === "Escape") {
@@ -612,6 +653,9 @@ export function mountDispatchModalContent(
     const tag = (keyboard.target as { tagName?: string } | null)?.tagName?.toUpperCase?.() ?? "";
     const withModifier = keyboard.metaKey === true || keyboard.ctrlKey === true;
     if (tag === "TEXTAREA" && !withModifier) return;
+    // Plain Enter belongs to the focused control: Enter on Cancel cancels, Enter on a
+    // `<select>` opens it, Enter on another button activates that button.
+    if (!withModifier && isInteractiveEnterTarget(keyboard.target)) return;
     event.preventDefault();
     event.stopPropagation();
     submit();

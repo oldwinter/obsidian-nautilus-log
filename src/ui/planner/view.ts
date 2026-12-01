@@ -14,6 +14,7 @@ import {
 } from "../../core/spiral-v2";
 import { V2_STATUS_META } from "../../core/task-state";
 import type {
+  AgentProviderId,
   CollaborationDaySummary,
   InnerTrackSpan,
   JournalDocument,
@@ -816,6 +817,8 @@ class PlannerSurfaceController implements PlannerSurface {
   #measureFont: string | null = null;
   readonly #labelWidthCache = new Map<string, number>();
   #lastRendered: RenderedIncrementalState | undefined;
+  /** Highlight hook of the currently mounted inner AI-track layer (replaced each playback frame). */
+  #liveInnerHighlight: ((provider: AgentProviderId | null) => void) | undefined;
   #topologyObservingDocument = false;
   #visible = true;
   #destroyed = false;
@@ -1638,6 +1641,9 @@ class PlannerSurfaceController implements PlannerSurface {
       });
       nextInnerLayer = inner.group;
       prev.innerLayerCleanup = inner.cleanup;
+      this.#liveInnerHighlight = inner.setHighlightedProvider;
+    } else {
+      this.#liveInnerHighlight = undefined;
     }
     const previousInner = prev.innerLayer;
     if (nextInnerLayer) {
@@ -1825,6 +1831,7 @@ class PlannerSurfaceController implements PlannerSurface {
 
   #clearRenderBindings(): void {
     this.#lastRendered = undefined;
+    this.#liveInnerHighlight = undefined;
     for (const cleanup of this.#renderCleanups.splice(0)) cleanup();
   }
 
@@ -1896,7 +1903,6 @@ class PlannerSurfaceController implements PlannerSurface {
 
   #renderDateNavigator(): HTMLElement {
     const doc = this.#root.ownerDocument;
-    const zh = this.#messages.locale.toLowerCase().startsWith("zh");
     const nav = element(doc, "div", "spiral-day-planner__date-nav");
     const makeButton = (
       target: -1 | 1 | "today",
@@ -1917,11 +1923,11 @@ class PlannerSurfaceController implements PlannerSurface {
     const { year, month, day } = this.#context.logicalDate;
     const value = element(doc, "span", "spiral-day-planner__date-value");
     value.textContent = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-    const todayLabel = zh ? "今天" : "Today";
+    const todayLabel = this.#messages.t("planner", "v2.dateToday");
     nav.append(
-      makeButton(-1, zh ? "前一天" : "Previous day", "‹", "spiral-day-planner__date-step"),
+      makeButton(-1, this.#messages.t("planner", "v2.datePrevious"), "‹", "spiral-day-planner__date-step"),
       value,
-      makeButton(1, zh ? "后一天" : "Next day", "›", "spiral-day-planner__date-step"),
+      makeButton(1, this.#messages.t("planner", "v2.dateNext"), "›", "spiral-day-planner__date-step"),
       makeButton("today", todayLabel, todayLabel, "spiral-day-planner__date-today"),
     );
     return nav;
@@ -2734,11 +2740,14 @@ class PlannerSurfaceController implements PlannerSurface {
         innerLayerCleanup = renderedInner.cleanup;
         this.#renderCleanups.push(renderedInner.cleanup);
         innerLayer = renderedInner.group;
+        this.#liveInnerHighlight = renderedInner.setHighlightedProvider;
         svg.append(renderedInner.group);
         const legend = renderInnerTrackLegend(document, {
           spans: packedTracks,
           locale: this.#messages.locale,
-          onHighlight: (provider) => renderedInner.setHighlightedProvider(provider),
+          // Resolve the live layer through the field: 60fps playback swaps the `<g>` layer and
+          // a captured closure would dim a detached group.
+          onHighlight: (provider) => this.#liveInnerHighlight?.(provider),
         });
         if (legend) {
           this.#renderCleanups.push(legend.cleanup);

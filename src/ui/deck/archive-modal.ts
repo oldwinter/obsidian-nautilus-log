@@ -178,6 +178,27 @@ export function mountArchiveModalContent(
   container.append(footer);
   syncConfirmState();
 
+  /** Controls that keep their native Enter behavior (Cancel must cancel). */
+  const isInteractiveEnterTarget = (target: unknown): boolean => {
+    const elementLike = target as {
+      tagName?: string;
+      closest?: (selector: string) => unknown;
+      getAttribute?: (name: string) => string | null;
+    } | null;
+    if (!elementLike) return false;
+    const tag = elementLike.tagName?.toUpperCase?.() ?? "";
+    if (tag === "BUTTON" || tag === "SELECT" || tag === "A" || tag === "TEXTAREA") return true;
+    const role = elementLike.getAttribute?.("role") ?? "";
+    if (role === "button" || role === "menuitem" || role === "option") return true;
+    if (typeof elementLike.closest === "function") {
+      try {
+        if (elementLike.closest("button,select,a,textarea,[role=\"button\"],[role=\"menuitem\"]")) return true;
+      } catch {
+        // Detached/fake DOM without selector support: fall through to the tag check.
+      }
+    }
+    return false;
+  };
   const onKeyDown = (event: Event): void => {
     const keyboard = event as KeyboardEvent;
     if (keyboard.key === "Escape") {
@@ -186,11 +207,14 @@ export function mountArchiveModalContent(
       cancel();
       return;
     }
-    if (keyboard.key === "Enter") {
-      event.preventDefault();
-      event.stopPropagation();
-      submit();
-    }
+    if (keyboard.key !== "Enter") return;
+    const withModifier = keyboard.metaKey === true || keyboard.ctrlKey === true;
+    // Plain Enter on a focused control (Cancel, order toggle, suggestion chip, select) must
+    // activate that control instead of archiving; Cmd/Ctrl+Enter always confirms.
+    if (!withModifier && isInteractiveEnterTarget(keyboard.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    submit();
   };
   container.addEventListener("keydown", onKeyDown);
 

@@ -104,6 +104,11 @@ export const enAgentDeck = Object.freeze({
   "passive.step2Text": "Work in your CLI agents as usual",
   "passive.step3Num": "03",
   "passive.step3Text": "Review your structured Daily Note",
+  "history.chartTitle": "Last 14 days",
+  "history.filterAll": "All",
+  "history.filterRateLimited": "Rate limited",
+  "history.filterRunning": "Running",
+  "history.filterWaiting": "Waiting",
   "history.title": "7-Day Spiral History",
   "history.today": "Today",
   "settings.sectionTitle": "Agent Deck & Multi-Agent Journal",
@@ -174,6 +179,16 @@ export const enAgentDeck = Object.freeze({
   "session.resumeInTerminal": "Copy resume command",
   "session.resumeCommandCopied": (({ command }: { readonly command: string }) =>
     `Resume command copied · ${command}`) as MessageFunction<{ command: string }>,
+  "notification.approvalTitle": (({ provider }: { readonly provider: string }) =>
+    `${provider} needs approval`) as MessageFunction<{ provider: string }>,
+  "notification.clickToJump": "Click to jump",
+  "notification.rateLimitTitle": "Spiral Day · Rate limit reached",
+  "notification.reviewTitle": "Spiral Day · Ready for review",
+  "notification.waitingReplyTitle": "Spiral Day · Waiting for your reply",
+  "swimlane.empty": "No agent activity yet today.",
+  "swimlane.human": "Human",
+  "swimlane.now": "now",
+  "swimlane.title": "Swimlane Timeline",
 });
 
 export type AgentDeckCatalog = Readonly<{

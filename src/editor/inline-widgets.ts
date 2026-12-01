@@ -179,6 +179,105 @@ export function interceptAgentDeckSessionLink(
   return true;
 }
 
+const LIVE_PREVIEW_LINK_SPAN_SELECTOR = "span.cm-underline, span.cm-link, span.cm-url";
+const AGENT_DECK_MARKDOWN_LINK_RE = /\[[^\]]*\]\((agent-deck:\/\/session\/[^)\s]+)\)/g;
+
+/**
+ * Live Preview renders Markdown links as CM6 `span.cm-underline`/`cm-link`/`cm-url` tokens with
+ * no `<a href>`. This intercepts a plain click by resolving the clicked document offset back to
+ * the `[...](agent-deck://session/...)` link covering that offset (or on that line).
+ */
+export function interceptLivePreviewSessionLink(
+  event: SessionLinkClickEvent & Readonly<{ clientX?: number; clientY?: number }>,
+  view: Readonly<{
+    state?: { doc: { lines: number; lineAt(pos: number): { number: number; from: number; text: string } } };
+    posAtCoords?: (coords: Readonly<{ x: number; y: number }>) => number | null;
+    posAtDOM?: (node: Node, offset?: number) => number;
+  }>,
+  onOpenSessionLink?: (sessionId: string) => void,
+): boolean {
+  if (!onOpenSessionLink) return false;
+  if (event.defaultPrevented) return false;
+  if (event.button !== undefined && event.button !== 0) return false;
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return false;
+  const target = event.target as {
+    closest?: (selector: string) => { textContent?: string | null } | null;
+  } | null | undefined;
+  const span = target?.closest?.(LIVE_PREVIEW_LINK_SPAN_SELECTOR);
+  if (!span) return false;
+  const doc = view.state?.doc;
+  if (!doc) return false;
+
+  let pos: number | null | undefined;
+  if (view.posAtCoords) {
+    pos = view.posAtCoords({ x: event.clientX ?? 0, y: event.clientY ?? 0 });
+  }
+  if ((pos === null || pos === undefined) && view.posAtDOM) {
+    try {
+      pos = view.posAtDOM(span as unknown as Node, 0);
+    } catch {
+      pos = undefined;
+    }
+  }
+  if (pos === null || pos === undefined) return false;
+  const line = doc.lineAt(pos);
+  const column = Math.max(0, pos - line.from);
+
+  let fallback: AgentDeckSessionHref | undefined;
+  let covering: AgentDeckSessionHref | undefined;
+  for (const match of line.text.matchAll(AGENT_DECK_MARKDOWN_LINK_RE)) {
+    const href = match[1];
+    const parsed = href ? parseAgentDeckSessionHref(href) : undefined;
+    if (!parsed) continue;
+    if (!fallback) fallback = parsed;
+    const start = match.index ?? 0;
+    if (column >= start && column <= start + match[0].length) {
+      covering = parsed;
+      break;
+    }
+  }
+  const resolved = covering ?? fallback;
+  if (!resolved) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  onOpenSessionLink(resolved.sessionId);
+  return true;
+}
+
+/**
+ * Reading View renders `agent-deck://session/...` as a real anchor. A delegated click handler on
+ * the rendered section routes it to the Deck without registering any plugin-global listener.
+ */
+export function attachReadingViewSessionLinkHandler(
+  element: HTMLElement,
+  onOpenSessionLink?: (sessionId: string) => void,
+): void {
+  if (!onOpenSessionLink) return;
+  const withMarker = element as HTMLElement & { dataset?: DOMStringMap };
+  if (withMarker.dataset?.sdSessionLinkHandler === "1") return;
+  if (withMarker.dataset) withMarker.dataset.sdSessionLinkHandler = "1";
+  element.addEventListener("click", (event) => {
+    const mouse = event as MouseEvent;
+    if (mouse.defaultPrevented) return;
+    if (typeof mouse.button === "number" && mouse.button !== 0) return;
+    if (mouse.metaKey || mouse.ctrlKey || mouse.shiftKey || mouse.altKey) return;
+    const target = mouse.target as {
+      closest?: (selector: string) => {
+        getAttribute?: (name: string) => string | null;
+        dataset?: { href?: string };
+      } | null;
+    } | null;
+    const anchor = target?.closest?.("a[href], a[data-href]");
+    const href = anchor?.getAttribute?.("href") ?? anchor?.dataset?.href ?? undefined;
+    if (!href) return;
+    const parsed = parseAgentDeckSessionHref(href);
+    if (!parsed) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onOpenSessionLink(parsed.sessionId);
+  });
+}
+
 export interface DropTargetLineState {
   readonly lineNumber: number;
   readonly altKey: boolean;
@@ -708,7 +807,7 @@ export interface InlineWidgetsExtensionDependencies {
     currentStatus: V2TaskStatus,
     nextStatus: V2TaskStatus,
   ) => void | Promise<void>;
-  readonly onSelectStatus?: (lineNumber: number, nextStatus: V2TaskStatus) => void | Promise<void>;
+  readonly onSelectStatus?: (path: string, lineNumber: number, nextStatus: V2TaskStatus) => void | Promise<void>;
   readonly onCancelJob?: (jobId: string) => void;
   readonly onRetryJob?: (jobId: string) => void | Promise<void>;
   readonly onDismissJob?: (jobId: string) => void;
@@ -730,6 +829,9 @@ interface StatusMenuHandle {
   close(): void;
 }
 
+/** The one floating status menu currently attached to `document.body`, if any. */
+let activeStatusMenu: StatusMenuHandle | undefined;
+
 function containsNode(container: { contains?: (node: Node | null) => boolean }, node: Node | null): boolean {
   if (typeof container.contains !== "function") return false;
   try {
@@ -737,6 +839,23 @@ function containsNode(container: { contains?: (node: Node | null) => boolean }, 
   } catch {
     return false;
   }
+}
+
+function viewportDimensions(doc: Document): Readonly<{ width: number; height: number }> {
+  const defaultView = (doc as Document & {
+    defaultView?: { innerWidth?: number; innerHeight?: number } | null;
+  }).defaultView;
+  const source = defaultView
+    ?? (typeof globalThis === "undefined"
+      ? undefined
+      : (globalThis as { innerWidth?: number; innerHeight?: number }));
+  const width = typeof source?.innerWidth === "number" && Number.isFinite(source.innerWidth)
+    ? source.innerWidth
+    : 0;
+  const height = typeof source?.innerHeight === "number" && Number.isFinite(source.innerHeight)
+    ? source.innerHeight
+    : 0;
+  return Object.freeze({ width, height });
 }
 
 /**
@@ -749,22 +868,19 @@ function openStatusMenu(
   current: V2TaskStatus,
   locale: SupportedLocale,
   onChoose: (status: V2TaskStatus) => void,
+  onClose?: () => void,
 ): StatusMenuHandle | undefined {
   const body = doc.body as HTMLElement | undefined;
   if (!body || typeof body.append !== "function") return undefined;
   const messages = inlineWave2aMessages(locale);
 
+  // Only one floating state picker may exist at a time (badge click, editor teardown, re-open).
+  activeStatusMenu?.close();
+
   const menu = doc.createElement("div");
   menu.className = "spiral-day-cm-state-menu";
   menu.setAttribute("role", "menu");
   menu.setAttribute("aria-label", messages.t("wave2aInline", "statusMenuLabel"));
-
-  const rect = typeof anchor.getBoundingClientRect === "function" ? anchor.getBoundingClientRect() : undefined;
-  if (rect && menu.style) {
-    menu.style.position = "fixed";
-    menu.style.left = `${Math.round(rect.left)}px`;
-    menu.style.top = `${Math.round(rect.bottom + 4)}px`;
-  }
 
   const items: HTMLButtonElement[] = [];
   let activeIndex = Math.max(0, PRIMARY_TASK_STATUSES.indexOf(current));
@@ -835,18 +951,54 @@ function openStatusMenu(
   const documentKeydown = (event: Event): void => {
     if ((event as KeyboardEvent).key === "Escape") menuKeydown(event);
   };
+  let handle: StatusMenuHandle | undefined;
   const close = (): void => {
     doc.removeEventListener?.("mousedown", outside, true);
     doc.removeEventListener?.("keydown", documentKeydown, true);
     menu.remove?.();
+    if (activeStatusMenu === handle) activeStatusMenu = undefined;
+    onClose?.();
   };
 
   menu.addEventListener("keydown", menuKeydown);
   doc.addEventListener?.("mousedown", outside, true);
   doc.addEventListener?.("keydown", documentKeydown, true);
   body.append(menu);
+
+  // Viewport-safe placement: flip above the badge when the menu would overflow the bottom,
+  // clamp both axes, and let CSS cap the height with internal scrolling.
+  const rect = typeof anchor.getBoundingClientRect === "function" ? anchor.getBoundingClientRect() : undefined;
+  if (rect && menu.style) {
+    const margin = 8;
+    const measuredWidth = typeof menu.offsetWidth === "number" && menu.offsetWidth > 0
+      ? menu.offsetWidth
+      : 180;
+    const measuredHeight = typeof menu.offsetHeight === "number" && menu.offsetHeight > 0
+      ? menu.offsetHeight
+      : items.length * 28 + 34;
+    const viewport = viewportDimensions(doc);
+    menu.style.position = "fixed";
+    if (viewport.height > 0) {
+      const availableHeight = Math.max(120, viewport.height - margin * 2);
+      const menuHeight = Math.min(measuredHeight, availableHeight);
+      let top = rect.bottom + 4;
+      if (top + menuHeight + margin > viewport.height) top = rect.top - menuHeight - 4;
+      top = Math.max(margin, Math.min(top, Math.max(margin, viewport.height - menuHeight - margin)));
+      menu.style.top = `${Math.round(top)}px`;
+    } else {
+      menu.style.top = `${Math.round(rect.bottom + 4)}px`;
+    }
+    let left = rect.left;
+    if (viewport.width > 0) {
+      left = Math.max(margin, Math.min(left, Math.max(margin, viewport.width - measuredWidth - margin)));
+    }
+    menu.style.left = `${Math.round(left)}px`;
+  }
+
   setActive(activeIndex);
-  return { close };
+  handle = { close };
+  activeStatusMenu = handle;
+  return handle;
 }
 
 class StatusBadgeWidget extends WidgetType {
@@ -860,6 +1012,7 @@ class StatusBadgeWidget extends WidgetType {
   readonly #locale: SupportedLocale;
   readonly #onCycleStatus: InlineWidgetsExtensionDependencies["onCycleStatus"];
   readonly #onSelectStatus: InlineWidgetsExtensionDependencies["onSelectStatus"];
+  #openMenu: StatusMenuHandle | undefined;
 
   constructor(
     path: string,
@@ -902,6 +1055,12 @@ class StatusBadgeWidget extends WidgetType {
     return true;
   }
 
+  /** CM6/editor teardown must never leave a floating menu or document listeners behind. */
+  override destroy(_dom: HTMLElement): void {
+    this.#openMenu?.close();
+    this.#openMenu = undefined;
+  }
+
   override toDOM(view: EditorView): HTMLElement {
     const doc = view.dom.ownerDocument;
     const wrap = doc.createElement("span");
@@ -920,7 +1079,7 @@ class StatusBadgeWidget extends WidgetType {
     const applyStatus = (nextStatus: V2TaskStatus): void => {
       if (nextStatus === this.#status) return;
       if (this.#onSelectStatus) {
-        void this.#onSelectStatus(this.#lineNumber, nextStatus);
+        void this.#onSelectStatus(this.#path, this.#lineNumber, nextStatus);
         return;
       }
       if (this.#onCycleStatus) {
@@ -955,8 +1114,13 @@ class StatusBadgeWidget extends WidgetType {
         applyStatus(nextStatus);
         return;
       }
-      const menu = openStatusMenu(doc, statusBadge, this.#status, this.#locale, applyStatus);
-      if (!menu) applyStatus(nextCycledTaskStatus(this.#status));
+      this.#openMenu?.close();
+      let opened: StatusMenuHandle | undefined;
+      opened = openStatusMenu(doc, statusBadge, this.#status, this.#locale, applyStatus, () => {
+        if (this.#openMenu === opened) this.#openMenu = undefined;
+      });
+      if (opened) this.#openMenu = opened;
+      else applyStatus(nextCycledTaskStatus(this.#status));
     };
     statusBadge.addEventListener("mousedown", (event) => {
       event.preventDefault();
@@ -1913,8 +2077,9 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       void deps.onSessionDroppedOnLine(path, lineNumber, session, event.altKey);
       return true;
     },
-    click(event) {
-      return interceptAgentDeckSessionLink(event, deps.onOpenSessionLink);
+    click(event, view) {
+      if (interceptAgentDeckSessionLink(event, deps.onOpenSessionLink)) return true;
+      return interceptLivePreviewSessionLink(event, view, deps.onOpenSessionLink);
     },
   });
 
@@ -1932,8 +2097,16 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
  * by replacing the leading raw `STATUS [#A]` token in-place (preventing keyword duplication
  * and supporting parent `<li>` items that contain nested `<ul>`/`<ol>` children).
  */
-export function createInlineWidgetsPostProcessor(): MarkdownPostProcessor {
+export interface InlineWidgetsPostProcessorOptions {
+  /** Routes Reading View `agent-deck://session/...` anchor clicks to the Agent Deck. */
+  readonly onOpenSessionLink?: (sessionId: string) => void;
+}
+
+export function createInlineWidgetsPostProcessor(
+  options: InlineWidgetsPostProcessorOptions = {},
+): MarkdownPostProcessor {
   return (element) => {
+    attachReadingViewSessionLinkHandler(element, options.onOpenSessionLink);
     const doc = element.ownerDocument;
     const listItems = element.querySelectorAll("li");
     for (const li of Array.from(listItems)) {

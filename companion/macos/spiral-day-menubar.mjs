@@ -12,11 +12,105 @@
  *   node companion/macos/spiral-day-menubar.mjs [--state /path/to/menubar-state.json] [--json]
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+
+/** Mirrors the Swift companion's local-file hardening (regular file, no symlink, <= 2 MB). */
+export const MAX_STATE_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_AGENT_PILLS = 24;
+export const MAX_SESSIONS = 40;
+
+/**
+ * Reads the state file only when it is a regular, non-symlink file within the size bound.
+ * Returns `undefined` for missing, unsafe, oversized, or unparseable files.
+ */
+export function readBoundedStateFile(statePath) {
+  let fd;
+  try {
+    const linkStat = lstatSync(statePath);
+    if (!linkStat.isFile() || linkStat.isSymbolicLink()) return undefined;
+    fd = openSync(statePath, "r");
+    const fileStat = fstatSync(fd);
+    if (!fileStat.isFile() || fileStat.size > MAX_STATE_FILE_BYTES) return undefined;
+    const buffer = Buffer.alloc(fileStat.size);
+    let read = 0;
+    while (read < buffer.length) {
+      const count = readSync(fd, buffer, read, buffer.length - read, read);
+      if (count <= 0) break;
+      read += count;
+    }
+    return JSON.parse(buffer.subarray(0, read).toString("utf8"));
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+const AGENT_PILL_FIELDS = ["provider", "displayName", "colorHex", "activeMinutes", "doingCount", "waitingCount"];
+const SESSION_FIELDS = [
+  "sessionId",
+  "provider",
+  "project",
+  "status",
+  "title",
+  "summary",
+  "activeMinutes",
+  "tokens",
+  "deepLink",
+  "currentAction",
+  "pendingApprovalTool",
+  "isBound",
+];
+const TOP_LEVEL_FIELDS = [
+  "schemaVersion",
+  "updatedAt",
+  "vaultName",
+  "todayDurationMinutes",
+  "todayTokens",
+  "sessionCount",
+  "delta7dPercent",
+  "doingCount",
+  "waitingCount",
+  "hitLimitCount",
+  "locale",
+];
+
+function projectKnownFields(source, fields) {
+  const projected = {};
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(source, field)) projected[field] = source[field];
+  }
+  return projected;
+}
+
+/** Projects only known schema fields and applies pill/session caps for `--json` output. */
+export function projectStateForJson(state) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return state;
+  const projected = projectKnownFields(state, TOP_LEVEL_FIELDS);
+  if (Array.isArray(state.agentPills)) {
+    projected.agentPills = state.agentPills
+      .filter((pill) => pill && typeof pill === "object")
+      .slice(0, MAX_AGENT_PILLS)
+      .map((pill) => projectKnownFields(pill, AGENT_PILL_FIELDS));
+  }
+  if (Array.isArray(state.sessions)) {
+    projected.sessions = state.sessions
+      .filter((session) => session && typeof session === "object")
+      .slice(0, MAX_SESSIONS)
+      .map((session) => projectKnownFields(session, SESSION_FIELDS));
+  }
+  return projected;
+}
 
 const ALLOWED_ACTIONS = new Set([
   "open-deck",
@@ -154,7 +248,7 @@ export function renderSwiftBarOutput(state) {
   lines.push("---");
 
   if (Array.isArray(state.agentPills) && state.agentPills.length > 0) {
-    for (const pill of state.agentPills) {
+    for (const pill of state.agentPills.slice(0, MAX_AGENT_PILLS)) {
       const label = sanitizeSwiftBarText(pill.displayName || pill.provider);
       const color = safeProviderColor(pill.colorHex);
       lines.push(
@@ -165,7 +259,7 @@ export function renderSwiftBarOutput(state) {
   }
 
   if (Array.isArray(state.sessions) && state.sessions.length > 0) {
-    for (const s of state.sessions.slice(0, 10)) {
+    for (const s of state.sessions.slice(0, Math.min(10, MAX_SESSIONS))) {
       const icon =
         s.status === "waiting-reply" ? "✋" : s.status === "rate-limited" ? "◔" : s.status === "running" ? "●" : "✓";
       const safeProvider = sanitizeSwiftBarText(s.provider);
@@ -203,17 +297,13 @@ function main() {
     else if (argv[i] === "--json") asJson = true;
   }
 
-  let state = null;
-  if (existsSync(statePath)) {
-    try {
-      state = JSON.parse(readFileSync(statePath, "utf8"));
-    } catch {
-      state = null;
-    }
-  }
+  const state = readBoundedStateFile(statePath) ?? null;
 
   if (asJson) {
-    process.stdout.write(`${JSON.stringify(state ?? { status: "missing", statePath }, null, 2)}\n`);
+    const output = state === null
+      ? { status: "missing", statePath }
+      : projectStateForJson(state);
+    process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
     return;
   }
   process.stdout.write(`${renderSwiftBarOutput(state)}\n`);

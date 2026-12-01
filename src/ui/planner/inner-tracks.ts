@@ -1,6 +1,7 @@
 import type { PomodoroProjection } from "../../core/pomo-rail";
 import { formatCompactTokens } from "../../core/spiral-v2";
 import { formatClockHHMM } from "../../core/task-state";
+import { createMessages } from "../../i18n/resolver";
 import type {
   AgentProviderId,
   CompletedPomodoroArc,
@@ -210,36 +211,9 @@ export interface RenderedInnerTrackLegend {
   readonly cleanup: () => void;
 }
 
-function isZhLocale(locale: string | undefined): boolean {
-  return (locale ?? "zh-CN").toLowerCase().startsWith("zh");
-}
-
 function statusLabel(status: V2TaskStatus, locale: string | undefined): string {
-  const zh = isZhLocale(locale);
-  switch (status) {
-    case "DOING":
-      return zh ? "进行中" : "running";
-    case "DELEGATED":
-      return zh ? "已委派" : "delegated";
-    case "NEEDOK?":
-      return zh ? "等你点允许" : "needs approval";
-    case "HITLIMIT":
-      return zh ? "撞限额" : "rate limited";
-    case "TOREVIEW":
-      return zh ? "等你回复" : "needs review";
-    case "DONE":
-      return zh ? "已完成" : "done";
-    case "PAUSED":
-      return zh ? "已暂停" : "paused";
-    case "WAITING":
-      return zh ? "等待中" : "waiting";
-    case "SUSPENDED":
-      return zh ? "已挂起" : "suspended";
-    case "CANCELLED":
-      return zh ? "已取消" : "cancelled";
-    default:
-      return zh ? "待办" : "todo";
-  }
+  return createMessages({ locale: locale ?? "zh-CN" })
+    .t("planner", "v2.innerStatusLabel", { status });
 }
 
 function innerTrackTooltip(span: PackedInnerTrackSpan, locale: string | undefined): string {

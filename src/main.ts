@@ -124,7 +124,7 @@ import {
 import { parseV2ListLine } from "./core/grammar-v2";
 import type { EpochInterval } from "./core/history";
 import { archiveCompletedAiTasks } from "./core/journal-organizer";
-import { computeAgentDeckDayMetrics } from "./core/metrics";
+import { computeAgentDeckDayMetrics, type SwimlaneHumanBlock } from "./core/metrics";
 import {
   createIdlePomodoroState,
   formatDurationCompact,
@@ -141,6 +141,7 @@ import {
   replaySecurityAudit,
 } from "./core/security-rules";
 import {
+  mapToExtendedDayMinute,
   resolveDayCutoffConfig,
   resolveEffectiveLogicalDate,
 } from "./core/spiral-v2";
@@ -605,6 +606,7 @@ export default class SpiralDayPlugin extends Plugin {
         const parts = zonedTimeParts(epochMs, this.#requireClock().timeZone());
         return parts.hour * 60 + parts.minute;
       },
+      humanBlocks: () => this.#collectTodayHumanBlocks(),
     });
     this.#guardrailEnforcer = new AcpGuardrailEnforcer({
       textPort: this.#v2TextPort,
@@ -851,8 +853,8 @@ export default class SpiralDayPlugin extends Plugin {
           }
           return this.#openDispatchModalForTask(payload);
         },
-        onSelectStatus: (lineNumber, nextStatus) =>
-          this.#selectTaskStatusAtLine(lineNumber, nextStatus),
+        onSelectStatus: (path, lineNumber, nextStatus) =>
+          this.#selectTaskStatusAtLine(path, lineNumber, nextStatus),
         onOpenSessionLink: (sessionId) => {
           void this.#handleSessionLinkClick(sessionId).catch((error) => this.#reportError(error));
         },
@@ -944,6 +946,9 @@ export default class SpiralDayPlugin extends Plugin {
           }
         },
         onExport: (format, content, task) => this.#exportRecordView(format, content, task),
+        onFocusSession: (sessionId) => {
+          void this.#focusSessionInAgentDeck(sessionId).catch((error) => this.#reportError(error));
+        },
       }),
       replyCursorListener,
     ]);
@@ -962,7 +967,11 @@ export default class SpiralDayPlugin extends Plugin {
       })(el);
     const subscribeLocale = (listener: () => void): (() => void) =>
       this.#requireMessages().subscribe(listener);
-    this.registerMarkdownPostProcessor(createInlineWidgetsPostProcessor());
+    this.registerMarkdownPostProcessor(createInlineWidgetsPostProcessor({
+      onOpenSessionLink: (sessionId) => {
+        void this.#handleSessionLinkClick(sessionId).catch((error) => this.#reportError(error));
+      },
+    }));
     this.registerMarkdownPostProcessor(
       createFractalKanbanPostProcessor(
         this.#kanbanStateStore,
@@ -979,6 +988,9 @@ export default class SpiralDayPlugin extends Plugin {
         createReadingRenderChild,
         (format, content, task) => this.#exportRecordView(format, content, task),
         subscribeLocale,
+        (sessionId) => {
+          void this.#focusSessionInAgentDeck(sessionId).catch((error) => this.#reportError(error));
+        },
       ),
     );
     this.#agentDeckUnsubscribe = this.#agentDeckRuntime.subscribe((snap) => {
@@ -1077,6 +1089,9 @@ export default class SpiralDayPlugin extends Plugin {
           },
           onRescan: () => this.#scanAgentSessionsCommand(),
           onSelectSession: (session) => this.#openSessionTarget(session),
+          onFocusSession: (sessionId) => {
+            void this.#focusSessionInAgentDeck(sessionId).catch((error) => this.#reportError(error));
+          },
         });
         this.#statusPopoverLocaleUnsub = this.#requireMessages().subscribe((locale) => {
           this.#statusPopover?.setLocale(locale);
@@ -2130,7 +2145,7 @@ export default class SpiralDayPlugin extends Plugin {
       this.#lastMenuBarBridgeEnabled = next.menuBarBridgeEnabled;
       if (next.menuBarBridgeEnabled) {
         this.#menubarBridge?.start();
-        void this.#menubarBridge?.flushNow().catch(() => undefined);
+        void this.#menubarBridge?.flushNow(undefined, { force: true }).catch(() => undefined);
       } else {
         this.#menubarBridge?.stop();
       }
@@ -2170,6 +2185,81 @@ export default class SpiralDayPlugin extends Plugin {
     }
   }
 
+  /**
+   * Human work blocks for the Agent Deck `人类 / Human` swimlane: completed Pomodoro arcs plus
+   * non-AI `DOING`/`DONE` timing ranges and `- ⏱` timing children in today's daily note.
+   */
+  #collectTodayHumanBlocks(): readonly SwimlaneHumanBlock[] {
+    const blocks: SwimlaneHumanBlock[] = [];
+    const cutoff = this.#resolveEffectiveScheduleConfig();
+    const toExtended = (minute: number): number => mapToExtendedDayMinute(minute, cutoff);
+    const span = (startMinutes: number, endMinutes: number): Readonly<{ start: number; end: number }> => {
+      const start = toExtended(startMinutes);
+      const rawEnd = toExtended(endMinutes);
+      return Object.freeze({ start, end: rawEnd <= start ? rawEnd + 1440 : rawEnd });
+    };
+
+    for (const arc of this.#pomodoroState.completedArcs) {
+      const { start, end } = span(arc.startMinutes, arc.endMinutes);
+      if (end <= start) continue;
+      blocks.push(Object.freeze({
+        id: `pomo-${arc.id}`,
+        ...(arc.boundTaskTitle ? { title: arc.boundTaskTitle } : {}),
+        startMinutes: start,
+        endMinutes: end,
+        ...(arc.boundTaskId ? { blockId: arc.boundTaskId } : {}),
+      }));
+    }
+
+    const visit = (tasks: readonly JournalTaskNode[]): void => {
+      for (const task of tasks) {
+        const isHuman = !task.isAiLinked
+          && task.sessionLinks.length === 0
+          && task.rounds.length === 0
+          && (task.conclusions?.length ?? 0) === 0
+          && task.questions.length === 0
+          && task.answers.length === 0;
+        if (isHuman && task.timeRange && (task.status === "DOING" || task.status === "DONE")) {
+          const { start, end } = span(task.timeRange.startMinutes, task.timeRange.endMinutes);
+          if (end > start) {
+            blocks.push(Object.freeze({
+              id: `human-${task.id}`,
+              title: task.title,
+              startMinutes: start,
+              endMinutes: end,
+              sourcePath: task.path,
+              lineNumber: task.lineNumber,
+            }));
+          }
+        }
+        if (isHuman) {
+          for (const timing of task.timingBlocks) {
+            if (timing.sessionLink !== undefined || timing.subagentId !== undefined) continue;
+            const { start, end } = span(timing.startMinutes, timing.endMinutes);
+            if (end <= start) continue;
+            blocks.push(Object.freeze({
+              id: `human-timing-${task.id}-${timing.lineNumber}`,
+              title: task.title,
+              startMinutes: start,
+              endMinutes: end,
+              sourcePath: task.path,
+              lineNumber: timing.lineNumber,
+            }));
+          }
+        }
+        if (task.children.length > 0) visit(task.children);
+      }
+    };
+    // Only today's daily note feeds the human lane; browsing a past date must not leak blocks.
+    const primaryPath = this.#primaryPath();
+    const todayDoc = this.#v2JournalDoc
+      && (primaryPath === undefined || this.#v2JournalDoc.path === primaryPath)
+      ? this.#v2JournalDoc
+      : undefined;
+    if (todayDoc) visit(todayDoc.tasks);
+    return Object.freeze(blocks);
+  }
+
   #processNotificationSnapshot(sessions: readonly DeduplicatedSession[]): void {
     if (this.#stopping) return;
     // Lazy: the service is only constructed once a real post-scan snapshot arrives, so
@@ -2183,7 +2273,7 @@ export default class SpiralDayPlugin extends Plugin {
       onJump: (target) => {
         void this.#jumpToNotificationTarget(target).catch((error) => this.#reportError(error));
       },
-      locale: this.#requireMessages().locale === "en" ? "en" : "zh-CN",
+      getLocale: () => this.#requireMessages().locale,
       now: () => this.#requireClock().now(),
     });
     this.#notificationService.notifySnapshot(this.#notificationSessionViews(sessions));
@@ -2283,8 +2373,11 @@ export default class SpiralDayPlugin extends Plugin {
     });
   }
 
-  async #selectTaskStatusAtLine(lineNumber: number, nextStatus: V2TaskStatus): Promise<void> {
-    const path = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+  async #selectTaskStatusAtLine(
+    path: string | undefined,
+    lineNumber: number,
+    nextStatus: V2TaskStatus,
+  ): Promise<void> {
     if (!path || !this.#v2Queue || !this.#v2TextPort) return;
     const content = await this.#v2TextPort.read(path);
     if (content === undefined) return;
@@ -2981,8 +3074,10 @@ export default class SpiralDayPlugin extends Plugin {
     const today = this.#effectiveTodayDate();
     const dateKey = `${String(today.year).padStart(4, "0")}-${String(today.month).padStart(2, "0")}-${String(today.day).padStart(2, "0")}`;
     const settings = this.#v2Settings.settings;
-    // Preview purely in memory (empty existing archive) so Cancel never writes or mutates Markdown.
-    const preview = archiveCompletedAiTasks(sourceText, dateKey, "", {
+    // Preview against the real archive content (read-only) so tasks already archived by
+    // `^blockId` are not inflated in the "N ready to archive" count; Cancel still never writes.
+    const existingArchive = await this.#v2TextPort.read(settings.archiveNotePath) ?? "";
+    const preview = archiveCompletedAiTasks(sourceText, dateKey, existingArchive, {
       insertOrder: settings.archiveInsertOrder,
     });
     if (preview.archivedCount === 0) {
@@ -3361,11 +3456,8 @@ export default class SpiralDayPlugin extends Plugin {
     const markdown = await this.#v2TextPort.read(payload.path);
     if (markdown === undefined) return;
     const lines = markdown.split(/\r?\n/);
-    const parsedLine = parseV2ListLine(lines[payload.lineNumber] ?? "");
-    const provider = explicitProvider
-      ?? parsedLine?.mention?.provider
-      ?? this.#v2Settings.settings.primaryAgents[0]
-      ?? "claude";
+    const expectedLineText = lines[payload.lineNumber];
+    const parsedLine = parseV2ListLine(expectedLineText ?? "");
     const previewDoc = parseJournalDocument(payload.path, markdown);
     const flatTasks: JournalTaskNode[] = [];
     const collectTasks = (nodes: readonly JournalTaskNode[]): void => {
@@ -3379,6 +3471,13 @@ export default class SpiralDayPlugin extends Plugin {
       (task) => (payload.blockId !== undefined && task.blockId === payload.blockId)
         || task.lineNumber === payload.lineNumber,
     );
+    // A task previously delegated to a non-Claude agent must default to that agent so
+    // "continue session" never resumes a foreign session id through the wrong CLI.
+    const provider = explicitProvider
+      ?? parsedLine?.mention?.provider
+      ?? taskNode?.sessionLinks[0]?.provider
+      ?? this.#v2Settings.settings.primaryAgents[0]
+      ?? "claude";
     const linkedSessionIds = new Set(taskNode?.sessionLinks.map((link) => link.sessionId) ?? []);
     const recentSessions = [...(this.#agentDeckRuntime?.snapshot.allSessions ?? [])]
       .sort((left, right) => right.lastActiveAtEpochMs - left.lastActiveAtEpochMs)
@@ -3401,7 +3500,7 @@ export default class SpiralDayPlugin extends Plugin {
         linked: linkedSessionIds.has(session.sessionId),
         lastActiveAtEpochMs: session.lastActiveAtEpochMs,
       }));
-    const preferredResumeSessionId = [...linkedSessionIds][0];
+    const preferredResumeSessionId = taskNode?.sessionLinks.find((link) => link.provider === provider)?.sessionId;
     const recentFolders = [
       ...new Set(
         (this.#agentDeckRuntime?.snapshot.allSessions ?? [])
@@ -3482,11 +3581,15 @@ export default class SpiralDayPlugin extends Plugin {
           ...(confirmed.cwd ? { cwd: confirmed.cwd } : {}),
           ...(confirmed.dispatchMode ? { dispatchMode: confirmed.dispatchMode } : {}),
           ...(confirmed.resumeSessionId ? { resumeSessionId: confirmed.resumeSessionId } : {}),
+          ...(confirmed.resumeSessionProvider
+            ? { resumeSessionProvider: confirmed.resumeSessionProvider }
+            : {}),
           title: context.taskTitle,
           sourcePath: payload.path,
           sourceAnchor: {
             ...(payload.blockId ? { blockId: payload.blockId } : {}),
             lineNumber: payload.lineNumber,
+            ...(expectedLineText !== undefined ? { expectedLineText } : {}),
           },
           ...(customAcp ? { customAcp } : {}),
         });
@@ -3530,7 +3633,8 @@ export default class SpiralDayPlugin extends Plugin {
             memoryFolder: this.#v2Settings.settings.memoryFolder,
           });
           const lines = markdown.split(/\r?\n/);
-          const parsedLine = parseV2ListLine(lines[taskPayload.lineNumber] ?? "");
+          const expectedLineText = lines[taskPayload.lineNumber];
+          const parsedLine = parseV2ListLine(expectedLineText ?? "");
           const draft = await materializePromptDraft(this.#v2Queue, this.#v2TextPort, {
             context,
             provider: targetProvider,
@@ -3558,6 +3662,7 @@ export default class SpiralDayPlugin extends Plugin {
             sourceAnchor: {
               ...(taskPayload.blockId ? { blockId: taskPayload.blockId } : {}),
               lineNumber: taskPayload.lineNumber,
+              ...(expectedLineText !== undefined ? { expectedLineText } : {}),
             },
             ...(customAcp ? { customAcp } : {}),
           });

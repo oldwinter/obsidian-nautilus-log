@@ -677,11 +677,35 @@ function insertArchivedEntryAtTop(
     }
   };
 
-  if (restLines.length > 0 && dateHeadingRe.test(restLines[0]!)) {
+  // Find ANY top-level `## <dateKey>` section (outside fenced code blocks), not only the first
+  // block, so re-archiving an older date merges into its existing section instead of creating a
+  // duplicate date heading.
+  let sectionStart = -1;
+  {
+    let openFence: { char: "`" | "~"; length: number } | undefined;
+    for (let i = 0; i < restLines.length; i += 1) {
+      const line = restLines[i]!;
+      if (openFence) {
+        if (isFenceClose(line, openFence.char, openFence.length)) openFence = undefined;
+        continue;
+      }
+      const fence = matchFenceOpen(line);
+      if (fence) {
+        openFence = { char: fence.char, length: fence.length };
+        continue;
+      }
+      if (dateHeadingRe.test(line)) {
+        sectionStart = i;
+        break;
+      }
+    }
+  }
+
+  if (sectionStart >= 0) {
     // Find end of this matching top `## <dateKey>` section (outside fenced code blocks)
     let nextSectionIdx = restLines.length;
     let openFence: { char: "`" | "~"; length: number } | undefined;
-    for (let i = 1; i < restLines.length; i += 1) {
+    for (let i = sectionStart + 1; i < restLines.length; i += 1) {
       const line = restLines[i]!;
       if (openFence) {
         if (isFenceClose(line, openFence.char, openFence.length)) openFence = undefined;
@@ -698,8 +722,9 @@ function insertArchivedEntryAtTop(
       }
     }
 
-    const existingHeading = restLines[0]!;
-    const existingBody = restLines.slice(1, nextSectionIdx);
+    const beforeSection = restLines.slice(0, sectionStart);
+    const existingHeading = restLines[sectionStart]!;
+    const existingBody = restLines.slice(sectionStart + 1, nextSectionIdx);
     while (existingBody.length > 0 && existingBody[0]!.trim() === "") existingBody.shift();
     while (existingBody.length > 0 && existingBody[existingBody.length - 1]!.trim() === "") {
       existingBody.pop();
@@ -717,6 +742,10 @@ function insertArchivedEntryAtTop(
       resolvedHeading = formatArchiveDateHeader(dateKey, combinedCount, combinedMinutes, combinedTokens);
     }
 
+    if (beforeSection.length > 0) {
+      pushBlankIfNeeded();
+      outputLines.push(...beforeSection);
+    }
     pushBlankIfNeeded();
     outputLines.push(resolvedHeading, ...combinedBody);
     if (afterSection.length > 0) {

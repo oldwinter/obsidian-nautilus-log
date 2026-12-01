@@ -417,6 +417,7 @@ const DESKTOP_BRIDGE_SOURCE = "src/agent-deck/host/desktop-bridge.ts";
 const allowedDesktopBridgeNodeModules = new Set([
   "node:fs",
   "node:fs/promises",
+  "node:module",
   "node:path",
   "node:os",
   "node:child_process",
@@ -688,7 +689,7 @@ async function createLifecycleBundle() {
   const hostPlugin = {
     name: "foundation-host-stub",
     setup(build) {
-      build.onResolve({ filter: /^node:(fs|fs\/promises|path|os|child_process|sqlite|zlib)$/ }, (args) => ({
+      build.onResolve({ filter: /^node:(fs|fs\/promises|module|path|os|child_process|sqlite|zlib)$/ }, (args) => ({
         path: args.path,
         namespace: "foundation-node-stub",
       }));
@@ -713,6 +714,17 @@ async function createLifecycleBundle() {
               export function homedir() { return "/sandbox-home"; }
               export function platform() { return "darwin"; }
               export default { homedir, platform };
+            `,
+            loader: "js",
+          };
+        }
+        if (args.path === "node:module") {
+          return {
+            contents: `
+              const touch = () => { globalThis.__foundationState.markdownReads += 1; throw new Error("Node IO forbidden during onload"); };
+              export const builtinModules = ["fs", "path"];
+              export function createRequire() { return () => { touch(); }; }
+              export default { builtinModules, createRequire };
             `,
             loader: "js",
           };

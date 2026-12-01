@@ -8,6 +8,7 @@ import {
   syncSessionToJournal,
   syncSessionsToJournal,
 } from "../../../src/agent-deck/runtime/auto-logger.ts";
+import { parseV2ListLine } from "../../../src/core/grammar-v2.ts";
 import { DEFAULT_V2_SETTINGS } from "../../../src/runtime/v2-settings.ts";
 import {
   BlockWriteQueue,
@@ -274,4 +275,40 @@ test("sortSessionsParentFirst places parents before children and keeps unrelated
     ordered.map((session) => session.sessionId),
     ["o", "p", "c", "g"],
   );
+});
+
+test("Wave 5 R-P2-8: live recordAllRounds auto-logged headers carry the 🤖 marker", async () => {
+  const queue = new BlockWriteQueue();
+  const session = makeSession({
+    sessionId: "scene04-live",
+    title: "场景四自动记录",
+    status: "running",
+    rounds: [{ roundNumber: 1, userPrompt: "p", taskSummary: "进行中", conclusion: "处理中", toolCalls: [] }],
+  });
+
+  const livePath = "2026-12-01-live.md";
+  const livePort = new MemoryJournalTextPort({ [livePath]: "# 2026-12-01\n### 正在做\n" });
+  const liveOutcome = await syncSessionToJournal(queue, livePort, livePath, session, {
+    recordAllRounds: true,
+    minutesOfDayFromEpoch: toMin,
+  });
+  assert.equal(liveOutcome.ok, true);
+  const liveMarkdown = livePort.snapshot(livePath)!;
+  const liveHeader = liveMarkdown.split(/\r?\n/).find((line) => line.startsWith("- DOING"));
+  assert.ok(liveHeader, "auto-logger must insert a top-level header");
+  assert.match(liveHeader, /^- DOING 10:00 🤖 · @claude 场景四自动记录 \^ad-/);
+  const parsed = parseV2ListLine(liveHeader);
+  assert.equal(parsed?.isAutoRecorded, true);
+  assert.equal(parsed?.status, "DOING");
+
+  const legacyPath = "2026-12-01-legacy.md";
+  const legacyPort = new MemoryJournalTextPort({ [legacyPath]: "# 2026-12-01\n### 正在做\n" });
+  await syncSessionToJournal(queue, legacyPort, legacyPath, session, {
+    minutesOfDayFromEpoch: toMin,
+  });
+  const legacyMarkdown = legacyPort.snapshot(legacyPath)!;
+  const legacyHeader = legacyMarkdown.split(/\r?\n/).find((line) => line.startsWith("- DOING"));
+  assert.ok(legacyHeader);
+  assert.match(legacyHeader, /^- DOING 10:00 · @claude 场景四自动记录 \^ad-/);
+  assert.equal(parseV2ListLine(legacyHeader)?.isAutoRecorded, false);
 });

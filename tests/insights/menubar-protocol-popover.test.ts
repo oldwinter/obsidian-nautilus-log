@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -667,4 +667,79 @@ test("Insights & Planner i18n catalogs have exact en/zh-CN parity and V2JournalC
   assert.equal(commands.size, 18);
   registry.stop();
   assert.equal(commands.size, 0);
+});
+
+test("Wave 5 R-P2-6: idle bridge heartbeats updatedAt within the companion's 90s freshness window", async () => {
+  const host = new MemoryHostPort();
+  const snapshot = makeSnapshot([makeSession({ sessionId: "heartbeat-1", status: "running" })]);
+  const runtime = { snapshot } as unknown as AgentDeckRuntime;
+  let nowMs = TEST_NOW;
+  const bridge = new MenubarBridge({
+    host,
+    runtime,
+    getVaultName: () => "MyVault",
+    isEnabled: () => true,
+    debounceMs: 0,
+    now: () => nowMs,
+  });
+
+  assert.equal(await bridge.flushNow(snapshot), true);
+  const firstText = await host.readText(bridge.statePath);
+  assert.ok(firstText);
+  const firstUpdatedAt = (JSON.parse(firstText) as { updatedAt: string }).updatedAt;
+
+  nowMs += 30_000;
+  assert.equal(await bridge.flushNow(snapshot), false, "semantic no-op inside the heartbeat window must not write");
+
+  nowMs += 31_000;
+  assert.equal(await bridge.flushNow(snapshot), true, "heartbeat must refresh updatedAt after 60s");
+  const secondText = await host.readText(bridge.statePath);
+  const secondUpdatedAt = (JSON.parse(secondText!) as { updatedAt: string }).updatedAt;
+  assert.notEqual(secondUpdatedAt, firstUpdatedAt);
+  assert.equal(nowMs - Date.parse(secondUpdatedAt), 0);
+
+  bridge.dispose();
+});
+
+test("Wave 5 R-P2-14: companion CLI bounds state reads, rejects symlinks, and projects --json fields", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "spiral-day-menubar-hardening-"));
+  const script = "companion/macos/spiral-day-menubar.mjs";
+  const readJson = (statePath: string): Record<string, unknown> => JSON.parse(
+    execFileSync(process.execPath, [script, "--state", statePath, "--json"], { encoding: "utf8" }),
+  ) as Record<string, unknown>;
+  try {
+    const bigPath = path.join(tmpDir, "big-state.json");
+    writeFileSync(bigPath, JSON.stringify({ padding: "x".repeat(2 * 1024 * 1024 + 64) }));
+    assert.equal(readJson(bigPath).status, "missing", "oversized state files are rejected");
+
+    const realPath = path.join(tmpDir, "state.json");
+    writeFileSync(realPath, JSON.stringify({
+      schemaVersion: 1,
+      updatedAt: "2026-12-02T00:00:00.000Z",
+      vaultName: "Vault",
+      secret: "must-not-leak",
+      agentPills: Array.from({ length: 30 }, (_, index) => ({
+        provider: `p${index}`,
+        displayName: `P${index}`,
+        extra: "must-not-leak",
+      })),
+      sessions: Array.from({ length: 45 }, (_, index) => ({
+        sessionId: `s${index}`,
+        provider: "claude",
+        extra: "must-not-leak",
+      })),
+    }));
+    const projected = readJson(realPath);
+    assert.equal(projected.secret, undefined);
+    assert.equal((projected.agentPills as unknown[]).length, 24);
+    assert.equal(((projected.agentPills as Array<Record<string, unknown>>)[0]!).extra, undefined);
+    assert.equal((projected.sessions as unknown[]).length, 40);
+    assert.equal(((projected.sessions as Array<Record<string, unknown>>)[0]!).extra, undefined);
+
+    const linkPath = path.join(tmpDir, "linked-state.json");
+    symlinkSync(realPath, linkPath);
+    assert.equal(readJson(linkPath).status, "missing", "symlinked state files are rejected");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

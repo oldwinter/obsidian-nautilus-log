@@ -157,6 +157,25 @@ export const enPlanner = Object.freeze({
   "v2.noticePomodoroStarted": ({ minutes }) => `Pomodoro started (${minutes}m).`,
   "v2.noticePomodoroStopped": ({ minutes }) => `Pomodoro recorded (${minutes}m).`,
   "v2.noticeReviewConfirmed": "Task confirmed as DONE with timestamp range.",
+  "v2.dateNext": "Next day",
+  "v2.datePrevious": "Previous day",
+  "v2.dateToday": "Today",
+  "v2.innerStatusLabel": ({ status }) => {
+    const labels: Readonly<Record<string, string>> = {
+      DOING: "running",
+      DELEGATED: "delegated",
+      "NEEDOK?": "needs approval",
+      HITLIMIT: "rate limited",
+      TOREVIEW: "needs review",
+      DONE: "done",
+      PAUSED: "paused",
+      WAITING: "waiting",
+      SUSPENDED: "suspended",
+      CANCELLED: "cancelled",
+      TODO: "todo",
+    };
+    return labels[status] ?? status;
+  },
   "v2.noticeReviewNotFound": "Place the cursor on a task under review (TOREVIEW) to confirm it.",
   "v2.noticeWriteConflict": "Could not write because the note changed or the task anchor is ambiguous.",
   "v2.playbackPause": "Pause",

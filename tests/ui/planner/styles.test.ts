@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { plannerLayoutForWidth } from "../../../src/ui/planner/responsive-layout.ts";
+
 function contrastOnWhite(hex: string): number {
   const channels = hex.match(/[0-9a-f]{2}/gi)!.map((channel) => Number.parseInt(channel, 16) / 255);
   const [red, green, blue] = channels.map((channel) => channel <= 0.04045
@@ -43,4 +45,16 @@ test("UP-VIS-01 planner sections remain uncarded and disclosures are unframed", 
   assert.match(disclosure, /border-radius: 0/);
   assert.match(disclosure, /border-top: 1px/);
   assert.doesNotMatch(disclosure, /box-shadow/);
+});
+
+test("Wave 5 QA-P1-3: the compact header wraps date navigation and controls at 300px", async () => {
+  assert.equal(plannerLayoutForWidth(300).mode, "compact");
+  assert.equal(plannerLayoutForWidth(300).narrow, true);
+  const css = await readFile("styles/planner.css", "utf8");
+  const compact = css.slice(css.indexOf("@container spiral-day-planner (max-width: 360px)"));
+  const block = compact.slice(0, compact.indexOf("@media"));
+  assert.match(block, /\.spiral-day-planner__header:has\(\.spiral-day-planner__date-nav\)\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/s);
+  assert.match(block, /\.spiral-day-planner__header-end\s*\{[^}]*max-width: 100%[^}]*min-width: 0/s);
+  assert.match(block, /\.spiral-day-planner__date-nav\s*\{[^}]*flex-wrap: wrap/s);
+  assert.match(block, /\.spiral-day-planner__controls\s*\{[^}]*max-width: 100%/s);
 });

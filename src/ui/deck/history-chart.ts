@@ -2,7 +2,29 @@ import type { AgentProviderId } from "../../core/v2-types";
 import type { DailyProviderHistoryPoint } from "../../core/metrics";
 import { formatMetricTokens } from "../../core/metrics";
 import { formatDurationCompact } from "../../core/pomo-rail";
+import { enAgentDeck } from "../../i18n/locales/en/agent-deck";
+import { zhCNAgentDeck } from "../../i18n/locales/zh-CN/agent-deck";
+import { createMessages, defineLocaleNamespace } from "../../i18n/resolver";
 import { providerVisualMeta } from "../planner/inner-tracks";
+
+const agentDeckLocaleNamespace = defineLocaleNamespace("agentDeck", enAgentDeck, zhCNAgentDeck);
+interface AgentDeckUiMessages {
+  t(
+    namespace: "agentDeck",
+    key:
+      | "history.chartTitle"
+      | "history.filterAll"
+      | "history.filterRateLimited"
+      | "history.filterRunning"
+      | "history.filterWaiting",
+  ): string;
+}
+function agentDeckUiMessages(locale: string | undefined): AgentDeckUiMessages {
+  return createMessages({
+    locale: locale ?? "zh-CN",
+    namespaces: { agentDeck: agentDeckLocaleNamespace },
+  }) as unknown as AgentDeckUiMessages;
+}
 
 export type DeckStatusFilter = "all" | "running" | "waiting" | "hitlimit";
 
@@ -28,14 +50,6 @@ export interface HistoryChartOptions {
 export interface RenderedHistoryChart {
   readonly element: HTMLElement;
   destroy(): void;
-}
-
-function isZhLocale(locale: string | undefined): boolean {
-  return (locale ?? "zh-CN").toLowerCase().startsWith("zh");
-}
-
-function pick(locale: string | undefined, zh: string, en: string): string {
-  return isZhLocale(locale) ? zh : en;
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(
@@ -89,13 +103,14 @@ export function renderHistoryChart(
   options: HistoryChartOptions,
 ): RenderedHistoryChart {
   const locale = options.locale;
+  const messages = agentDeckUiMessages(locale);
   const filter = options.filter ?? DEFAULT_HISTORY_FILTER;
   const cleanups: Array<() => void> = [];
   const section = element(doc, "section", "spiral-day-deck__history-chart");
 
   const header = element(doc, "div", "spiral-day-deck__section-header");
   const title = element(doc, "strong", "spiral-day-deck__section-title");
-  title.textContent = pick(locale, "最近 14 天", "Last 14 days");
+  title.textContent = messages.t("agentDeck", "history.chartTitle");
   header.append(title);
   section.append(header);
 
@@ -208,7 +223,7 @@ export function renderHistoryChart(
     pills.append(pill);
   };
 
-  addPill(pick(locale, "全部", "All"), filter.provider === null && filter.status === "all", "all", () =>
+  addPill(messages.t("agentDeck", "history.filterAll"), filter.provider === null && filter.status === "all", "all", () =>
     DEFAULT_HISTORY_FILTER);
   for (const provider of pillProviders) {
     const meta = providerVisualMeta(provider);
@@ -224,9 +239,9 @@ export function renderHistoryChart(
     );
   }
   const statusPills: readonly [DeckStatusFilter, string][] = [
-    ["running", pick(locale, "在跑", "Running")],
-    ["waiting", pick(locale, "待确认", "Waiting")],
-    ["hitlimit", pick(locale, "撞限额", "Rate limited")],
+    ["running", messages.t("agentDeck", "history.filterRunning")],
+    ["waiting", messages.t("agentDeck", "history.filterWaiting")],
+    ["hitlimit", messages.t("agentDeck", "history.filterRateLimited")],
   ];
   for (const [status, label] of statusPills) {
     addPill(label, filter.status === status, "status", () => Object.freeze({

@@ -12,11 +12,13 @@ import {
 import type { DeduplicatedSession } from "../../src/core/dedup.ts";
 import { parseJournalDocument } from "../../src/workspace/journal-parser.ts";
 import {
+  attachReadingViewSessionLinkHandler,
   collectInlineDecorationsModel,
   createInlineWidgetsExtension,
   dropTargetLineField,
   formatProgressBar,
   interceptAgentDeckSessionLink,
+  interceptLivePreviewSessionLink,
   nextCycledTaskStatus,
   parseAgentDeckSessionHref,
   PRIMARY_TASK_STATUSES,
@@ -450,7 +452,7 @@ test("ProgressStripWidget renders indeterminate running mode and DONE tasks keep
 test("Status badge click opens a 7-state menu and Shift+Click keeps the quick cycle", () => {
   const md = "- TODO Ship release ^t1\n";
   const journalDocField = createJournalDocField(() => "2026-12-01.md");
-  let selected: { line: number; status: string } | undefined;
+  let selected: { path: string; line: number; status: string } | undefined;
   let cycled: { current: string; next: string } | undefined;
   const state = EditorState.create({
     doc: md,
@@ -463,8 +465,8 @@ test("Status badge click opens a 7-state menu and Shift+Click keeps the quick cy
         getActiveSessions: () => [],
         getDispatchJobs: () => [],
         onDispatchLine: () => undefined,
-        onSelectStatus: (lineNumber, nextStatus) => {
-          selected = { line: lineNumber, status: nextStatus };
+        onSelectStatus: (path, lineNumber, nextStatus) => {
+          selected = { path, line: lineNumber, status: nextStatus };
         },
         onCycleStatus: (_path, _lineNumber, currentStatus, nextStatus) => {
           cycled = { current: currentStatus, next: nextStatus };
@@ -488,7 +490,7 @@ test("Status badge click opens a 7-state menu and Shift+Click keeps the quick cy
     const items = menu.querySelectorAll(".spiral-day-cm-state-menu__item");
     assert.deepEqual(items.map((item) => item.dataset.status), [...PRIMARY_TASK_STATUSES]);
     items.find((item) => item.dataset.status === "HITLIMIT")!.dispatch("click");
-    assert.deepEqual(selected, { line: 0, status: "HITLIMIT" });
+    assert.deepEqual(selected, { path: "2026-12-01.md", line: 0, status: "HITLIMIT" });
     assert.equal(doc.body.querySelector(".spiral-day-cm-state-menu"), null);
 
     badge.dispatch("click");
@@ -695,7 +697,7 @@ test("applySessionDropToMarkdown merge-default promotes TODO to DOING HH:MM, kee
   assert.equal(result.meta?.removedDuplicateBlock, true);
   const lines = result.markdown.split("\n");
   assert.equal(lines[0], "- DOING [#A] 20:14 30m 整理用户访谈的录音 #访谈 ^t1");
-  assert.equal(lines[1], "  - 🔗 [claude: 整理访谈](agent-deck://session/claude/sess-1)");
+  assert.equal(lines[1], "  - 🔗 [Claude: 整理访谈](agent-deck://session/claude/sess-1)");
   assert.ok(lines.some((line) => line.includes("① **任务**：转写录音")), "Rounds migrate to the merged task");
   assert.equal(result.markdown.includes("^ad-claude-abc123"), false, "Duplicate auto-log block is removed");
 
@@ -955,4 +957,305 @@ test("Wave 2A CSS ships semantic Light/Dark tokens, fixed 14ch bars, DONE/HITLIM
   assert.match(css, /\.spiral-day-cm-line-done/);
   assert.match(css, /data-tone="hitlimit"/);
   assert.match(css, /prefers-reduced-motion:[\s\S]*spiral-day-cm-progress-bar--indeterminate/);
+});
+
+function minimalDispatchContext(): Parameters<typeof mountDispatchModalContent>[1]["context"] {
+  return {
+    sourcePath: "2026-12-02.md",
+    taskLineNumber: 1,
+    taskTitle: "跨 Provider 继续会话",
+    parentBreadcrumbs: [],
+    childBlocks: [],
+    mountedSkills: [],
+    injectedMemories: [],
+    referencedNotes: [],
+    skippedPrivateCount: 0,
+    skippedPrivatePaths: [],
+  };
+}
+
+test("Wave 5 R-P1-1: DispatchModal never resumes a foreign-provider session", () => {
+  const doc = new TestDocument();
+
+  // Case A: only a Codex session is linked while the modal defaults to Claude.
+  const rootA = doc.createElement("div");
+  const confirmedA: DispatchModalConfirmPayload[] = [];
+  const handleA = mountDispatchModalContent(rootA as unknown as HTMLElement, {
+    provider: "claude",
+    context: minimalDispatchContext(),
+    initialPrompt: "continue",
+    sessions: [{ sessionId: "codex-abc123", provider: "codex", title: "Codex work", linked: true }],
+    initialDispatchMode: "continue",
+    initialResumeSessionId: "codex-abc123",
+    onConfirm: (payload) => {
+      confirmedA.push(payload);
+    },
+  });
+  assert.equal(rootA.findAll((node) => node.dataset.sessionMode === "continue")[0]?.disabled, true);
+  rootA.findAll((node) => node.dataset.modalAction === "send")[0]!.dispatch("click");
+  assert.equal(confirmedA.length, 1);
+  assert.equal(confirmedA[0]!.provider, "claude");
+  assert.equal(confirmedA[0]!.dispatchMode, "new");
+  assert.equal(confirmedA[0]!.resumeSessionId, undefined);
+  handleA.destroy();
+
+  // Case B: Claude and Codex are both present; the foreign id must be replaced, not hidden.
+  const rootB = doc.createElement("div");
+  const confirmedB: DispatchModalConfirmPayload[] = [];
+  const handleB = mountDispatchModalContent(rootB as unknown as HTMLElement, {
+    provider: "claude",
+    context: minimalDispatchContext(),
+    initialPrompt: "continue",
+    sessions: [
+      { sessionId: "codex-abc123", provider: "codex", title: "Codex work", linked: true, lastActiveAtEpochMs: 9 },
+      { sessionId: "claude-sess-1", provider: "claude", title: "Claude work", lastActiveAtEpochMs: 5 },
+    ],
+    initialDispatchMode: "continue",
+    initialResumeSessionId: "codex-abc123",
+    onConfirm: (payload) => {
+      confirmedB.push(payload);
+    },
+  });
+  rootB.findAll((node) => node.dataset.modalAction === "send")[0]!.dispatch("click");
+  assert.equal(confirmedB.length, 1);
+  assert.equal(confirmedB[0]!.provider, "claude");
+  assert.equal(confirmedB[0]!.resumeSessionId, "claude-sess-1");
+  assert.equal(confirmedB[0]!.resumeSessionProvider, "claude");
+  handleB.destroy();
+
+  // Switching the provider pill re-scopes the resume candidates to that provider.
+  const rootC = doc.createElement("div");
+  const confirmedC: DispatchModalConfirmPayload[] = [];
+  const handleC = mountDispatchModalContent(rootC as unknown as HTMLElement, {
+    provider: "claude",
+    context: minimalDispatchContext(),
+    initialPrompt: "continue",
+    sessions: [
+      { sessionId: "codex-abc123", provider: "codex", title: "Codex work", linked: true, lastActiveAtEpochMs: 9 },
+      { sessionId: "claude-sess-1", provider: "claude", title: "Claude work", lastActiveAtEpochMs: 5 },
+    ],
+    initialDispatchMode: "continue",
+    initialResumeSessionId: "claude-sess-1",
+    onConfirm: (payload) => {
+      confirmedC.push(payload);
+    },
+  });
+  rootC.findAll((node) => node.dataset.providerPill === "codex")[0]!.dispatch("click");
+  rootC.findAll((node) => node.dataset.modalAction === "send")[0]!.dispatch("click");
+  assert.equal(confirmedC[0]!.provider, "codex");
+  assert.equal(confirmedC[0]!.resumeSessionId, "codex-abc123");
+  assert.equal(confirmedC[0]!.resumeSessionProvider, "codex");
+  handleC.destroy();
+});
+
+test("Wave 5 R-P1-2: plain Enter on Cancel or a select never confirms; Cmd+Enter always sends", () => {
+  const doc = new TestDocument();
+  const root = doc.createElement("div");
+  const confirmed: DispatchModalConfirmPayload[] = [];
+  const handle = mountDispatchModalContent(root as unknown as HTMLElement, {
+    provider: "claude",
+    context: minimalDispatchContext(),
+    initialPrompt: "Enter",
+    onConfirm: (payload) => {
+      confirmed.push(payload);
+    },
+  });
+  const cancelBtn = root.findAll((node) => node.dataset.modalAction === "cancel")[0]!;
+  root.dispatch("keydown", { key: "Enter", target: cancelBtn });
+  assert.equal(confirmed.length, 0);
+  const providerSelect = root.findAll((node) => node.dataset.dispatchField === "provider")[0]!;
+  root.dispatch("keydown", { key: "Enter", target: providerSelect });
+  assert.equal(confirmed.length, 0);
+  const roleButton = doc.createElement("div");
+  roleButton.setAttribute("role", "button");
+  root.dispatch("keydown", { key: "Enter", target: roleButton });
+  assert.equal(confirmed.length, 0);
+  root.dispatch("keydown", { key: "Enter", target: { tagName: "DIV" } });
+  assert.equal(confirmed.length, 1);
+  handle.destroy();
+
+  const cmdRoot = doc.createElement("div");
+  const cmdConfirmed: DispatchModalConfirmPayload[] = [];
+  const cmdHandle = mountDispatchModalContent(cmdRoot as unknown as HTMLElement, {
+    provider: "claude",
+    context: minimalDispatchContext(),
+    initialPrompt: "Cmd+Enter",
+    onConfirm: (payload) => {
+      cmdConfirmed.push(payload);
+    },
+  });
+  const cmdCancel = cmdRoot.findAll((node) => node.dataset.modalAction === "cancel")[0]!;
+  cmdRoot.dispatch("keydown", { key: "Enter", target: cmdCancel, metaKey: true });
+  assert.equal(cmdConfirmed.length, 1);
+  cmdHandle.destroy();
+
+  const archiveRoot = doc.createElement("div");
+  const archived: ArchiveModalConfirmPayload[] = [];
+  const archiveHandle = mountArchiveModalContent(archiveRoot as unknown as HTMLElement, {
+    completedCount: 2,
+    initialTargetPath: "Archive/Agent Log.md",
+    onConfirm: (payload) => {
+      archived.push(payload);
+    },
+  });
+  const archiveCancel = archiveRoot.findAll((node) => node.dataset.archiveAction === "cancel")[0]!;
+  archiveRoot.dispatch("keydown", { key: "Enter", target: archiveCancel });
+  assert.equal(archived.length, 0);
+  archiveRoot.dispatch("keydown", { key: "Enter", target: { tagName: "DIV" } });
+  assert.equal(archived.length, 1);
+  archiveHandle.destroy();
+});
+
+function collectWidgetInstances(
+  state: EditorState,
+  view: { dom: TestNode },
+  predicate: (dom: TestNode) => boolean,
+): Array<{ widget: { destroy?: (dom: unknown) => void }; dom: TestNode }> {
+  const out: Array<{ widget: { destroy?: (dom: unknown) => void }; dom: TestNode }> = [];
+  for (const facetValue of state.facet(EditorView.decorations)) {
+    if (typeof facetValue === "function") continue;
+    const iter = facetValue.iter();
+    while (iter.value) {
+      const spec = iter.value.spec as {
+        widget?: { toDOM?: (view: unknown) => TestNode; destroy?: (dom: unknown) => void };
+      };
+      if (spec.widget?.toDOM) {
+        const dom = spec.widget.toDOM(view);
+        if (predicate(dom)) out.push({ widget: spec.widget, dom });
+      }
+      iter.next();
+    }
+  }
+  return out;
+}
+
+test("Wave 5 QA-P1-2: the 7-state menu flips above the badge, clamps to the viewport, and closes on widget teardown", () => {
+  const doc = new TestDocument();
+  const originalInnerWidth = Object.getOwnPropertyDescriptor(globalThis, "innerWidth");
+  const originalInnerHeight = Object.getOwnPropertyDescriptor(globalThis, "innerHeight");
+  const setViewport = (width: number, height: number): void => {
+    Object.defineProperty(globalThis, "innerWidth", { value: width, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "innerHeight", { value: height, configurable: true, writable: true });
+  };
+  try {
+    const markdown = "- TODO [#A] 状态任务\n";
+    const state = createInlineState(markdown, {
+      getActiveFilePath: () => "2026-12-02.md",
+      getActiveSessions: () => [],
+      getDispatchJobs: () => [],
+      onDispatchLine: () => undefined,
+    });
+    const view = { dom: doc.createElement("div"), state };
+    const probes = collectWidgetInstances(state, view, (dom) => dom.className.includes("spiral-day-cm-badges"));
+    assert.equal(probes.length, 1);
+    const probe = probes[0]!;
+    const badge = probe.dom.findAll((node) => node.className.includes("spiral-day-cm-status-badge"))[0]!;
+
+    setViewport(300, 100);
+    badge.dispatch("click");
+    const menu = doc.body.findAll((node) => node.className.includes("spiral-day-cm-state-menu"))[0];
+    assert.ok(menu, "state menu must attach to document.body");
+    assert.equal(menu.style.top, "8px", "menu flips above and clamps to the top margin");
+    assert.equal(doc.listeners.get("mousedown")?.size, 1);
+    assert.equal(doc.listeners.get("keydown")?.size, 1);
+
+    // Teardown closes the floating menu and removes both document listeners.
+    probe.widget.destroy?.(probe.dom);
+    assert.equal(doc.body.findAll((node) => node.className.includes("spiral-day-cm-state-menu")).length, 0);
+    assert.equal(doc.listeners.get("mousedown")?.size ?? 0, 0);
+    assert.equal(doc.listeners.get("keydown")?.size ?? 0, 0);
+
+    // Horizontal clamp for a badge near the right edge.
+    const state2 = createInlineState(markdown, {
+      getActiveFilePath: () => "2026-12-02.md",
+      getActiveSessions: () => [],
+      getDispatchJobs: () => [],
+      onDispatchLine: () => undefined,
+    });
+    const view2 = { dom: doc.createElement("div"), state: state2 };
+    const probe2 = collectWidgetInstances(state2, view2, (dom) => dom.className.includes("spiral-day-cm-badges"))[0]!;
+    const badge2 = probe2.dom.findAll((node) => node.className.includes("spiral-day-cm-status-badge"))[0]!;
+    (badge2 as unknown as { getBoundingClientRect: () => Record<string, number> }).getBoundingClientRect = () => ({
+      left: 950,
+      top: 20,
+      bottom: 34,
+      right: 1100,
+      width: 150,
+      height: 14,
+    });
+    setViewport(300, 800);
+    badge2.dispatch("click");
+    const menu2 = doc.body.findAll((node) => node.className.includes("spiral-day-cm-state-menu"))[0]!;
+    assert.equal(menu2.style.left, "112px", "menu clamps to innerWidth - menuWidth - 8");
+    probe2.widget.destroy?.(probe2.dom);
+  } finally {
+    if (originalInnerWidth) Object.defineProperty(globalThis, "innerWidth", originalInnerWidth);
+    else delete (globalThis as { innerWidth?: number }).innerWidth;
+    if (originalInnerHeight) Object.defineProperty(globalThis, "innerHeight", originalInnerHeight);
+    else delete (globalThis as { innerHeight?: number }).innerHeight;
+  }
+  const css = readFileSync("styles/cm6-widgets.css", "utf8");
+  assert.match(css, /max-height:\s*min\(320px, calc\(100vh - 16px\)\)/);
+  assert.match(css, /\.spiral-day-cm-state-menu\s*\{[^}]*overflow-y:\s*auto/s);
+});
+
+test("Wave 5 QA-P1-1: agent-deck session links resolve in Live Preview spans and Reading View anchors", () => {
+  const lineText = "  - 🔗 [Claude: demo](agent-deck://session/claude/sess-demo-01)";
+  const hrefOffset = lineText.indexOf("agent-deck://session/");
+  const opened: string[] = [];
+  let prevented = 0;
+  const linkSpan = {
+    closest: (selector: string) => (selector.includes("span.cm-underline") ? linkSpan : null),
+  };
+  const handled = interceptLivePreviewSessionLink(
+    {
+      target: linkSpan,
+      button: 0,
+      preventDefault: () => {
+        prevented += 1;
+      },
+      stopPropagation: () => undefined,
+    },
+    {
+      state: {
+        doc: {
+          lines: 1,
+          lineAt: () => ({ number: 1, from: 0, text: lineText }),
+        },
+      },
+      posAtCoords: () => hrefOffset + 4,
+    },
+    (sessionId) => opened.push(sessionId),
+  );
+  assert.equal(handled, true);
+  assert.equal(prevented, 1);
+  assert.deepEqual(opened, ["sess-demo-01"]);
+
+  // Modified clicks stay with Obsidian's default handling.
+  assert.equal(
+    interceptLivePreviewSessionLink(
+      {
+        target: linkSpan,
+        button: 0,
+        metaKey: true,
+        preventDefault: () => undefined,
+        stopPropagation: () => undefined,
+      },
+      { state: { doc: { lines: 1, lineAt: () => ({ number: 1, from: 0, text: lineText }) } } },
+      (sessionId) => opened.push(sessionId),
+    ),
+    false,
+  );
+
+  const doc = new TestDocument();
+  const section = doc.createElement("div");
+  attachReadingViewSessionLinkHandler(section as unknown as HTMLElement, (sessionId) => opened.push(sessionId));
+  const anchor = {
+    getAttribute: (name: string) => (name === "href" ? "agent-deck://session/codex/sess-read-1" : null),
+    dataset: {},
+  };
+  section.dispatch("click", {
+    target: { closest: (selector: string) => (selector.includes("a[href]") ? anchor : null) },
+  });
+  assert.deepEqual(opened, ["sess-demo-01", "sess-read-1"]);
 });

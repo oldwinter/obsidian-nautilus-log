@@ -735,7 +735,8 @@ button.spiral-day-deck__jump-btn:hover {
 
 .spiral-day-deck__swimlane-lane {
   display: grid;
-  grid-template-columns: 58px minmax(0, 1fr) 42px;
+  /* Wide enough for the longest provider label (`WorkBuddy` / `DeepSeek`) without ellipsis. */
+  grid-template-columns: 86px minmax(0, 1fr) 42px;
   align-items: center;
   gap: 4px;
 }
@@ -1049,14 +1050,21 @@ button.spiral-day-deck__jump-btn:hover {
   font-weight: 600;
 }
 
+@container spiral-day-deck (max-width: 260px) {
+  .spiral-day-deck__matrix-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @container spiral-day-deck (max-width: 300px) {
   .spiral-day-deck__swimlane-axis {
-    margin-inline-start: 48px;
+    margin-inline-start: 74px;
     margin-inline-end: 36px;
   }
 
   .spiral-day-deck__swimlane-lane {
-    grid-template-columns: 46px minmax(0, 1fr) 34px;
+    /* Keep the full provider label readable; the native title tooltip covers true ultra-narrow. */
+    grid-template-columns: 72px minmax(0, 1fr) 34px;
   }
 
   .spiral-day-deck__history-bars {

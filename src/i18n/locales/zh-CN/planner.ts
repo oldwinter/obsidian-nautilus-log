@@ -157,6 +157,25 @@ export const zhCNPlanner = Object.freeze({
   "v2.noticePomodoroStarted": ({ minutes }) => `番茄钟已开始（${minutes}m）。`,
   "v2.noticePomodoroStopped": ({ minutes }) => `已记录番茄钟（${minutes}m）。`,
   "v2.noticeReviewConfirmed": "已确认任务完成并写入时间戳。",
+  "v2.dateNext": "后一天",
+  "v2.datePrevious": "前一天",
+  "v2.dateToday": "今天",
+  "v2.innerStatusLabel": ({ status }) => {
+    const labels: Readonly<Record<string, string>> = {
+      DOING: "进行中",
+      DELEGATED: "已委派",
+      "NEEDOK?": "等你点允许",
+      HITLIMIT: "撞限额",
+      TOREVIEW: "等你回复",
+      DONE: "已完成",
+      PAUSED: "已暂停",
+      WAITING: "等待中",
+      SUSPENDED: "已挂起",
+      CANCELLED: "已取消",
+      TODO: "待办",
+    };
+    return labels[status] ?? status;
+  },
   "v2.noticeReviewNotFound": "请将光标放在待审阅（TOREVIEW）任务行再执行确认。",
   "v2.noticeWriteConflict": "笔记已变更或任务锚点不明确，已安全中止写入。",
   "v2.playbackPause": "暂停",

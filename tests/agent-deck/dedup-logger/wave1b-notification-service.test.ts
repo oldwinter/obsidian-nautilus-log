@@ -13,6 +13,7 @@ import {
 
 class FakeHandle implements NotificationHandle {
   onclick: ((event: unknown) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
   closed = false;
 
   close(): void {
@@ -320,4 +321,59 @@ test("rate-limited transitions fire once and honor the notifyOnHitLimit toggle",
   assert.equal(fired[0]!.body, "Codex · 给读书笔记 App 加全文搜索");
   assert.deepEqual(service.notifySnapshot([sessionView({ sessionId: "h1", status: "rate-limited", provider: "codex" })]), []);
   service.dispose();
+});
+
+test("Wave 5 R-P2-5: live locale switching, OS close pruning, and a bounded live-handle set", () => {
+  const factory = new FakeNotificationFactory();
+  let locale = "zh-CN";
+  const service = new NotificationService({
+    getSettings: () => settings(),
+    onJump: () => undefined,
+    createFactory: () => factory,
+    getLocale: () => locale,
+  });
+  service.notifySnapshot([sessionView({ sessionId: "loc-1", status: "running" })]);
+  const zh = service.notifySnapshot([
+    sessionView({ sessionId: "loc-1", status: "rate-limited", lastActiveAtEpochMs: 10_000 }),
+  ]);
+  assert.equal(zh[0]!.title, "Spiral Day · 撞限额");
+
+  locale = "en";
+  service.notifySnapshot([sessionView({ sessionId: "loc-1", status: "running", lastActiveAtEpochMs: 11_000 })]);
+  const en = service.notifySnapshot([
+    sessionView({ sessionId: "loc-1", status: "rate-limited", lastActiveAtEpochMs: 12_000 }),
+  ]);
+  assert.equal(en[0]!.title, "Spiral Day · Rate limit reached");
+  service.dispose();
+
+  // OS-dismissed handles are released, and the live set is capped by closing the oldest.
+  const boundedFactory = new FakeNotificationFactory();
+  const bounded = new NotificationService({
+    getSettings: () => settings(),
+    onJump: () => undefined,
+    createFactory: () => boundedFactory,
+  });
+  const sessions = Array.from({ length: 60 }, (_, index) =>
+    sessionView({ sessionId: `cap-${index}`, status: "running" }),
+  );
+  bounded.notifySnapshot(sessions);
+  bounded.notifySnapshot(
+    sessions.map((session, index) =>
+      sessionView({
+        sessionId: session.sessionId,
+        status: "completed",
+        lastActiveAtEpochMs: 100_000 + index,
+      }),
+    ),
+  );
+  assert.equal(boundedFactory.created.length, 60);
+  const firstHandle = boundedFactory.created[0]!.handle;
+  assert.equal(firstHandle.closed, true, "oldest handles are closed once the cap is exceeded");
+
+  // A handle whose OS notification closes itself is dropped from the retained set.
+  const live = boundedFactory.created[boundedFactory.created.length - 1]!.handle;
+  assert.equal(live.closed, false);
+  live.onclose?.({});
+  bounded.dispose();
+  assert.equal(live.closed, false, "dispose must not close a handle the OS already dismissed");
 });

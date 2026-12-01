@@ -19,6 +19,7 @@ import {
 import type { LocalHostPort } from "../host/host-port";
 import { buildSshInvocation } from "../host/ssh-command";
 import type { DispatchInvocationSpec, GuardrailCheckPort } from "./acp-dispatcher";
+import { neutralizeLeadingDashOption } from "./cli-argv";
 
 export interface PendingReplyItem {
   readonly id: string;
@@ -378,8 +379,9 @@ export function buildAgentResumeInvocation(
   customAcp?: CustomAcpProviderEntry,
   commandOverride?: string,
 ): DispatchInvocationSpec {
+  const positionalAnswer = neutralizeLeadingDashOption(answerText);
   if (provider.startsWith("acp:") && customAcp?.command) {
-    const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", answerText];
+    const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", positionalAnswer];
     if (customAcp.sshHost) {
       const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, args);
       return Object.freeze({
@@ -398,63 +400,63 @@ export function buildAgentResumeInvocation(
   if (provider === "claude") {
     return Object.freeze({
       command: commandOverride ?? "claude",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "codex") {
     return Object.freeze({
       command: commandOverride ?? "codex",
-      args: Object.freeze(["exec", "resume", sessionId, answerText]),
+      args: Object.freeze(["exec", "resume", sessionId, positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "antigravity") {
     return Object.freeze({
       command: commandOverride ?? "agy",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "gemini-cli") {
     return Object.freeze({
       command: commandOverride ?? "gemini",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "opencode") {
     return Object.freeze({
       command: commandOverride ?? "opencode",
-      args: Object.freeze(["run", "--session", sessionId, answerText]),
+      args: Object.freeze(["run", "--session", sessionId, positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "qoder") {
     return Object.freeze({
       command: commandOverride ?? "qoder",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "workbuddy") {
     return Object.freeze({
       command: commandOverride ?? "workbuddy",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "deepseek-harness") {
     return Object.freeze({
       command: commandOverride ?? "dsh",
-      args: Object.freeze(["run", "--resume", sessionId, "--prompt", answerText]),
+      args: Object.freeze(["run", "--resume", sessionId, "--prompt", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   const cmd = commandOverride ?? (provider.startsWith("acp:") ? provider.slice(4) : provider);
   return Object.freeze({
     command: cmd,
-    args: Object.freeze(["--resume", sessionId, answerText]),
+    args: Object.freeze(["--resume", sessionId, positionalAnswer]),
     ...(cwd ? { cwd } : {}),
   });
 }

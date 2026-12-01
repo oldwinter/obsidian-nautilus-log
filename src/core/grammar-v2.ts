@@ -751,12 +751,21 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
     }
   }
 
-  // Optional leading single timestamp like `19:52 · ...` (from external auto-logged sessions)
-  if (cursor.includes("·")) {
-    cursor = cursor.replace(/^[0-9]{1,2}:[0-9]{2}[ \t]*·[ \t]*/, "");
+  // Optional leading `🤖` auto-record marker placed after the status, either directly or after
+  // the `HH:MM` clock (`- DOING 19:52 🤖 · @claude …`, Scene 04).
+  if (
+    status
+    && (/^(?:[0-9]{1,2}:[0-9]{2}[ \t]+)?🤖(?:[ \t]*·|[ \t]+|$)/.test(cursor))
+  ) {
+    isAutoRecorded = true;
   }
 
-  // Optional leading `🤖` auto-record marker placed immediately after status / `HH:MM · `
+  // Optional leading single timestamp like `19:52 · ...` or `19:52 🤖 · ...`
+  if (cursor.includes("·")) {
+    cursor = cursor.replace(/^[0-9]{1,2}:[0-9]{2}[ \t]*(?:🤖[ \t]*)?·[ \t]*/, "");
+  }
+
+  // Remove a `🤖` marker that follows the status directly (`DOING 🤖 …`).
   if (status && /^🤖(?:[ \t]+|$)/.test(cursor)) {
     isAutoRecorded = true;
     cursor = cursor.replace(/^🤖[ \t]*/, "");
@@ -805,7 +814,7 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
   if (inlineProgress && !inlineProgress.manual) {
     title = title.replace(inlineProgress.rawText, " ");
   }
-  if (status && !isAutoRecorded) {
+  if (status) {
     const trimmedLeading = title.trimStart();
     if (/^🤖(?:[ \t]+|$)/.test(trimmedLeading)) {
       isAutoRecorded = true;

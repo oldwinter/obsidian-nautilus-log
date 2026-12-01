@@ -1,6 +1,7 @@
 import { indentationWidth, parseSessionLinkChild, parseV2ListLine } from "../core/grammar-v2";
 import { detectLineEnding } from "../core/text-lines";
 import type { AgentProviderId } from "../core/v2-types";
+import { providerVisualMeta } from "../ui/planner/inner-tracks";
 import type {
   BlockMutationTransformResult,
   BlockWriteOutcome,
@@ -269,7 +270,7 @@ export function applySessionDropToMarkdown(
   const targetIndex = Math.min(lineNumber, Math.max(0, lines.length - 1));
   const targetLine = lines[targetIndex] ?? "";
   const linkUri = `agent-deck://session/${session.provider}/${session.sessionId}`;
-  const linkBody = `- 🔗 [${session.provider}: ${session.title}](${linkUri})`;
+  const linkBody = `- 🔗 [${providerVisualMeta(session.provider).label}: ${session.title}](${linkUri})`;
 
   // Case 1: Empty / blank line -> create brand-new bound task
   if (targetLine.trim() === "") {

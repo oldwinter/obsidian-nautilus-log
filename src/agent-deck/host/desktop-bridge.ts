@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
+import { builtinModules, createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import type {
@@ -100,14 +101,41 @@ function loadZlibModule(): Promise<ZlibModuleLike | undefined> {
   return cachedZlibModPromise;
 }
 
-let cachedSqliteModPromise: Promise<SqliteModuleLike | undefined> | undefined;
-function loadSqliteModule(): Promise<SqliteModuleLike | undefined> {
-  if (!cachedSqliteModPromise) {
-    cachedSqliteModPromise = (import("node:sqlite") as Promise<unknown>)
-      .then((mod) => mod as SqliteModuleLike)
-      .catch(() => undefined);
+function nodeRequire(): ((id: string) => unknown) | undefined {
+  const globalRequire = (globalThis as { require?: unknown }).require;
+  if (typeof globalRequire === "function") return globalRequire as (id: string) => unknown;
+  try {
+    const base = typeof process !== "undefined" && typeof process.cwd === "function"
+      ? `${process.cwd()}/`
+      : undefined;
+    if (!base) return undefined;
+    return createRequire(base) as (id: string) => unknown;
+  } catch {
+    return undefined;
   }
-  return cachedSqliteModPromise;
+}
+
+let cachedSqliteModule: SqliteModuleLike | null | undefined;
+/**
+ * Loads `node:sqlite` through Node's synchronous CJS require only when the runtime actually
+ * ships it in `builtinModules`. Never uses a dynamic ESM import of that specifier in the renderer:
+ * Chromium's module loader logs a CORS + `net::ERR_FAILED` error even when the promise is caught.
+ */
+function loadSqliteModule(): Promise<SqliteModuleLike | undefined> {
+  if (cachedSqliteModule !== undefined) return Promise.resolve(cachedSqliteModule ?? undefined);
+  cachedSqliteModule = null;
+  const shipsSqlite = builtinModules.includes("sqlite")
+    || builtinModules.includes("node:sqlite");
+  if (!shipsSqlite) return Promise.resolve(undefined);
+  const requireFn = nodeRequire();
+  if (!requireFn) return Promise.resolve(undefined);
+  try {
+    const mod = requireFn("node:sqlite") as SqliteModuleLike | undefined;
+    if (mod && typeof mod.DatabaseSync === "function") cachedSqliteModule = mod;
+  } catch {
+    // Experimental flag missing or the runtime rejects the builtin: fall back to the CLI.
+  }
+  return Promise.resolve(cachedSqliteModule ?? undefined);
 }
 
 /**

@@ -783,10 +783,14 @@ export async function syncSessionToJournal(
         const startClock = formatClockHHMM(startMinutes);
         const status = statusFromSession(session.status);
         const projectSuffix = session.projectName ? ` [[${session.projectName}]]` : "";
+        // Scene 04: when every round is recorded (live mode), mark the auto-logged header with
+        // the `🤖` cue so grammar-v2 exposes `isAutoRecorded`. Legacy callers that omit
+        // `recordAllRounds` keep the historical header format byte-for-byte.
+        const autoMarker = recordAllRounds ? " 🤖" : "";
         const headerLine =
           timingWriteStyle === "inline-prefix"
-            ? `- ${status} ${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)} @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`
-            : `- ${status} ${startClock} · @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`;
+            ? `- ${status} ${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)}${autoMarker} @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`
+            : `- ${status} ${startClock}${autoMarker} · @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`;
 
         const newRoundEntries = uniqueRounds.map((round) => ({
           roundNumber: round.roundNumber,

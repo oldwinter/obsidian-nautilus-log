@@ -165,7 +165,7 @@ test("Wave 3 wiring: focus-session deep links and protocol handler target the Ag
 
 test("Wave 3 wiring: CM6 callbacks pass manual status, live minutes and session links", async () => {
   const main = await mainSource();
-  assert.match(main, /onSelectStatus: \(lineNumber, nextStatus\) =>/);
+  assert.match(main, /onSelectStatus: \(path, lineNumber, nextStatus\) =>/);
   assert.match(main, /onOpenSessionLink: \(sessionId\) =>/);
   assert.match(main, /onFocusSession: \(sessionId\) =>/);
   assert.match(main, /getNowMinutes: \(\) => this\.#currentLocalMinutesOfDay\(\)/);
@@ -214,7 +214,7 @@ test("Wave 3 wiring: organizer modes, date navigation and menubar flush are conn
   assert.match(main, /applyOrganizeJournalLayout\(this\.#v2Queue, this\.#v2TextPort, targetPath, \{\s*groupMode,/);
   assert.match(main, /onNavigateDate: \(target, current\) => this\.#navigatePlannerDate\(target, current\)/);
   assert.match(main, /#navigatePlannerDate\(target: -1 \| 1 \| "today", current: LogicalDate\)/);
-  assert.match(main, /this\.#menubarBridge\?\.start\(\);\s*void this\.#menubarBridge\?\.flushNow\(\)/);
+  assert.match(main, /this\.#menubarBridge\?\.start\(\);\s*void this\.#menubarBridge\?\.flushNow\(undefined, \{ force: true \}\)/);
   assert.match(main, /getLocale: \(\) => this\.#requireMessages\(\)\.locale/);
   assert.match(main, /onFocusSession: \(sessionId\) => this\.#focusSessionInAgentDeck\(sessionId\)/);
 });
@@ -295,4 +295,23 @@ test("Wave 3 i18n: shared Wave 2A catalogs have exact en/zh-CN key parity", () =
   assert.equal(zhCNWave2aInline["dropMerge"], "松手合并到此任务");
   assert.equal(enWave2aDispatch["send"], "➤ Send");
   assert.equal(zhCNWave2aArchive["orderTop"], "顶部插入（最新在前）");
+});
+
+test("Wave 5 QA-P1-4: main wires humanBlocks and the Reading View deep-link handler", async () => {
+  const main = await mainSource();
+  assert.match(main, /humanBlocks: \(\) => this\.#collectTodayHumanBlocks\(\)/);
+  assert.match(main, /#collectTodayHumanBlocks\(\): readonly SwimlaneHumanBlock\[\]/);
+  assert.match(main, /this\.#pomodoroState\.completedArcs/);
+  assert.match(main, /this\.#v2JournalDoc/);
+  assert.match(main, /timing\.sessionLink !== undefined \|\| timing\.subagentId !== undefined/);
+  assert.match(main, /createInlineWidgetsPostProcessor\(\{[\s\S]*?onOpenSessionLink/);
+});
+
+test("Wave 5 R-P2-2: status popover and record views receive onFocusSession", async () => {
+  const main = await mainSource();
+  const statusPopover = main.slice(main.indexOf("mountStatusBarPopover({"));
+  assert.match(statusPopover.slice(0, 1200), /onFocusSession: \(sessionId\) =>/);
+  const recordExtension = main.slice(main.indexOf("createRecordViewsExtension({"));
+  assert.match(recordExtension.slice(0, 3000), /onFocusSession: \(sessionId\) =>/);
+  assert.match(main, /createRecordViewsPostProcessor\([\s\S]*?\(sessionId\) => \{[\s\S]*?#focusSessionInAgentDeck\(sessionId\)/);
 });

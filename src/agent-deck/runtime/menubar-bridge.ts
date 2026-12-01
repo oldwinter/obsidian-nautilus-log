@@ -47,6 +47,8 @@ export interface MenubarBridgePayload {
 }
 
 export const MENUBAR_MAX_SESSIONS = 20;
+/** Refresh `updatedAt` at least this often so the companion's 90 s freshness check stays green. */
+export const MENUBAR_HEARTBEAT_INTERVAL_MS = 60_000;
 
 const DEFAULT_PROVIDER_COLOR_HEX = "#64748B";
 
@@ -250,6 +252,7 @@ export class MenubarBridge {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
   #lastSemanticSignature = "";
+  #lastWriteEpochMs = 0;
 
   constructor(deps: MenubarBridgeDependencies) {
     this.#deps = deps;
@@ -303,13 +306,20 @@ export class MenubarBridge {
       ...(locale ? { locale } : {}),
       resolvedLines,
     });
-    // Exclude volatile `updatedAt` timestamp so identical idle polls perform zero disk writes
+    // Exclude volatile `updatedAt` timestamp so identical idle polls perform zero disk writes,
+    // but refresh it at least every 60 s while enabled: the Swift companion treats snapshots
+    // older than 90 s as "Obsidian not running".
     const { updatedAt: _ignoredUpdatedAt, ...semanticBody } = payload;
     const semanticSignature = JSON.stringify(semanticBody);
-    if (!options.force && semanticSignature === this.#lastSemanticSignature) return false;
+    const heartbeatDue =
+      this.#lastWriteEpochMs > 0 && now - this.#lastWriteEpochMs >= MENUBAR_HEARTBEAT_INTERVAL_MS;
+    if (!options.force && !heartbeatDue && semanticSignature === this.#lastSemanticSignature) return false;
     const json = `${JSON.stringify(payload, null, 2)}\n`;
     const written = await this.#deps.host.writeTextAtomic(this.#statePath, json);
-    if (written) this.#lastSemanticSignature = semanticSignature;
+    if (written) {
+      this.#lastSemanticSignature = semanticSignature;
+      this.#lastWriteEpochMs = now;
+    }
     return written;
   }
 

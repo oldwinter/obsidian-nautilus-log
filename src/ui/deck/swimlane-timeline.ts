@@ -1,7 +1,24 @@
 import type { SwimlaneSegment, SwimlaneTrack } from "../../core/metrics";
 import { formatMetricTokens } from "../../core/metrics";
 import { formatDurationCompact } from "../../core/pomo-rail";
+import { enAgentDeck } from "../../i18n/locales/en/agent-deck";
+import { zhCNAgentDeck } from "../../i18n/locales/zh-CN/agent-deck";
+import { createMessages, defineLocaleNamespace } from "../../i18n/resolver";
 import { providerVisualMeta } from "../planner/inner-tracks";
+
+const agentDeckLocaleNamespace = defineLocaleNamespace("agentDeck", enAgentDeck, zhCNAgentDeck);
+interface AgentDeckUiMessages {
+  t(
+    namespace: "agentDeck",
+    key: "swimlane.title" | "swimlane.empty" | "swimlane.human" | "swimlane.now",
+  ): string;
+}
+function agentDeckUiMessages(locale: string | undefined): AgentDeckUiMessages {
+  return createMessages({
+    locale: locale ?? "zh-CN",
+    namespaces: { agentDeck: agentDeckLocaleNamespace },
+  }) as unknown as AgentDeckUiMessages;
+}
 
 const SWIMLANE_TICK_STEP_MINUTES = 6 * 60;
 
@@ -19,14 +36,6 @@ export interface SwimlaneTimelineOptions {
 export interface RenderedSwimlaneTimeline {
   readonly element: HTMLElement;
   destroy(): void;
-}
-
-function isZhLocale(locale: string | undefined): boolean {
-  return (locale ?? "zh-CN").toLowerCase().startsWith("zh");
-}
-
-function pick(locale: string | undefined, zh: string, en: string): string {
-  return isZhLocale(locale) ? zh : en;
 }
 
 /** Formats an extended-day minute (which may exceed 1440) as a `HH:MM` wall clock. */
@@ -82,6 +91,7 @@ export function renderSwimlaneTimeline(
   options: SwimlaneTimelineOptions,
 ): RenderedSwimlaneTimeline {
   const locale = options.locale;
+  const messages = agentDeckUiMessages(locale);
   const rangeStart = options.rangeStartMinutes ?? 0;
   const rangeEnd = options.rangeEndMinutes ?? 24 * 60;
   const span = Math.max(1, rangeEnd - rangeStart);
@@ -93,13 +103,13 @@ export function renderSwimlaneTimeline(
 
   const header = element(doc, "div", "spiral-day-deck__section-header");
   const title = element(doc, "strong", "spiral-day-deck__section-title");
-  title.textContent = pick(locale, "泳道时间轴", "Swimlane Timeline");
+  title.textContent = messages.t("agentDeck", "swimlane.title");
   header.append(title);
   section.append(header);
 
   if (options.tracks.length === 0) {
     const empty = element(doc, "p", "spiral-day-deck__swimlane-empty");
-    empty.textContent = pick(locale, "今天还没有 Agent 活动轨迹", "No agent activity yet today.");
+    empty.textContent = messages.t("agentDeck", "swimlane.empty");
     section.append(empty);
     return Object.freeze({ element: section, destroy() {} });
   }
@@ -118,7 +128,7 @@ export function renderSwimlaneTimeline(
 
   for (const track of options.tracks) {
     const meta = track.kind === "human"
-      ? { label: pick(locale, "人类", "Human"), colorVar: "--sd-provider-human", fallbackColor: "#94a3b8" }
+      ? { label: messages.t("agentDeck", "swimlane.human"), colorVar: "--sd-provider-human", fallbackColor: "#94a3b8" }
       : providerVisualMeta(track.provider ?? "claude");
     const lane = element(doc, "div", "spiral-day-deck__swimlane-lane");
     lane.dataset.trackKey = track.key;
@@ -207,7 +217,7 @@ export function renderSwimlaneTimeline(
   if (options.nowMinutes !== undefined && options.nowMinutes >= rangeStart && options.nowMinutes <= rangeEnd) {
     const nowLabel = element(doc, "span", "spiral-day-deck__swimlane-now-label");
     nowLabel.style.left = `${clampPercent(((options.nowMinutes - rangeStart) / span) * 100).toFixed(2)}%`;
-    nowLabel.textContent = pick(locale, "现在", "now");
+    nowLabel.textContent = messages.t("agentDeck", "swimlane.now");
     axis.append(nowLabel);
   }
 
@@ -219,4 +229,3 @@ export function renderSwimlaneTimeline(
     },
   });
 }
-

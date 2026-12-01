@@ -614,6 +614,33 @@
   .spiral-day-planner__spiral { max-height: 48vh; }
   .spiral-day-planner__disclosure-row { grid-template-columns: minmax(0, 1fr); gap: 1px; }
   .spiral-day-planner__row-meta { white-space: normal; }
+
+  /* Narrow sidebar (300 px): the date navigator plus the icon controls must never push the
+     header past the container. Stack them into one full-width column and let the date nav wrap.
+     Scoped with :has() so viewports without a date navigator keep their pixel layout. */
+  .spiral-day-planner__header:has(.spiral-day-planner__date-nav) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .spiral-day-planner__header-end {
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .spiral-day-planner__header:has(.spiral-day-planner__date-nav) .spiral-day-planner__header-end {
+    grid-column: 1;
+    justify-self: stretch;
+  }
+
+  .spiral-day-planner__date-nav {
+    flex-wrap: wrap;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .spiral-day-planner__controls {
+    max-width: 100%;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

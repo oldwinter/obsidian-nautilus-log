@@ -186,3 +186,36 @@ test("ManualReplyWatcher ignores pre-existing historical answers and emits only 
   assert.equal(received.length, 1);
   watcher.dispose();
 });
+
+test("Wave 5 R-P2-9: conclusion-only concise histories collapse to the latest 💬", () => {
+  const md = [
+    "- DOING @claude 简略任务 ^task-concise",
+    "  - 💬 @claude 结论一",
+    "  - 💬 @claude 结论二",
+    "  - 💬 @claude 结论三",
+  ].join("\n");
+  const doc = parseJournalDocument("2026-12-02.md", md);
+  const task = doc.tasks[0]!;
+  assert.equal(task.rounds.length, 0);
+  assert.equal(task.conclusions?.length, 3);
+
+  const store = new RecordViewStateStore({ defaultMode: "outline", defaultCollapsed: true });
+  const state = store.getForTask(RecordViewStateStore.keyFor("2026-12-02.md", task), task);
+  assert.equal(state.collapsed, true, "a 3-item conclusion-only history must default to collapsed");
+  assert.equal(
+    task.conclusions!.filter((conclusion, index) => conclusion.pinned || index === 2).length,
+    1,
+    "collapsed view keeps the latest conclusion",
+  );
+
+  const dom = new FakeDocument();
+  const widget = renderRecordViewWidget(dom as unknown as Document, {
+    path: "2026-12-02.md",
+    task,
+    stateStore: store,
+    locale: "zh-CN",
+  }) as unknown as FakeDomNode;
+  assert.equal(widget.dataset.collapsed, "true");
+  const collapse = widget.findAll((node) => node.className.includes("spiral-day-records__collapse-btn"))[0];
+  assert.match(collapse?.textContent ?? "", /3/);
+});

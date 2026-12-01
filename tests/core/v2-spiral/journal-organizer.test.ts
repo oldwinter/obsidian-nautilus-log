@@ -212,3 +212,56 @@ test("archiveCompletedAiTasks supports top insertOrder preserving frontmatter + 
     bottom.nextArchiveMarkdown.indexOf("## 2026-11-30") < bottom.nextArchiveMarkdown.indexOf("## 2026-12-01"),
   );
 });
+
+test("Wave 5 R-P2-10: top insertOrder merges into an older date section that is not the first block", () => {
+  const existingArchive = [
+    "# AI 协作归档日志",
+    "",
+    "## 2026-12-02 · 共 1 项 · 10m",
+    "- DONE 09:00-09:10 今日任务 ^today-1",
+    "  - ⏱ 09:00–09:10 · 共 10m",
+    "",
+    "## 2026-12-01 · 共 1 项 · 20m",
+    "- DONE 10:00-10:20 昨日任务 ^old-1",
+    "  - ⏱ 10:00–10:20 · 共 20m",
+    "",
+  ].join("\n");
+  const daily = [
+    "- DONE 11:00-11:30 昨日补录任务 ^old-2",
+    "  - ⏱ 11:00–11:30 · 共 30m · [Claude](agent-deck://session/claude/s9)",
+  ].join("\n");
+  const outcome = archiveCompletedAiTasks(daily, "2026-12-01", existingArchive, {
+    insertOrder: "top",
+  });
+  assert.equal(outcome.archivedCount, 1);
+  assert.equal((outcome.nextArchiveMarkdown.match(/## 2026-12-01/g) ?? []).length, 1);
+  assert.ok(outcome.nextArchiveMarkdown.includes("## 2026-12-01 · 共 2 项 · 50m"));
+  assert.ok(outcome.nextArchiveMarkdown.indexOf("^old-2") < outcome.nextArchiveMarkdown.indexOf("^old-1"));
+  assert.ok(outcome.nextArchiveMarkdown.indexOf("^today-1") < outcome.nextArchiveMarkdown.indexOf("## 2026-12-01"));
+
+  // Date headings inside fenced code blocks must never be used as merge targets.
+  const fenced = [
+    "# AI 协作归档日志",
+    "",
+    "## 2026-12-02 · 共 1 项",
+    "- DONE x ^t1",
+    "",
+    "```markdown",
+    "## 2026-12-01 · 共 0 项",
+    "```",
+    "",
+  ].join("\n");
+  const fencedOutcome = archiveCompletedAiTasks(daily, "2026-12-01", fenced, { insertOrder: "top" });
+  let inFence = false;
+  let topLevelDateHeadings = 0;
+  for (const line of fencedOutcome.nextArchiveMarkdown.split("\n")) {
+    if (/^```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^## 2026-12-01/.test(line)) topLevelDateHeadings += 1;
+  }
+  assert.equal(topLevelDateHeadings, 1, "only a real top-level heading is a merge/new-section target");
+  assert.ok(fencedOutcome.nextArchiveMarkdown.includes("## 2026-12-01 · 共 0 项"));
+  assert.ok(fencedOutcome.nextArchiveMarkdown.indexOf("^old-2") < fencedOutcome.nextArchiveMarkdown.indexOf("```markdown"));
+});
