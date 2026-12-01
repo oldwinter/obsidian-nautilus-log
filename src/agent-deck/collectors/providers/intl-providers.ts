@@ -8,6 +8,7 @@ import type {
 } from "../collector-types";
 import { readAllJsonlRecordsIncremental } from "../jsonl-cursor";
 import {
+  asEpochMs,
   asRecord,
   asString,
   buildSessionFromJsonDocument,
@@ -636,51 +637,54 @@ async function scanCursorSqliteVscdb(
       } catch {
         continue;
       }
+      const buildCursorComposer = (item: Readonly<Record<string, unknown>>, fallbackId: string): CollectedSession | undefined => {
+        const id = asString(item.composerId) ?? asString(item.id) ?? fallbackId;
+        if (seenSessionIds.has(id)) return undefined;
+        const createdMs = asEpochMs(item.createdAt) ?? stat.mtimeMs;
+        const updatedMs = asEpochMs(item.lastUpdatedAt ?? item.updatedAt ?? item.lastActiveAt) ?? createdMs;
+        if (options.sinceEpochMs !== undefined && updatedMs < options.sinceEpochMs) return undefined;
+        const safeStartedMs =
+          updatedMs - createdMs > 4 * 3_600_000 ? Math.max(createdMs, updatedMs - 15 * 60_000) : createdMs;
+        const workspacePath = normalizeLocalWorkspacePath(
+          asString(item.workspacePath) ?? asString(item.workspaceUri),
+        );
+        const built = buildSessionFromJsonDocument(
+          "cursor",
+          dbPath,
+          id,
+          JSON.stringify({
+            sessionId: id,
+            title: asString(item.name) ?? asString(item.subtitle) ?? id,
+            createdAt: safeStartedMs,
+            updatedAt: updatedMs,
+            status: item.status,
+            ...(workspacePath ? { workspacePath } : {}),
+          }),
+          updatedMs,
+          options.nowEpochMs,
+        );
+        if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
+          seenSessionIds.add(built.sessionId);
+          return built;
+        }
+        return undefined;
+      };
+
       if (key === "composer.composerData") {
         const rec = asRecord(parsed);
         const allComposers = Array.isArray(rec?.allComposers) ? rec.allComposers : [];
         for (let idx = 0; idx < allComposers.length; idx += 1) {
           const item = asRecord(allComposers[idx]);
           if (!item) continue;
-          const id = asString(item.composerId) ?? asString(item.id) ?? `cursor-composer-${idx + 1}`;
-          if (seenSessionIds.has(id)) continue;
-          const workspacePath = normalizeLocalWorkspacePath(
-            asString(item.workspacePath) ?? asString(item.workspaceUri),
-          );
-          const built = buildSessionFromJsonDocument(
-            "cursor",
-            dbPath,
-            id,
-            JSON.stringify({
-              sessionId: id,
-              title: asString(item.name) ?? asString(item.subtitle) ?? id,
-              createdAt: item.createdAt ?? stat.mtimeMs,
-              updatedAt: item.lastUpdatedAt ?? item.updatedAt ?? stat.mtimeMs,
-              status: item.status,
-              ...(workspacePath ? { workspacePath } : {}),
-            }),
-            stat.mtimeMs,
-            options.nowEpochMs,
-          );
-          if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
-            seenSessionIds.add(id);
-            sessions.push(built);
-          }
+          const built = buildCursorComposer(item, `cursor-composer-${idx + 1}`);
+          if (built) sessions.push(built);
         }
       } else if (key.startsWith("composerData:")) {
         const fallbackId = key.slice("composerData:".length) || "cursor-composer";
-        if (seenSessionIds.has(fallbackId)) continue;
-        const built = buildSessionFromJsonDocument(
-          "cursor",
-          dbPath,
-          fallbackId,
-          rawValue,
-          stat.mtimeMs,
-          options.nowEpochMs,
-        );
-        if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
-          seenSessionIds.add(built.sessionId);
-          sessions.push(built);
+        const item = asRecord(parsed);
+        if (item) {
+          const built = buildCursorComposer(item, fallbackId);
+          if (built) sessions.push(built);
         }
       } else if (key === "aiService.prompts" && Array.isArray(parsed) && parsed.length > 0) {
         if (seenSessionIds.has("cursor-prompts")) continue;

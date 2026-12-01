@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { EditorSelection, EditorState, RangeSet } from "@codemirror/state";
+import { EditorView, type DecorationSet } from "@codemirror/view";
 import {
   createFractalKanbanExtension,
   KanbanBoardStateStore,
+  refreshFractalKanbanEffect,
 } from "../../src/editor/fractal-kanban.ts";
 import {
   createInlineWidgetsExtension,
@@ -14,6 +15,7 @@ import { createJournalDocField } from "../../src/editor/journal-doc-field.ts";
 import {
   createRecordViewsExtension,
   RecordViewStateStore,
+  refreshRecordViewsEffect,
 } from "../../src/editor/record-views.ts";
 
 class MiniNode {
@@ -351,4 +353,249 @@ test("Fractal Kanban collapsed pill includes pending unhydrated mirror refs and 
   } finally {
     Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true });
   }
+});
+
+test("P1-2: Reading View handles real Obsidian <div> list-bullet/collapse chrome and never deletes user text after <strong>/<a>", () => {
+  const doc = new MiniDocument();
+  const container = doc.createElement("div");
+  const ul = doc.createElement("ul");
+
+  // 1. Real Obsidian Reading View uses <div class="list-bullet"> and <div class="list-collapse-indicator">
+  const divChromeLi = doc.createElement("li");
+  const divBullet = doc.createElement("div");
+  divBullet.className = "list-bullet";
+  const divCollapse = doc.createElement("div");
+  divCollapse.className = "list-collapse-indicator collapse-indicator";
+  const link = doc.createElement("a");
+  link.className = "internal-link";
+  link.textContent = "Demo App";
+  const nestedUl = doc.createElement("ul");
+  const nestedLi = doc.createElement("li");
+  nestedLi.textContent = "Nested child";
+  nestedUl.append(nestedLi);
+  divChromeLi.append(divBullet, divCollapse, doc.createTextNode("TOREVIEW "), link, doc.createTextNode(" Search 45m"), nestedUl);
+
+  // 2. Leading <strong>TODO</strong> DOING something must NOT inject a badge or delete "DOING"
+  const strongLi = doc.createElement("li");
+  const divBullet2 = doc.createElement("div");
+  divBullet2.className = "list-bullet";
+  const strong = doc.createElement("strong");
+  strong.textContent = "TODO";
+  strongLi.append(divBullet2, strong, doc.createTextNode(" DOING something important"));
+
+  // 3. Leading <a>TODO</a> DONE summary must NOT inject a badge or delete "DONE"
+  const linkTodoLi = doc.createElement("li");
+  const divBullet3 = doc.createElement("div");
+  divBullet3.className = "list-bullet";
+  const linkTodo = doc.createElement("a");
+  linkTodo.className = "internal-link";
+  linkTodo.textContent = "TODO";
+  linkTodoLi.append(divBullet3, linkTodo, doc.createTextNode(" DONE summary"));
+
+  ul.append(divChromeLi, strongLi, linkTodoLi);
+  container.append(ul);
+
+  const postProcessor = createInlineWidgetsPostProcessor();
+  postProcessor(container as unknown as HTMLElement, {} as never);
+
+  assert.equal(divChromeLi.querySelectorAll(".spiral-day-cm-status-badge").length, 1);
+  assert.equal(divChromeLi.querySelector(".spiral-day-cm-status-badge")?.textContent, "👁 TOREVIEW");
+  assert.equal(divChromeLi.textContent.includes("TOREVIEW TOREVIEW"), false);
+
+  assert.equal(strongLi.querySelectorAll(".spiral-day-cm-status-badge").length, 0);
+  assert.equal(strongLi.textContent, "TODO DOING something important");
+
+  assert.equal(linkTodoLi.querySelectorAll(".spiral-day-cm-status-badge").length, 0);
+  assert.equal(linkTodoLi.textContent, "TODO DONE summary");
+});
+
+test("P1-5 & P2-4: CM6 reveals raw Markdown across multi-line selection and multi-cursor ranges, and replaces lowercase [#a]", () => {
+  const path = "2026-12-01.md";
+  const markdown = [
+    "### Today",
+    "- TODO [#a] First task ^t1",
+    "- DOING [#B] Second task ^t2",
+    "- DONE Morning reading",
+  ].join("\n");
+
+  const journalDocField = createJournalDocField(() => path);
+  let state = EditorState.create({
+    doc: markdown,
+    selection: { anchor: 0 },
+    extensions: [
+      EditorState.allowMultipleSelections.of(true),
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        getActiveFilePath: () => path,
+        getActiveSessions: () => [],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+      }),
+    ],
+  });
+
+  const l2 = state.doc.line(2);
+  const l3 = state.doc.line(3);
+
+  // P2-4: Lowercase [#a] is replaced cleanly when cursor is on line 1
+  const initialL2 = collectDecorations(state).find((d) => d.isReplace && d.from >= l2.from && d.to <= l2.to);
+  assert.ok(initialL2);
+  assert.equal(markdown.slice(initialL2.from, initialL2.to), "TODO [#a]");
+
+  // P1-5a: Multi-line selection anchored on line 2 with head on line 3 reveals BOTH lines
+  state = state.update({
+    selection: EditorSelection.single(l2.from + 2, l3.from + 5),
+  }).state;
+  const multiLineDecos = collectDecorations(state);
+  assert.equal(multiLineDecos.find((d) => d.isReplace && d.from >= l2.from && d.to <= l2.to), undefined);
+  assert.equal(multiLineDecos.find((d) => d.isReplace && d.from >= l3.from && d.to <= l3.to), undefined);
+
+  // P1-5b: Multi-cursor on line 2 and line 4 reveals BOTH cursor lines while line 3 stays replaced
+  const l4 = state.doc.line(4);
+  state = state.update({
+    selection: EditorSelection.create([EditorSelection.cursor(l2.from), EditorSelection.cursor(l4.from)]),
+  }).state;
+  const multiCursorDecos = collectDecorations(state);
+  assert.equal(multiCursorDecos.find((d) => d.isReplace && d.from >= l2.from && d.to <= l2.to), undefined);
+  assert.ok(multiCursorDecos.find((d) => d.isReplace && d.from >= l3.from && d.to <= l3.to));
+  assert.equal(multiCursorDecos.find((d) => d.isReplace && d.from >= l4.from && d.to <= l4.to), undefined);
+});
+
+test("Part 3 & P2-3: In-place CM6 Fractal Kanban and zero-duplication Record Views replace child lines cleanly, merge via RangeSet.spans, and reveal on cursor overlap", () => {
+  const path = "2026-12-01.md";
+  const markdown = [
+    "### Today",
+    "- TOREVIEW Add search ^parent-rounds",
+    "  - ⏱ 09:05–09:40 · 共 35m",
+    "  - ① Task 1 → Done 1 · 100k tok",
+    "  - ② Task 2 → Done 2 · 120k tok",
+    "- TODO Ship v2.0 ^parent-kanban",
+    "  - DOING Align fields @claude ^c1",
+    "  - TODO Export PDF @codex ^c2",
+    "  - ![[Spec#^m1]]",
+  ].join("\n");
+
+  const journalDocField = createJournalDocField(() => path);
+  const kanbanStore = new KanbanBoardStateStore();
+  const recordStore = new RecordViewStateStore();
+
+  const kanbanKey = KanbanBoardStateStore.keyFor(path, { blockId: "parent-kanban", lineNumber: 5 });
+  const recordKey = RecordViewStateStore.keyFor(path, { blockId: "parent-rounds", lineNumber: 1 });
+  kanbanStore.setExpanded(kanbanKey, true);
+
+  let state = EditorState.create({
+    doc: markdown,
+    selection: { anchor: 0 }, // Cursor on line 1 ("### Today")
+    extensions: [
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        getActiveFilePath: () => path,
+        getActiveSessions: () => [],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+      }),
+      createFractalKanbanExtension({
+        journalDocField,
+        stateStore: kanbanStore,
+        getActiveFilePath: () => path,
+        getLocale: () => "en",
+        onMoveCardStatus: () => undefined,
+        onQuickAddChild: () => undefined,
+        onBulkUpdateStatus: () => undefined,
+      }),
+      createRecordViewsExtension({
+        journalDocField,
+        stateStore: recordStore,
+        getActiveFilePath: () => path,
+        getLocale: () => "en",
+        onTogglePin: () => undefined,
+      }),
+    ],
+  });
+
+  // 1. Expanded Kanban replaces lines 7..9 in-place (`Decoration.replace({ block: true })`)
+  const childStart = state.doc.line(7).from;
+  const childEnd = state.doc.line(9).to;
+  const initialDecos = collectDecorations(state);
+  const kanbanReplace = initialDecos.find((d) => d.block && d.isReplace && d.from === childStart && d.to === childEnd);
+  assert.ok(kanbanReplace, "Expanded Fractal Kanban must replace child lines in-place");
+
+  // 2. Real CM6 RangeSet.spans merges InlineWidgets + FractalKanban + RecordViews cleanly with zero crash
+  const sets = state.facet(EditorView.decorations).filter((v): v is DecorationSet => typeof v !== "function");
+  const points: Array<{ from: number; to: number; block: boolean }> = [];
+  RangeSet.spans(sets, 0, state.doc.length, {
+    span() {},
+    point(from, to, value) {
+      points.push({ from, to, block: (value.spec as { block?: boolean }).block === true });
+    },
+  });
+  assert.ok(points.some((p) => p.from === childStart && p.to === childEnd && p.block === true));
+
+  // 3. In Outline expanded mode, RecordView renders toolbarOnly (zero duplicate outline rows) and keeps ①/② raw lines
+  const doc = new MiniDocument();
+  const fakeView = { dom: doc.createElement("div") };
+  let outlineToolbarOnly = false;
+  let outlineItemCount = 0;
+  for (const s of sets) {
+    const it = s.iter();
+    while (it.value) {
+      const spec = it.value.spec as { widget?: { toDOM?: (v: unknown) => MiniElement } };
+      if (spec.widget?.toDOM) {
+        const el = spec.widget.toDOM(fakeView);
+        if (el.className.includes("spiral-day-records")) {
+          outlineToolbarOnly = el.dataset.toolbarOnly === "true";
+          outlineItemCount = el.querySelectorAll(".spiral-day-records__outline-item").length;
+        }
+      }
+      it.next();
+    }
+  }
+  assert.equal(outlineToolbarOnly, true);
+  assert.equal(outlineItemCount, 0, "Outline expanded mode must NOT duplicate ①/② lines inside the widget");
+
+  // 4. Switching RecordView to Table replaces lines 4..5 (①/②) in-place while keeping line 3 (⏱) visible!
+  recordStore.setMode(recordKey, "table");
+  state = state.update({ effects: refreshRecordViewsEffect.of(undefined) }).state;
+  const roundStart = state.doc.line(4).from;
+  const roundEnd = state.doc.line(5).to;
+  const tableReplace = collectDecorations(state).find((d) => d.block && d.isReplace && d.from === roundStart && d.to === roundEnd);
+  assert.ok(tableReplace, "Table mode must replace raw ①/② lines in-place while preserving ⏱ line above");
+
+  // 5. Moving cursor into Kanban child line 7 reveals raw child Markdown immediately!
+  state = state.update({ selection: { anchor: childStart + 4 } }).state;
+  const afterCursorKanban = collectDecorations(state).find((d) => d.block && d.isReplace && d.from === childStart && d.to === childEnd);
+  assert.equal(afterCursorKanban, undefined, "Moving cursor into Kanban children must restore raw child lines");
+
+  // 6. P2-3: Adding a second unhydrated mirror ref updates collapsed pill widget signature (`Board 3` -> `Board 4`)
+  kanbanStore.setExpanded(kanbanKey, false);
+  state = state.update({
+    selection: { anchor: 0 },
+    effects: refreshFractalKanbanEffect.of(undefined),
+  }).state;
+  const beforeAddState = state;
+  state = state.update({
+    changes: { from: state.doc.length, insert: "\n  - ![[Spec#^m2]]" },
+  }).state;
+  const readPillText = (st: EditorState): string => {
+    for (const f of st.facet(EditorView.decorations)) {
+      if (typeof f === "function") continue;
+      const it = f.iter();
+      while (it.value) {
+        const spec = it.value.spec as { widget?: { toDOM?: (v: unknown) => MiniElement } };
+        if (spec.widget?.toDOM) {
+          const dom = spec.widget.toDOM(fakeView);
+          const pill = dom.className.includes("spiral-day-kanban__toggle-pill")
+            ? dom
+            : dom.querySelector(".spiral-day-kanban__toggle-pill");
+          if (pill) return pill.textContent.trim();
+        }
+        it.next();
+      }
+    }
+    return "";
+  };
+  assert.equal(readPillText(beforeAddState), "Board 3");
+  assert.equal(readPillText(state), "Board 4");
 });

@@ -69,9 +69,9 @@ const EN_ROLE_LABELS: Readonly<Record<string, string>> = Object.freeze({
   analyst: "Data Analysis",
   critic: "Adversarial Review",
   editor: "Final Synthesis",
-  outliner: "Structure & Outline",
-  drafter: "Drafting",
-  polisher: "Editorial Polish",
+  outline: "Structure & Outline",
+  draft: "Drafting",
+  polish: "Editorial Polish",
 });
 
 export function mountWorkbenchModalContent(

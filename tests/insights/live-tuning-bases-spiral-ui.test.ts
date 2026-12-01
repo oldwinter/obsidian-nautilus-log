@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MemoryHostPort } from "../../src/agent-deck/host/memory-host.ts";
 import { AgentDeckRuntime } from "../../src/agent-deck/runtime/agent-deck-runtime.ts";
+import { SQUAD_PRESETS } from "../../src/core/squad-planner.ts";
 import { enPlanner } from "../../src/i18n/locales/en/planner.ts";
 import { zhCNPlanner } from "../../src/i18n/locales/zh-CN/planner.ts";
 import { DEFAULT_V2_SETTINGS } from "../../src/runtime/v2-settings.ts";
 import { mountDashboardSurface } from "../../src/ui/dashboard/dashboard-view.ts";
+import { mountWorkbenchModalContent } from "../../src/ui/deck/workbench-modal.ts";
 import { createSpiralGeometry, innerTrackRadialOffset } from "../../src/ui/planner/geometry.ts";
 import { providerVisualMeta } from "../../src/ui/planner/inner-tracks.ts";
 import { mountStatusBarPopover } from "../../src/ui/status/status-popover.ts";
@@ -230,4 +232,36 @@ test("StatusBarPopover unifies waiting count with pending journal replies and Da
 
   surface.destroy();
   rt.dispose();
+});
+
+test("P2-2: WorkbenchModal English locale localizes ALL 5 squad presets and ALL role names (including deep-writing outline/draft/polish)", () => {
+  const doc = new LiteDocument();
+  for (const preset of SQUAD_PRESETS) {
+    const host = doc.createElement("div");
+    const ctrl = mountWorkbenchModalContent(host as unknown as HTMLElement, {
+      initialTargetNotePath: "2026-12-01.md",
+      initialPresetId: preset.id,
+      readiness: [
+        { provider: "claude", installed: true, rateLimited: false },
+        { provider: "codex", installed: true, rateLimited: false },
+      ],
+      locale: "en",
+      onDispatchSquad: () => undefined,
+    });
+    const presetPills = host.findAll((n) => n.classList.contains("spiral-day-workbench-modal__preset-pill"));
+    const roleLabels = host.findAll((n) => n.classList.contains("spiral-day-workbench-modal__role-name"));
+    assert.equal(presetPills.length, 5);
+    assert.equal(roleLabels.length, preset.roles.length);
+    for (const pill of presetPills) {
+      assert.doesNotMatch(pill.allText(), /[\u4e00-\u9fff]/, `Preset pill must be English: ${pill.allText()}`);
+    }
+    for (const role of roleLabels) {
+      assert.doesNotMatch(
+        role.allText(),
+        /[\u4e00-\u9fff]/,
+        `Role label for preset ${preset.id} must be English: ${role.allText()}`,
+      );
+    }
+    ctrl.destroy();
+  }
 });

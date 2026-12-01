@@ -714,13 +714,17 @@ export function buildSessionFromJsonDocument(
 
   // Flat session metadata JSON object
   const startedAt = asEpochMs(root.startedAt ?? root.createdAt ?? root.created_at) ?? fileMtimeMs;
-  const lastActiveAt = asEpochMs(root.lastActiveAt ?? root.updatedAt ?? root.updated_at) ?? Math.max(startedAt, fileMtimeMs);
+  const lastActiveAt =
+    asEpochMs(root.lastActiveAt ?? root.lastUpdatedAt ?? root.updatedAt ?? root.updated_at)
+    ?? Math.max(startedAt, fileMtimeMs);
   const firstPrompt = asString(root.firstPrompt ?? root.prompt ?? root.userPrompt);
-  const title = asString(root.title ?? root.name) ?? (firstPrompt ? summarizeText(firstPrompt, 56) : fallbackSessionId);
-  const workspacePath = asString(root.workspacePath ?? root.cwd ?? root.workspace ?? root.projectPath);
+  const title = asString(root.title ?? root.name ?? root.subtitle) ?? (firstPrompt ? summarizeText(firstPrompt, 56) : fallbackSessionId);
+  const workspacePath = normalizeLocalWorkspacePath(
+    asString(root.workspacePath ?? root.workspaceUri ?? root.cwd ?? root.workspace ?? root.projectPath),
+  );
   const projectName = asString(root.projectName) ?? projectNameFromPath(workspacePath);
   const usage = extractTokenUsageFromRecord(root);
-  const sid = asString(root.sessionId ?? root.session_id ?? root.id) ?? fallbackSessionId;
+  const sid = asString(root.sessionId ?? root.session_id ?? root.composerId ?? root.id) ?? fallbackSessionId;
   const nativeSessionId = asString(root.nativeSessionId ?? root.native_session_id);
   const sessionUuid = asString(root.sessionUuid ?? root.uuid);
   const parentSessionId = asString(root.parentSessionId ?? root.parent_session_id);

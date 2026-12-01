@@ -464,31 +464,37 @@ class ProgressStripWidget extends WidgetType {
 }
 
 const CM_STATUS_TOKEN_RE =
-  /^([ \t]*[-+*][ \t]+)((?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+\[#[ABC]\])?)(?=[ \t]|$)/;
+  /^([ \t]*[-+*][ \t]+)((?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+\[#[ABCabc]\])?)(?=[ \t]|$)/;
 
 const READING_STATUS_TOKEN_RE =
-  /^(\s*)((?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+\[#[ABC]\])?)(?=\s|$)/;
+  /^(\s*)((?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+\[#[ABCabc]\])?)(?=\s|$)/;
+
+function isObsidianListChrome(el: HTMLElement): boolean {
+  return el.classList.contains("list-bullet") || el.classList.contains("list-collapse-indicator");
+}
 
 function findLeadingListTextNode(li: HTMLElement): Text | undefined {
-  for (const child of Array.from(li.childNodes)) {
-    if (child.nodeType === 3) {
-      if ((child.textContent ?? "").trim().length > 0) return child as Text;
-      continue;
-    }
-    if (child.nodeType === 1) {
-      const el = child as HTMLElement;
-      const tag = el.tagName.toUpperCase();
-      if (tag === "UL" || tag === "OL") break;
-      if (tag === "P") {
-        for (const pChild of Array.from(el.childNodes)) {
-          if (pChild.nodeType === 3 && (pChild.textContent ?? "").trim().length > 0) {
-            return pChild as Text;
-          }
+  const scanContainer = (container: Node, allowParagraphDescent: boolean): Text | undefined => {
+    for (const child of Array.from(container.childNodes)) {
+      if (child.nodeType === 3) {
+        if ((child.textContent ?? "").trim().length > 0) return child as Text;
+        continue;
+      }
+      if (child.nodeType === 1) {
+        const el = child as HTMLElement;
+        if (isObsidianListChrome(el)) continue;
+        const tag = el.tagName.toUpperCase();
+        if (allowParagraphDescent && tag === "P") {
+          return scanContainer(el, false);
         }
+        // Stop immediately on any inline/block element (e.g. <strong>, <a>, <code>, <ul>)
+        // so user formatting like `- **TODO** DOING ...` never strips later user text.
+        break;
       }
     }
-  }
-  return undefined;
+    return undefined;
+  };
+  return scanContainer(li, true);
 }
 
 function extractLeadingInlineLineText(li: HTMLElement): string {
@@ -501,11 +507,13 @@ function extractLeadingInlineLineText(li: HTMLElement): string {
       }
       if (child.nodeType === 1) {
         const el = child as HTMLElement;
-        const tag = el.tagName.toUpperCase();
-        if (tag === "UL" || tag === "OL" || tag === "DIV") break;
-        if (el.classList.contains("list-bullet") || el.classList.contains("list-collapse-indicator")) {
+        // Real Obsidian Reading View renders .list-bullet and .list-collapse-indicator as <div>;
+        // skip list chrome BEFORE breaking on block-level <ul>/<ol>/<div>.
+        if (isObsidianListChrome(el)) {
           continue;
         }
+        const tag = el.tagName.toUpperCase();
+        if (tag === "UL" || tag === "OL" || tag === "DIV") break;
         if (tag === "P") {
           collect(el);
           break;
@@ -528,7 +536,7 @@ function stripTagifiedPriorityNodes(leadingTextNode: Text, priority: TaskPriorit
   const nextEl = leadingTextNode.nextSibling;
   if (!nextEl || nextEl.nodeType !== 1) return;
   const tagEl = nextEl as HTMLElement;
-  if (tagEl.tagName.toUpperCase() !== "A" || (tagEl.textContent ?? "").trim() !== `#${priority}`) return;
+  if (tagEl.tagName.toUpperCase() !== "A" || (tagEl.textContent ?? "").trim().toUpperCase() !== `#${priority}`) return;
   const afterTag = tagEl.nextSibling;
   if (!afterTag || afterTag.nodeType !== 3) return;
   const afterTagText = afterTag.textContent ?? "";
@@ -536,6 +544,19 @@ function stripTagifiedPriorityNodes(leadingTextNode: Text, priority: TaskPriorit
   leadingTextNode.textContent = "";
   tagEl.remove();
   afterTag.textContent = afterTagText.slice(1);
+}
+
+function selectionOverlapsRange(state: EditorState, from: number, to: number): boolean {
+  for (const range of state.selection.ranges) {
+    if (range.from <= to && range.to >= from) return true;
+  }
+  return false;
+}
+
+function selectionLineSignature(state: EditorState): string {
+  return state.selection.ranges
+    .map((range) => `${state.doc.lineAt(range.from).number}:${state.doc.lineAt(range.to).number}`)
+    .join(",");
 }
 
 /**
@@ -573,11 +594,12 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       const line = state.doc.line(oneBased);
 
       if (item.status && item.statusTone && item.statusIcon) {
+        const lineTouched = selectionOverlapsRange(state, line.from, line.to);
         const tokenMatch = CM_STATUS_TOKEN_RE.exec(line.text);
         if (tokenMatch?.[1] && tokenMatch[2]) {
-          // Replace the raw `STATUS [#A]` token in-place after `- ` when cursor is not editing this line,
+          // Replace the raw `STATUS [#A]` token in-place after `- ` when no cursor/selection overlaps this line,
           // matching Obsidian Live Preview so raw keywords are never duplicated next to the pill badge.
-          if (activeCursorLine !== item.lineNumber) {
+          if (!lineTouched) {
             const tokenFrom = line.from + tokenMatch[1].length;
             const tokenTo = tokenFrom + tokenMatch[2].length;
             widgets.push({
@@ -588,7 +610,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
               }),
             });
           }
-        } else if (activeCursorLine !== item.lineNumber) {
+        } else if (!lineTouched) {
           widgets.push({
             from: line.from,
             to: line.from,
@@ -649,9 +671,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
         return buildDecorations(tr.state);
       }
       if (tr.selection) {
-        const prevLine = tr.startState.doc.lineAt(tr.startState.selection.main.head).number;
-        const nextLine = tr.state.doc.lineAt(tr.state.selection.main.head).number;
-        if (prevLine !== nextLine) {
+        if (selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
           return buildDecorations(tr.state);
         }
       }
@@ -733,6 +753,10 @@ export function createInlineWidgetsPostProcessor(): MarkdownPostProcessor {
       );
       if (alreadyDecorated) continue;
       const leadingTextNode = findLeadingListTextNode(li);
+      if (!leadingTextNode || !leadingTextNode.parentNode) continue;
+      const currentText = leadingTextNode.textContent ?? "";
+      const match = READING_STATUS_TOKEN_RE.exec(currentText);
+      if (!match) continue;
       const rawLine = extractLeadingInlineLineText(li);
       const parsed = parseV2ListLine(`- ${rawLine}`);
       if (!parsed?.status) continue;
@@ -753,19 +777,11 @@ export function createInlineWidgetsPostProcessor(): MarkdownPostProcessor {
         wrap.append(prio);
       }
 
-      if (leadingTextNode && leadingTextNode.parentNode) {
-        const currentText = leadingTextNode.textContent ?? "";
-        const match = READING_STATUS_TOKEN_RE.exec(currentText);
-        if (match) {
-          leadingTextNode.textContent = currentText.slice(match[0].length);
-        }
-        if (parsed.priority) {
-          stripTagifiedPriorityNodes(leadingTextNode, parsed.priority);
-        }
-        leadingTextNode.parentNode.insertBefore(wrap, leadingTextNode);
-      } else {
-        li.prepend(wrap);
+      leadingTextNode.textContent = currentText.slice(match[0].length);
+      if (parsed.priority) {
+        stripTagifiedPriorityNodes(leadingTextNode, parsed.priority);
       }
+      leadingTextNode.parentNode.insertBefore(wrap, leadingTextNode);
     }
   };
 }

@@ -23,6 +23,7 @@ import { createDesktopHostPort } from "../../../src/agent-deck/host/desktop-brid
 import { MemoryHostPort } from "../../../src/agent-deck/host/memory-host.ts";
 import { AgentDeckRuntime } from "../../../src/agent-deck/runtime/agent-deck-runtime.ts";
 import { deduplicateCollectedSessions } from "../../../src/core/dedup.ts";
+import { extractSessionIntervals } from "../../../src/core/metrics.ts";
 import { DEFAULT_V2_SETTINGS } from "../../../src/runtime/v2-settings.ts";
 
 test("Antigravity CLI collector parses USER_INPUT/PLANNER_RESPONSE transcripts and conversation_summaries.db", async () => {
@@ -399,4 +400,152 @@ test("DeepSeek Harness .zstd v4 sessions and Orca providerHandleChain.handle.nat
   const innerSum = snap.innerTrackSpans.reduce((acc, sp) => acc + (sp.tokens ?? 0), 0);
   assert.equal(innerSum, snap.dayMetrics.totalTokens);
   rt.dispose();
+});
+
+test("P1-1: readZstdText validates file type/size, supports leading-dash paths, and fails closed on overflow", async () => {
+  const desktopHost = createDesktopHostPort();
+  const tmpDir = mkdtempSync(path.join(tmpdir(), "spiral-zstd-p1-"));
+  try {
+    // 1. Directory path fails closed
+    assert.equal(await desktopHost.readZstdText?.(tmpDir), undefined);
+
+    // 2. Leading-dash filename (`-dash.zstd`) decompresses cleanly without CLI flag injection
+    const dashFile = path.join(tmpDir, "-dash.zstd");
+    const sample = '{"type":"session","title":"Dash Safe"}\n';
+    writeFileSync(dashFile, zstdCompressSync(Buffer.from(sample, "utf8")));
+    assert.equal(await desktopHost.readZstdText?.(dashFile), sample);
+
+    // 3. Decompression bomb exceeding maxBytes fails closed (`undefined`)
+    const bigPayload = "A".repeat(4096);
+    const bombFile = path.join(tmpDir, "bomb.zstd");
+    writeFileSync(bombFile, zstdCompressSync(Buffer.from(bigPayload, "utf8")));
+    assert.equal(await desktopHost.readZstdText?.(bombFile, 128), undefined);
+
+    // 4. spawnLocal with abortOnOverflow kills child & reports ok:false + truncated:true
+    const overflow = await desktopHost.spawnLocal(
+      process.execPath,
+      ["-e", "process.stdout.write('X'.repeat(4096))"],
+      { timeoutMs: 5_000, maxOutputBytes: 128, abortOnOverflow: true },
+    );
+    assert.equal(overflow.ok, false);
+    assert.equal(overflow.truncated, true);
+    assert.equal(overflow.errorCode, "output-limit-exceeded");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-3, P1-4, P2-1 & P2-6: idle days stay empty, capped multi-day sessions anchor to recent end, Cursor cursorDiskKV honors lastUpdatedAt, and Orca orders DESC", async () => {
+  const host = new MemoryHostPort({ homedir: "/home/tester", platform: "darwin" });
+  const now = Date.parse("2026-12-01T12:00:00Z");
+
+  // P1-3a: Multi-burst Antigravity session (Nov 27 + Dec 1) must produce ZERO spans on idle day Nov 29
+  const convId = "22222222-3333-4444-5555-666666666666";
+  host.setFile(
+    `/home/tester/.gemini/antigravity-cli/brain/${convId}/.system_generated/logs/transcript.jsonl`,
+    [
+      JSON.stringify({ type: "USER_INPUT", timestamp: "2026-11-27T09:00:00Z", content: "Burst 1" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", timestamp: "2026-11-27T09:10:00Z", content: "Done 1", input_tokens: 1000, output_tokens: 200 }),
+      JSON.stringify({ type: "USER_INPUT", timestamp: "2026-12-01T10:00:00Z", content: "Burst 2" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", timestamp: "2026-12-01T10:15:00Z", content: "Done 2", input_tokens: 1000, output_tokens: 200 }),
+    ].join("\n"),
+    Date.parse("2026-12-01T10:15:00Z"),
+  );
+  const rt = new AgentDeckRuntime({
+    host,
+    getSettings: () => DEFAULT_V2_SETTINGS,
+    now: () => now,
+  });
+  await rt.scanNow();
+  assert.deepEqual(
+    rt.innerTrackSpansForDateKey("2026-11-29"),
+    [],
+    "Idle day between multi-day bursts must NEVER fabricate a 24h fallback span",
+  );
+  assert.ok(rt.innerTrackSpansForDateKey("2026-12-01").length >= 1);
+  rt.dispose();
+
+  // P1-3b: extractSessionIntervals anchors capped activeMinutes at recent end (`lastActiveAt - activeMs`)
+  const cappedIntervals = extractSessionIntervals({
+    sessionId: "hermes-multi",
+    provider: "hermes",
+    title: "Multi-day Hermes",
+    status: "completed",
+    startedAtEpochMs: Date.parse("2026-11-25T08:00:00Z"),
+    lastActiveAtEpochMs: Date.parse("2026-12-01T10:15:00Z"),
+    activeMinutes: 12,
+    usage: { totalTokens: 5000 },
+    rounds: [],
+    toolCalls: [],
+  });
+  assert.equal(cappedIntervals.length, 1);
+  assert.equal(cappedIntervals[0]?.startMs, Date.parse("2026-12-01T10:03:00Z"));
+  assert.equal(cappedIntervals[0]?.endMs, Date.parse("2026-12-01T10:15:00Z"));
+
+  // P1-4: Cursor cursorDiskKV composerData:<id> honors lastUpdatedAt & workspaceUri and never inflates old composers to today
+  const cursorDb = "/home/tester/Library/Application Support/Cursor/User/globalStorage/state.vscdb";
+  host.setFile(cursorDb, "sqlite-placeholder", now); // DB file touched TODAY
+  host.registerSqlite(cursorDb, (sql) =>
+    sql.includes("cursorDiskKV")
+      ? [
+          {
+            key: "composerData:old-comp-99",
+            value: JSON.stringify({
+              composerId: "old-comp-99",
+              subtitle: "Historical Composer",
+              createdAt: Date.parse("2026-11-01T08:00:00Z"),
+              lastUpdatedAt: Date.parse("2026-11-20T15:00:00Z"),
+              workspaceUri: "file:///home/tester/code/legacy-app",
+            }),
+          },
+        ]
+      : [],
+  );
+  const todayCursor = await cursorCollector.scan(host, {
+    nowEpochMs: now,
+    sinceEpochMs: Date.parse("2026-12-01T00:00:00Z"),
+  });
+  assert.equal(todayCursor.sessions.length, 0, "Historical cursorDiskKV composer must NOT leak into today");
+  const fullCursor = await cursorCollector.scan(host, {
+    nowEpochMs: now,
+    sinceEpochMs: Date.parse("2026-11-15T00:00:00Z"),
+  });
+  assert.equal(fullCursor.sessions.length, 1);
+  assert.equal(fullCursor.sessions[0]?.lastActiveAtEpochMs, Date.parse("2026-11-20T15:00:00Z"));
+  assert.equal(fullCursor.sessions[0]?.projectName, "legacy-app");
+  assert.ok((fullCursor.sessions[0]?.activeMinutes ?? 999) <= 15);
+
+  // P2-1: Orca SQLite query orders by rowid DESC LIMIT 300
+  const orcaDb = "/home/tester/Library/Application Support/orca/agent-session-domain.db";
+  const observedOrcaSql: string[] = [];
+  host.setFile(orcaDb, "sqlite-placeholder", now);
+  host.registerSqlite(orcaDb, (sql) => {
+    observedOrcaSql.push(sql);
+    return [];
+  });
+  await orcaCollector.scan(host, { nowEpochMs: now });
+  assert.match(observedOrcaSql[0] ?? "", /ORDER BY rowid DESC LIMIT 300/);
+
+  // P2-6: Grok Bot .blob accepts ISO string timestamps via asEpochMs
+  host.setFile(
+    "/home/tester/Library/Application Support/Grok Bot/sand-client-persistence/iso.blob",
+    JSON.stringify({
+      schemaVersion: 1,
+      value: {
+        rows: [
+          {
+            id: "gb-iso-1",
+            title: "ISO Timestamp Chat",
+            path: "/home/tester/code/iso-app",
+            createdAt: "2026-12-01T09:00:00Z",
+            updatedAt: "2026-12-01T09:14:00Z",
+          },
+        ],
+      },
+    }),
+    now,
+  );
+  const gbIso = await grokBotCollector.scan(host, { nowEpochMs: now });
+  assert.equal(gbIso.sessions.length, 1);
+  assert.equal(gbIso.sessions[0]?.activeMinutes, 14);
 });

@@ -101,9 +101,13 @@ export function extractSessionIntervals(session: CollectedSession): readonly Tim
     const activeMs = session.activeMinutes * 60_000;
     if (session.lastActiveAtEpochMs > session.startedAtEpochMs) {
       const rawSpanMs = session.lastActiveAtEpochMs - session.startedAtEpochMs;
-      // Avoid counting multi-hour idle gaps as active duration when activeMinutes is strictly smaller
-      const endMs = rawSpanMs > activeMs ? session.startedAtEpochMs + activeMs : session.lastActiveAtEpochMs;
-      return [{ startMs: session.startedAtEpochMs, endMs }];
+      // Avoid counting multi-hour idle gaps as active duration when activeMinutes is strictly smaller;
+      // anchor capped intervals at the recent end (`lastActiveAtEpochMs - activeMs`) so today's activity is preserved.
+      const startMs =
+        rawSpanMs > activeMs
+          ? Math.max(session.startedAtEpochMs, session.lastActiveAtEpochMs - activeMs)
+          : session.startedAtEpochMs;
+      return [{ startMs, endMs: session.lastActiveAtEpochMs }];
     }
     return [{ startMs: session.startedAtEpochMs, endMs: session.startedAtEpochMs + activeMs }];
   }

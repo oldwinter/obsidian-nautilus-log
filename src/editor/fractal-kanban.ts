@@ -641,6 +641,49 @@ class FractalKanbanWidget extends WidgetType {
   }
 }
 
+function selectionOverlapsRange(state: EditorState, from: number, to: number): boolean {
+  for (const range of state.selection.ranges) {
+    if (range.from <= to && range.to >= from) return true;
+  }
+  return false;
+}
+
+function selectionLineSignature(state: EditorState): string {
+  return state.selection.ranges
+    .map((range) => `${state.doc.lineAt(range.from).number}:${state.doc.lineAt(range.to).number}`)
+    .join(",");
+}
+
+function computeKanbanChildReplaceRange(
+  state: EditorState,
+  parentNode: JournalTaskNode,
+): Readonly<{ readonly from: number; readonly to: number }> | undefined {
+  let minLine = Number.POSITIVE_INFINITY;
+  let maxLine = -1;
+  for (const child of parentNode.children) {
+    if (child.lineNumber < minLine) minLine = child.lineNumber;
+    if (child.endLineNumber > maxLine) maxLine = child.endLineNumber;
+  }
+  for (const mirror of parentNode.mirrorRefs) {
+    if (mirror.lineNumber < minLine) minLine = mirror.lineNumber;
+    if (mirror.lineNumber > maxLine) maxLine = mirror.lineNumber;
+  }
+  if (!Number.isFinite(minLine) || maxLine < minLine || minLine <= parentNode.lineNumber) {
+    return undefined;
+  }
+  if (minLine + 1 > state.doc.lines || maxLine + 1 > state.doc.lines) {
+    return undefined;
+  }
+  // Never overlap any direct parent round lines so RecordViewsExtension stays strictly disjoint.
+  if (parentNode.rounds.some((round) => round.lineNumber >= minLine && round.lineNumber <= maxLine)) {
+    return undefined;
+  }
+  return Object.freeze({
+    from: state.doc.line(minLine + 1).from,
+    to: state.doc.line(maxLine + 1).to,
+  });
+}
+
 export function createFractalKanbanExtension(deps: FractalKanbanExtensionDependencies): Extension {
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
@@ -650,13 +693,15 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
       state.field(docField, false)
       ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
     const path = journalDoc.path;
-    const parents = extractKanbanParentNodes(journalDoc);
-    const widgets: Array<{ from: number; dec: Decoration }> = [];
+    const parents = [...extractKanbanParentNodes(journalDoc)].sort((a, b) => a.lineNumber - b.lineNumber);
+    const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
+    let coveredUntil = -1;
 
     for (const parentNode of parents) {
       const oneBased = parentNode.lineNumber + 1;
       if (oneBased < 1 || oneBased > state.doc.lines) continue;
       const line = state.doc.line(oneBased);
+      if (line.from <= coveredUntil) continue;
       const key = KanbanBoardStateStore.keyFor(path, parentNode);
       const st = deps.stateStore.get(key);
       const mirrors = deps.getResolvedMirrors?.(parentNode) ?? [];
@@ -664,7 +709,7 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
       const mirrorSig = mirrors
         .map((m) => `${m.resolvedPath}:${m.ref.targetBlockId}:${m.status}:${m.title}:${m.available ? 1 : 0}:${m.priority ?? ""}:${m.provider ?? ""}`)
         .join(",");
-      const sig = `${key}|${locale}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${mirrors.length}|${parentNode.children.map((c) => `${c.status}:${c.title}`).join(",")}|${mirrorSig}`;
+      const sig = `${key}|${locale}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${parentNode.mirrorRefs.length}|${mirrors.length}|${parentNode.children.map((c) => `${c.status}:${c.title}`).join(",")}|${mirrorSig}`;
       const renderOpts: RenderFractalKanbanOptions = {
         path,
         parentNode,
@@ -678,18 +723,35 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
         ...(deps.onOpenWorkbench ? { onOpenWorkbench: deps.onOpenWorkbench } : {}),
         ...(deps.onJumpToCard ? { onJumpToCard: deps.onJumpToCard } : {}),
       };
-      widgets.push({
-        from: line.to,
-        dec: Decoration.widget({
-          widget: new FractalKanbanWidget(renderOpts, sig),
-          side: 3,
-          block: st.expanded,
-        }),
-      });
+
+      const replaceRange = st.expanded ? computeKanbanChildReplaceRange(state, parentNode) : undefined;
+      if (st.expanded && replaceRange && !selectionOverlapsRange(state, replaceRange.from, replaceRange.to)) {
+        // Transform child outline lines in-place into the 4-column board with zero raw-line duplication;
+        // moving the cursor or selection into those lines automatically restores the raw Markdown lines.
+        widgets.push({
+          from: replaceRange.from,
+          to: replaceRange.to,
+          dec: Decoration.replace({
+            widget: new FractalKanbanWidget(renderOpts, sig),
+            block: true,
+          }),
+        });
+        coveredUntil = Math.max(coveredUntil, replaceRange.to);
+      } else {
+        widgets.push({
+          from: line.to,
+          to: line.to,
+          dec: Decoration.widget({
+            widget: new FractalKanbanWidget(renderOpts, sig),
+            side: 3,
+            block: st.expanded,
+          }),
+        });
+      }
     }
 
-    widgets.sort((a, b) => a.from - b.from);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
+    widgets.sort((a, b) => a.from - b.from || a.to - b.to);
+    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
   };
 
   const decorationField = StateField.define<DecorationSet>({
@@ -705,7 +767,11 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
             || effect.is(refreshJournalWidgetsEffect)
             || effect.is(setJournalPathEffect),
         );
-      return shouldRefresh ? buildDecorations(tr.state) : decorations;
+      if (shouldRefresh) return buildDecorations(tr.state);
+      if (tr.selection && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
+        return buildDecorations(tr.state);
+      }
+      return decorations;
     },
     provide: (field) => EditorView.decorations.from(field),
   });

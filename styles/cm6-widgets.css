@@ -228,6 +228,15 @@ body.theme-dark .spiral-day-cm-status-badge[data-tone="cancelled"],
   font-size: 12px;
 }
 
+.spiral-day-records[data-toolbar-only="true"] {
+  padding: 4px 8px;
+  margin-bottom: 4px;
+}
+
+.spiral-day-records[data-toolbar-only="true"] .spiral-day-records__toolbar {
+  margin-bottom: 0;
+}
+
 .spiral-day-records__toolbar {
   display: flex;
   flex-wrap: wrap;

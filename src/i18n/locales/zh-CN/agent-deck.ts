@@ -2,7 +2,7 @@ import type { AgentDeckCatalog } from "../en/agent-deck";
 
 export const zhCNAgentDeck = Object.freeze({
   "view.title": "Agent Deck",
-  "search.placeholder": "搜会话：标题、项目、第一步…",
+  "search.placeholder": "搜会话…",
   "action.refresh": "立即扫描会话",
   "action.workbench": "打开工作台",
   "action.dashboard": "打开看板",

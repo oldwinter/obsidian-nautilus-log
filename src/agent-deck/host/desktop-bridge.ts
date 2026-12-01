@@ -174,8 +174,13 @@ export function createDesktopHostPort(): LocalHostPort {
       targetPath: string,
       maxBytes = DEFAULT_ZSTD_MAX_OUTPUT_BYTES,
     ): Promise<string | undefined> {
+      const safeMaxBytes =
+        typeof maxBytes === "number" && Number.isFinite(maxBytes)
+          ? Math.max(1, Math.min(32 * 1024 * 1024, Math.floor(maxBytes)))
+          : DEFAULT_ZSTD_MAX_OUTPUT_BYTES;
       try {
-        const compressed = await fsp.readFile(targetPath);
+        const info = await fsp.stat(targetPath);
+        if (!info.isFile() || info.size > safeMaxBytes) return undefined;
         let zlibMod: ZlibModuleLike | undefined;
         try {
           zlibMod = (await import("node:zlib")) as unknown as ZlibModuleLike;
@@ -183,14 +188,17 @@ export function createDesktopHostPort(): LocalHostPort {
           zlibMod = undefined;
         }
         if (typeof zlibMod?.zstdDecompressSync === "function") {
-          const out = zlibMod.zstdDecompressSync(compressed, { maxOutputLength: maxBytes });
+          const compressed = await fsp.readFile(targetPath);
+          if (compressed.length > safeMaxBytes) return undefined;
+          const out = zlibMod.zstdDecompressSync(compressed, { maxOutputLength: safeMaxBytes });
           return out.toString("utf8");
         }
-        const cli = await port.spawnLocal("zstd", ["-dc", targetPath], {
+        const cli = await port.spawnLocal("zstd", ["-dc", "--", targetPath], {
           timeoutMs: 5_000,
-          maxOutputBytes: maxBytes,
+          maxOutputBytes: safeMaxBytes,
+          abortOnOverflow: true,
         });
-        return cli.ok ? cli.stdout : undefined;
+        return cli.ok && !cli.truncated ? cli.stdout : undefined;
       } catch {
         return undefined;
       }
@@ -355,7 +363,7 @@ export function createDesktopHostPort(): LocalHostPort {
       const cli = await port.spawnLocal(
         "sqlite3",
         ["-readonly", "-json", dbPath, finalSql],
-        { timeoutMs: 5_000 },
+        { timeoutMs: 5_000, maxOutputBytes: 8 * 1024 * 1024 },
       );
       if (!cli.ok) {
         if (cli.errorCode === "ENOENT") {
@@ -416,6 +424,7 @@ export function createDesktopHostPort(): LocalHostPort {
         let settled = false;
         let timedOut = false;
         let aborted = false;
+        let truncated = false;
         let stdoutBytes = 0;
         let stderrBytes = 0;
         const stdoutChunks: Buffer[] = [];
@@ -499,6 +508,7 @@ export function createDesktopHostPort(): LocalHostPort {
               stderr: Buffer.concat(stderrChunks).toString("utf8"),
               timedOut,
               ...(aborted ? { aborted: true } : {}),
+              ...(truncated ? { truncated: true } : {}),
               ...(errorCode !== undefined ? { errorCode } : {}),
             }),
           );
@@ -513,6 +523,14 @@ export function createDesktopHostPort(): LocalHostPort {
         }, timeoutMs);
 
         child.stdout?.on("data", (chunk: Buffer) => {
+          if (stdoutBytes + chunk.length > maxOutputBytes) {
+            truncated = true;
+            if (options.abortOnOverflow) {
+              terminateChild();
+              finish(null, "output-limit-exceeded");
+              return;
+            }
+          }
           if (stdoutBytes >= maxOutputBytes) return;
           const remaining = maxOutputBytes - stdoutBytes;
           const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
@@ -521,6 +539,9 @@ export function createDesktopHostPort(): LocalHostPort {
         });
 
         child.stderr?.on("data", (chunk: Buffer) => {
+          if (stderrBytes + chunk.length > maxOutputBytes) {
+            truncated = true;
+          }
           if (stderrBytes >= maxOutputBytes) return;
           const remaining = maxOutputBytes - stderrBytes;
           const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;

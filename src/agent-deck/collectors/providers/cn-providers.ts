@@ -6,6 +6,7 @@ import type {
   CollectorScanResult,
   ProviderCatalogEntry,
 } from "../collector-types";
+import { readSqliteRowsSafe } from "../sqlite-reader";
 import {
   asEpochMs,
   asRecord,
@@ -390,10 +391,10 @@ export const orcaCollector: AgentCollector = Object.freeze({
 
     for (const dbPath of dbPaths) {
       scannedFiles += 1;
-      const res = await host.querySqliteReadOnly(
-        dbPath,
-        "SELECT session_id, record_json FROM agent_session_records LIMIT 300",
-      );
+      const res = await readSqliteRowsSafe(host, dbPath, [
+        { sql: "SELECT session_id, record_json FROM agent_session_records ORDER BY rowid DESC LIMIT 300" },
+        { sql: "SELECT session_id, record_json FROM agent_session_records LIMIT 300" },
+      ]);
       if (!res.ok) continue;
       for (const row of res.rows) {
         const rawJson = asString(row.record_json);

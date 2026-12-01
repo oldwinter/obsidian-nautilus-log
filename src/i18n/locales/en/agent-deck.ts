@@ -2,7 +2,7 @@ import type { MessageFunction } from "../../types";
 
 export const enAgentDeck = Object.freeze({
   "view.title": "Agent Deck",
-  "search.placeholder": "Search sessions: title, project, first step…",
+  "search.placeholder": "Search sessions…",
   "action.refresh": "Refresh sessions",
   "action.workbench": "Open Workbench",
   "action.dashboard": "Open Dashboard",

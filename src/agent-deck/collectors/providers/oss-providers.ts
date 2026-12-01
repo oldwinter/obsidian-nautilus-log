@@ -7,6 +7,7 @@ import type {
   ProviderCatalogEntry,
 } from "../collector-types";
 import {
+  asEpochMs,
   asRecord,
   asString,
   buildSessionFromJsonDocument,
@@ -63,7 +64,7 @@ export const OSS_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.free
 
 const OPENCODE_SQLITE_QUERIES = Object.freeze([
   Object.freeze({
-    sql: "SELECT id AS session_id, parent_id AS parent_session_id, title, directory AS cwd, model, tokens_input AS input_tokens, tokens_output AS output_tokens, tokens_cache_read AS cache_read_tokens, tokens_cache_write AS cache_write_tokens, time_created AS started_at, time_updated AS updated_at, CASE WHEN time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle) THEN 'running' ELSE 'completed' END AS status FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 300",
+    sql: "SELECT id AS session_id, parent_id AS parent_session_id, title, directory AS cwd, model, tokens_input AS input_tokens, tokens_output AS output_tokens, tokens_cache_read AS cache_read_tokens, tokens_cache_write AS cache_write_tokens, CASE WHEN (time_updated - time_created) > 14400000 THEN time_updated - 900000 ELSE time_created END AS started_at, time_updated AS updated_at, CASE WHEN time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle) THEN 'running' ELSE 'completed' END AS status FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 300",
   }),
   ...DEFAULT_SQLITE_SESSION_QUERIES,
 ]);
@@ -85,7 +86,7 @@ export const opencodeCollector: AgentCollector = createSqliteSessionCollector({
 
 const HERMES_SQLITE_QUERIES = Object.freeze([
   Object.freeze({
-    sql: "SELECT id AS session_id, COALESCE(NULLIF(title, ''), NULLIF(display_name, ''), id) AS title, model, parent_session_id, started_at, COALESCE(last_activity_at, ended_at, started_at) AS updated_at, CASE WHEN (COALESCE(last_activity_at, ended_at, started_at) - started_at) > 14400 THEN MAX(1, MIN(60, COALESCE(message_count, 2) * 2)) ELSE NULL END AS active_minutes, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, COALESCE(NULLIF(cwd, ''), git_repo_root) AS cwd, CASE WHEN ended_at IS NULL AND end_reason IS NULL THEN 'running' ELSE 'completed' END AS status FROM sessions WHERE COALESCE(hidden, 0) = 0 ORDER BY COALESCE(last_activity_at, ended_at, started_at) DESC LIMIT 300",
+    sql: "SELECT id AS session_id, COALESCE(NULLIF(title, ''), NULLIF(display_name, ''), id) AS title, model, parent_session_id, CASE WHEN (COALESCE(last_activity_at, ended_at, started_at) - started_at) > 14400 THEN COALESCE(last_activity_at, ended_at, started_at) - (MAX(1, MIN(60, COALESCE(message_count, 2) * 2)) * 60) ELSE started_at END AS started_at, COALESCE(last_activity_at, ended_at, started_at) AS updated_at, CASE WHEN (COALESCE(last_activity_at, ended_at, started_at) - started_at) > 14400 THEN MAX(1, MIN(60, COALESCE(message_count, 2) * 2)) ELSE NULL END AS active_minutes, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, COALESCE(NULLIF(cwd, ''), git_repo_root) AS cwd, CASE WHEN ended_at IS NULL AND end_reason IS NULL THEN 'running' ELSE 'completed' END AS status FROM sessions WHERE COALESCE(hidden, 0) = 0 ORDER BY COALESCE(last_activity_at, ended_at, started_at) DESC LIMIT 300",
   }),
   ...DEFAULT_SQLITE_SESSION_QUERIES,
 ]);
@@ -190,8 +191,8 @@ export const grokBotCollector: AgentCollector = Object.freeze({
           if (!id) continue;
           const title = asString(row.title) ?? asString(row.name);
           const workspacePath = normalizeLocalWorkspacePath(asString(row.path));
-          const createdMs = typeof row.createdAt === "number" ? row.createdAt : stat.mtimeMs;
-          const updatedMs = typeof row.updatedAt === "number" ? row.updatedAt : createdMs;
+          const createdMs = asEpochMs(row.createdAt) ?? stat.mtimeMs;
+          const updatedMs = asEpochMs(row.updatedAt) ?? createdMs;
           const safeStartedMs = updatedMs - createdMs > 4 * 3_600_000
             ? Math.max(createdMs, updatedMs - 10 * 60_000)
             : createdMs;

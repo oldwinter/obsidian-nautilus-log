@@ -356,7 +356,7 @@ export class AgentDeckRuntime {
         const endMs = Math.min(dayEndEpochMs, iv.endMs);
         if (endMs > startMs) clippedIntervals.push({ startMs, endMs });
       }
-      if (clippedIntervals.length === 0) {
+      if (rawIntervals.length === 0) {
         const clippedStart = Math.max(dayStartEpochMs, session.startedAtEpochMs);
         const clippedEnd = Math.min(
           dayEndEpochMs,
@@ -364,6 +364,7 @@ export class AgentDeckRuntime {
         );
         if (clippedEnd > clippedStart) clippedIntervals.push({ startMs: clippedStart, endMs: clippedEnd });
       }
+      if (clippedIntervals.length === 0) continue;
 
       const sessionTotalTokens = session.usage.totalTokens;
       const status =
