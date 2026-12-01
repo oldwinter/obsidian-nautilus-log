@@ -1,0 +1,493 @@
+import { indentationWidth, parseSessionLinkChild, parseV2ListLine } from "../../core/grammar-v2";
+import { rewriteLineStatus } from "../../core/task-state";
+import { detectLineEnding } from "../../core/text-lines";
+import type {
+  AgentProviderId,
+  CustomAcpProviderEntry,
+  DispatchDestination,
+  EffortLevel,
+  PermissionMode,
+} from "../../core/v2-types";
+import {
+  locateAnchoredLine,
+  type BlockAnchor,
+  type BlockWriteQueue,
+  type JournalTextPort,
+} from "../../workspace/block-write-queue";
+import type { LocalHostPort } from "../host/host-port";
+import { buildSshInvocation, posixShellQuote } from "../host/ssh-command";
+
+export interface GuardrailEvaluation {
+  readonly allowed: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * Pre-dispatch safety check hook (Wave 4 Security Allowlist Guardrails plug directly in here).
+ */
+export interface GuardrailCheckPort {
+  evaluateDispatch(request: Readonly<{
+    readonly provider: AgentProviderId;
+    readonly command: string;
+    readonly args: readonly string[];
+    readonly cwd?: string;
+    readonly permissionMode: PermissionMode;
+    readonly prompt: string;
+  }>): GuardrailEvaluation | Promise<GuardrailEvaluation>;
+}
+
+export interface DispatchInvocationSpec {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd?: string;
+}
+
+export interface DispatchRequest {
+  readonly provider: AgentProviderId;
+  readonly model?: string;
+  readonly effort?: EffortLevel;
+  readonly permissionMode: PermissionMode;
+  readonly destination: DispatchDestination;
+  readonly prompt: string;
+  readonly draftPath?: string;
+  /** When true (e.g. user edited the prompt inside DispatchModal), prefer `request.prompt` over disk read. */
+  readonly preferRequestPrompt?: boolean;
+  readonly cwd?: string;
+  readonly title: string;
+  readonly sourcePath?: string;
+  readonly sourceAnchor?: BlockAnchor;
+  readonly customAcp?: CustomAcpProviderEntry;
+}
+
+export type BackgroundJobState = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export interface DispatchJobRecord {
+  readonly jobId: string;
+  readonly sessionId: string;
+  readonly provider: AgentProviderId;
+  readonly title: string;
+  readonly destination: DispatchDestination;
+  readonly permissionMode: PermissionMode;
+  readonly cwd?: string;
+  readonly state: BackgroundJobState;
+  readonly startedAtEpochMs: number;
+  readonly endedAtEpochMs?: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly errorReason?: string;
+  readonly sourcePath?: string;
+  readonly blockId?: string;
+}
+
+export type DispatchOutcome =
+  | Readonly<{ readonly ok: true; readonly job: DispatchJobRecord }>
+  | Readonly<{ readonly ok: false; readonly code: "guardrail-blocked" | "host-unavailable" | "spawn-failed"; readonly reason: string }>;
+
+/**
+ * Pure CLI command builder for all supported local & remote SSH ACP agents.
+ * Always produces argv arrays for `shell: false` execution — zero shell interpolation.
+ */
+export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvocationSpec {
+  const { provider, model, effort, permissionMode, prompt, cwd, customAcp } = request;
+
+  if (provider.startsWith("acp:") && customAcp?.command) {
+    const baseArgs = [...(customAcp.args ?? []), "--mode", permissionMode];
+    if (model) baseArgs.push("--model", model);
+    if (effort) baseArgs.push("--effort", effort);
+    baseArgs.push("--prompt", prompt);
+    if (customAcp.sshHost) {
+      const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, baseArgs);
+      return Object.freeze({
+        command: sshInv.command,
+        args: sshInv.args,
+        ...(cwd ? { cwd } : {}),
+      });
+    }
+    return Object.freeze({
+      command: customAcp.command,
+      args: Object.freeze(baseArgs),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+
+  if (provider === "claude") {
+    const args: string[] = ["-p", prompt, "--output-format", "stream-json"];
+    if (model) args.push("--model", model);
+    if (permissionMode === "plan") args.push("--permission-mode", "plan");
+    else if (permissionMode === "accept-edits") args.push("--permission-mode", "acceptEdits");
+    else if (permissionMode === "auto") args.push("--permission-mode", "bypassPermissions");
+    return Object.freeze({ command: "claude", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  if (provider === "codex") {
+    const args: string[] = ["exec", "--json"];
+    if (model) args.push("-m", model);
+    if (permissionMode === "plan") args.push("--sandbox", "read-only");
+    else if (permissionMode === "auto") args.push("--full-auto");
+    else if (permissionMode === "accept-edits") args.push("--sandbox", "workspace-write");
+    args.push(prompt);
+    return Object.freeze({ command: "codex", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  if (provider === "antigravity") {
+    const args: string[] = ["run", "--mode", permissionMode];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
+    args.push(prompt);
+    return Object.freeze({ command: "agy", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  if (provider === "gemini-cli") {
+    const args: string[] = ["-p", prompt];
+    if (model) args.push("-m", model);
+    return Object.freeze({ command: "gemini", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  if (provider === "deepseek-harness") {
+    const args: string[] = ["run", "--prompt", prompt];
+    if (model) args.push("--model", model);
+    return Object.freeze({ command: "dsh", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  // Generic local CLI fallback by normalized provider ID
+  const cmd = provider.startsWith("acp:") ? provider.slice(4) : provider;
+  const args: string[] = ["--mode", permissionMode];
+  if (model) args.push("--model", model);
+  args.push(prompt);
+  return Object.freeze({ command: cmd, args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+}
+
+async function markSourceTaskDelegated(
+  queue: BlockWriteQueue,
+  port: JournalTextPort,
+  sourcePath: string,
+  anchor: BlockAnchor,
+  provider: AgentProviderId,
+  title: string,
+  sessionId: string,
+): Promise<string | undefined> {
+  const outcome = await queue.mutate<string | undefined>(port, sourcePath, (current) => {
+    const located = locateAnchoredLine(current, anchor);
+    if (!located.ok) return located;
+    const eol = detectLineEnding(current);
+    const lines = current.split(/\r?\n/);
+    const line = lines[located.lineNumber]!;
+    const parsed = parseV2ListLine(line);
+    if (!parsed) return Object.freeze({ ok: false, code: "invalid-target" });
+
+    let nextLine = rewriteLineStatus(line, "DELEGATED");
+    let blockId = parsed.blockId;
+    if (!blockId) {
+      blockId = `ad-${sessionId.slice(-8)}`;
+      nextLine = `${nextLine.trimEnd()} ^${blockId}`;
+    }
+    lines[located.lineNumber] = nextLine;
+
+    const parentWs = /^([ \t]*)/.exec(line)![1]!;
+    const childIndent = `${parentWs}  `;
+    const linkLine = `${childIndent}- 🔗 [${provider}: ${title}](agent-deck://session/${provider}/${sessionId})`;
+
+    // Insert link line beneath task if not already present
+    let hasLink = false;
+    let insertAt = located.lineNumber + 1;
+    for (let i = located.lineNumber + 1; i < lines.length; i += 1) {
+      const candidate = lines[i]!;
+      if (candidate.trim() === "") break;
+      if (indentationWidth(/^([ \t]*)/.exec(candidate)![1]!) <= parsed.indent) break;
+      if (parseSessionLinkChild(candidate, i)?.sessionId === sessionId) {
+        hasLink = true;
+        break;
+      }
+      insertAt = i + 1;
+    }
+    if (!hasLink) lines.splice(insertAt, 0, linkLine);
+
+    return Object.freeze({
+      ok: true,
+      changed: true,
+      markdown: lines.join(eol),
+      meta: blockId,
+    });
+  });
+
+  return outcome.ok ? outcome.meta : undefined;
+}
+
+export interface AcpDispatcherDependencies {
+  readonly host: LocalHostPort;
+  readonly queue: BlockWriteQueue;
+  readonly textPort: JournalTextPort;
+  readonly guardrails?: GuardrailCheckPort;
+  readonly getTimeoutMs?: () => number;
+  readonly now?: () => number;
+}
+
+const DEFAULT_DISPATCH_TIMEOUT_MS = 900_000;
+
+/**
+ * Builds a shell-injection-safe terminal launch invocation for `destination: "terminal"`.
+ * Returns `undefined` when the current platform has no safe native terminal wrapper.
+ */
+export function buildTerminalLaunchSpec(
+  platform: LocalHostPort["platform"],
+  invocation: DispatchInvocationSpec,
+): DispatchInvocationSpec | undefined {
+  if (platform === "darwin") {
+    const cdPrefix = invocation.cwd ? `cd ${posixShellQuote(invocation.cwd)} && ` : "";
+    const commandString = `${cdPrefix}${[invocation.command, ...invocation.args].map(posixShellQuote).join(" ")}`;
+    return Object.freeze({
+      command: "osascript",
+      args: Object.freeze([
+        "-e",
+        "on run argv",
+        "-e",
+        'tell application "Terminal" to do script (item 1 of argv)',
+        "-e",
+        "end run",
+        "--",
+        commandString,
+      ]),
+      ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+    });
+  }
+  if (platform === "linux") {
+    return Object.freeze({
+      command: "x-terminal-emulator",
+      args: Object.freeze(["-e", invocation.command, ...invocation.args]),
+      ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+    });
+  }
+  return undefined;
+}
+
+/**
+ * Manages safe local/SSH Agent dispatch, pre-dispatch guardrails, atomic journal delegation
+ * (`TODO -> DELEGATED` + `🔗` link), cancellable child processes (`AbortController`),
+ * configurable dispatch timeouts, and background job tracking with cancel & retry.
+ */
+export class AcpDispatcher {
+  readonly #deps: AcpDispatcherDependencies;
+  readonly #jobs = new Map<string, DispatchJobRecord>();
+  readonly #requests = new Map<string, DispatchRequest>();
+  readonly #controllers = new Map<string, AbortController>();
+  readonly #cancelled = new Set<string>();
+  readonly #listeners = new Set<(jobs: readonly DispatchJobRecord[]) => void>();
+  #seq = 0;
+
+  constructor(deps: AcpDispatcherDependencies) {
+    this.#deps = deps;
+  }
+
+  get jobs(): readonly DispatchJobRecord[] {
+    return Object.freeze([...this.#jobs.values()].sort((a, b) => b.startedAtEpochMs - a.startedAtEpochMs));
+  }
+
+  subscribe(listener: (jobs: readonly DispatchJobRecord[]) => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  dispose(): void {
+    for (const [jobId, controller] of [...this.#controllers.entries()]) {
+      this.#cancelled.add(jobId);
+      controller.abort();
+    }
+    this.#controllers.clear();
+    this.#listeners.clear();
+  }
+
+  async dispatch(request: DispatchRequest): Promise<DispatchOutcome> {
+    if (!this.#deps.host.isDesktop) {
+      return Object.freeze({
+        ok: false,
+        code: "host-unavailable",
+        reason: "Local CLI dispatch requires Obsidian Desktop.",
+      });
+    }
+
+    // If a draftPath exists and user did not override in-modal, honor "发送时以草稿文件为准"
+    let effectivePrompt = request.prompt;
+    if (request.draftPath && !request.preferRequestPrompt) {
+      const liveDraft = await this.#deps.textPort.read(request.draftPath);
+      if (liveDraft && liveDraft.trim().length > 0) effectivePrompt = liveDraft;
+    }
+
+    const effectiveReq: DispatchRequest = Object.freeze({ ...request, prompt: effectivePrompt });
+    let invocation: DispatchInvocationSpec;
+    try {
+      invocation = buildAgentCliInvocation(effectiveReq);
+    } catch (error) {
+      return Object.freeze({
+        ok: false,
+        code: "guardrail-blocked",
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    if (this.#deps.guardrails) {
+      const check = await this.#deps.guardrails.evaluateDispatch({
+        provider: effectiveReq.provider,
+        command: invocation.command,
+        args: invocation.args,
+        ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+        permissionMode: effectiveReq.permissionMode,
+        prompt: effectivePrompt,
+      });
+      if (!check.allowed) {
+        return Object.freeze({
+          ok: false,
+          code: "guardrail-blocked",
+          reason: check.reason ?? "Blocked by security allowlist guardrail.",
+        });
+      }
+    }
+
+    const nowMs = this.#deps.now ? this.#deps.now() : Date.now();
+    this.#seq += 1;
+    const jobId = `job-${nowMs}-${this.#seq}`;
+    const sessionId = `disp-${nowMs.toString(36)}-${this.#seq}`;
+
+    let boundBlockId: string | undefined;
+    if (effectiveReq.sourcePath && effectiveReq.sourceAnchor) {
+      boundBlockId = await markSourceTaskDelegated(
+        this.#deps.queue,
+        this.#deps.textPort,
+        effectiveReq.sourcePath,
+        effectiveReq.sourceAnchor,
+        effectiveReq.provider,
+        effectiveReq.title,
+        sessionId,
+      );
+    }
+
+    const runningJob: DispatchJobRecord = Object.freeze({
+      jobId,
+      sessionId,
+      provider: effectiveReq.provider,
+      title: effectiveReq.title,
+      destination: effectiveReq.destination,
+      permissionMode: effectiveReq.permissionMode,
+      ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+      state: "running",
+      startedAtEpochMs: nowMs,
+      ...(effectiveReq.sourcePath ? { sourcePath: effectiveReq.sourcePath } : {}),
+      ...(boundBlockId ? { blockId: boundBlockId } : {}),
+    });
+    this.#jobs.set(jobId, runningJob);
+    this.#requests.set(jobId, effectiveReq);
+    this.#emit();
+
+    const controller = new AbortController();
+    this.#controllers.set(jobId, controller);
+
+    if (effectiveReq.destination === "desktop-handoff" && invocation.cwd) {
+      await this.#deps.host.openExternalPath(invocation.cwd);
+    }
+
+    const timeoutMs = Math.max(
+      5_000,
+      this.#deps.getTimeoutMs ? this.#deps.getTimeoutMs() : DEFAULT_DISPATCH_TIMEOUT_MS,
+    );
+
+    let spawnResult;
+    try {
+      if (effectiveReq.destination === "terminal") {
+        const termSpec = buildTerminalLaunchSpec(this.#deps.host.platform, invocation);
+        if (termSpec) {
+          const termRes = await this.#deps.host.spawnLocal(termSpec.command, termSpec.args, {
+            ...(termSpec.cwd ? { cwd: termSpec.cwd } : {}),
+            timeoutMs,
+            signal: controller.signal,
+          });
+          // If platform terminal wrapper is absent (`ENOENT`), fall back cleanly to direct execution
+          spawnResult =
+            !termRes.ok && termRes.errorCode === "ENOENT"
+              ? await this.#deps.host.spawnLocal(invocation.command, invocation.args, {
+                  ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+                  timeoutMs,
+                  signal: controller.signal,
+                })
+              : termRes;
+        } else {
+          spawnResult = await this.#deps.host.spawnLocal(invocation.command, invocation.args, {
+            ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+            timeoutMs,
+            signal: controller.signal,
+          });
+        }
+      } else {
+        spawnResult = await this.#deps.host.spawnLocal(invocation.command, invocation.args, {
+          ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+          timeoutMs,
+          signal: controller.signal,
+        });
+      }
+    } finally {
+      this.#controllers.delete(jobId);
+    }
+
+    const endedAtEpochMs = this.#deps.now ? this.#deps.now() : Date.now();
+    const wasCancelled = this.#cancelled.has(jobId) || spawnResult.aborted === true;
+    const finalJob: DispatchJobRecord = Object.freeze({
+      ...runningJob,
+      state: wasCancelled ? "cancelled" : spawnResult.ok ? "completed" : "failed",
+      endedAtEpochMs,
+      stdout: spawnResult.stdout,
+      stderr: spawnResult.stderr,
+      ...(!spawnResult.ok && !wasCancelled
+        ? { errorReason: spawnResult.stderr || spawnResult.errorCode || `exit ${String(spawnResult.exitCode)}` }
+        : {}),
+    });
+    this.#jobs.set(jobId, finalJob);
+    this.#emit();
+
+    if (!spawnResult.ok && !wasCancelled) {
+      return Object.freeze({
+        ok: false,
+        code: "spawn-failed",
+        reason: finalJob.errorReason ?? "CLI invocation failed",
+      });
+    }
+    return Object.freeze({ ok: true, job: finalJob });
+  }
+
+  cancel(jobId: string): boolean {
+    const existing = this.#jobs.get(jobId);
+    if (!existing || existing.state === "completed" || existing.state === "cancelled") return false;
+    this.#cancelled.add(jobId);
+    const controller = this.#controllers.get(jobId);
+    if (controller) {
+      controller.abort();
+      this.#controllers.delete(jobId);
+    }
+    this.#jobs.set(
+      jobId,
+      Object.freeze({
+        ...existing,
+        state: "cancelled",
+        endedAtEpochMs: this.#deps.now ? this.#deps.now() : Date.now(),
+      }),
+    );
+    this.#emit();
+    return true;
+  }
+
+  async retry(jobId: string): Promise<DispatchOutcome> {
+    const prior = this.#requests.get(jobId);
+    if (!prior) {
+      return Object.freeze({
+        ok: false,
+        code: "spawn-failed",
+        reason: `Unknown dispatch job: ${jobId}`,
+      });
+    }
+    return this.dispatch(prior);
+  }
+
+  #emit(): void {
+    const snapshot = this.jobs;
+    for (const listener of [...this.#listeners]) listener(snapshot);
+  }
+}

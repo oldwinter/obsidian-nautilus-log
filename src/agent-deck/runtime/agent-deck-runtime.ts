@@ -1,0 +1,480 @@
+import { deduplicateCollectedSessions, type DeduplicatedSession } from "../../core/dedup";
+import {
+  computeAgentDeckDayMetrics,
+  type AgentDeckDayMetrics,
+} from "../../core/metrics";
+import {
+  mapToExtendedDayMinute,
+  resolveDayCutoffConfig,
+  resolveEffectiveLogicalDate,
+} from "../../core/spiral-v2";
+import type {
+  AgentProviderId,
+  InnerTrackSpan,
+  V2Settings,
+} from "../../core/v2-types";
+import {
+  createCollectorRegistry,
+  detectInstalledProviders,
+  resolveCollectorScanWindows,
+  type InstalledProviderStatus,
+} from "../collectors/builtin-registry";
+import { IncrementalJsonlCursorStore } from "../collectors/jsonl-cursor";
+import type { LocalHostPort } from "../host/host-port";
+
+export interface DailyHistorySummary {
+  readonly dateKey: string;
+  readonly dayStartEpochMs: number;
+  readonly activeMinutes: number;
+  readonly sessionCount: number;
+  readonly totalTokens: number | null;
+}
+
+export interface AgentDeckRuntimeSnapshot {
+  readonly scanning: boolean;
+  readonly lastScanEpochMs: number | null;
+  readonly deduplicatedCount: number;
+  readonly installedProviders: readonly InstalledProviderStatus[];
+  readonly allSessions: readonly DeduplicatedSession[];
+  readonly todaySessions: readonly DeduplicatedSession[];
+  readonly dayMetrics: AgentDeckDayMetrics;
+  readonly innerTrackSpans: readonly InnerTrackSpan[];
+  readonly sevenDayHistory: readonly DailyHistorySummary[];
+  readonly warnings: readonly string[];
+}
+
+export interface AgentDeckRuntimeDependencies {
+  readonly host: LocalHostPort;
+  readonly getSettings: () => V2Settings;
+  readonly now?: () => number;
+  readonly dayStartEpochMs?: (epochMs: number) => number;
+  readonly formatDateKey?: (dayStartEpochMs: number) => string;
+  readonly minutesOfDay?: (epochMs: number) => number;
+}
+
+function defaultDayStart(epochMs: number, cutoffHour = 0): number {
+  const d = new Date(epochMs);
+  const safeCutoff = Math.max(0, Math.min(12, Math.floor(cutoffHour)));
+  const logical = safeCutoff > 0
+    ? resolveEffectiveLogicalDate(
+        { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() },
+        d.getHours(),
+        safeCutoff,
+      )
+    : { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
+  return new Date(logical.year, logical.month - 1, logical.day, safeCutoff, 0, 0, 0).getTime();
+}
+
+function shiftLocalDayStart(dayStartEpochMs: number, deltaDays: number): number {
+  const d = new Date(dayStartEpochMs);
+  return new Date(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate() + deltaDays,
+    d.getHours(),
+    d.getMinutes(),
+    0,
+    0,
+  ).getTime();
+}
+
+function defaultFormatDateKey(dayStartEpochMs: number): string {
+  const d = new Date(dayStartEpochMs);
+  return `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function defaultMinutesOfDay(epochMs: number): number {
+  const d = new Date(epochMs);
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+function parseDateKeyWindow(
+  dateKey: string,
+  cutoffHour: number,
+): Readonly<{ readonly startMs: number; readonly endMs: number }> | undefined {
+  const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(dateKey.trim());
+  if (!match) return undefined;
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const safeCutoff = Math.max(0, Math.min(12, Math.floor(cutoffHour)));
+  const startMs = new Date(year, month - 1, day, safeCutoff, 0, 0, 0).getTime();
+  const endMs = new Date(year, month - 1, day + 1, safeCutoff, 0, 0, 0).getTime();
+  return Object.freeze({ startMs, endMs });
+}
+
+function sessionMatchesQuery(session: DeduplicatedSession, lowerQuery: string): boolean {
+  if (!lowerQuery) return true;
+  if (session.title.toLowerCase().includes(lowerQuery)) return true;
+  if (session.provider.toLowerCase().includes(lowerQuery)) return true;
+  if (session.projectName?.toLowerCase().includes(lowerQuery)) return true;
+  if (session.workspacePath?.toLowerCase().includes(lowerQuery)) return true;
+  if (session.model?.toLowerCase().includes(lowerQuery)) return true;
+  if (session.firstPrompt?.toLowerCase().includes(lowerQuery)) return true;
+  return session.rounds.some(
+    (round) =>
+      round.taskSummary.toLowerCase().includes(lowerQuery)
+      || round.conclusion.toLowerCase().includes(lowerQuery)
+      || round.userPrompt.toLowerCase().includes(lowerQuery)
+      || (round.assistantReply?.toLowerCase().includes(lowerQuery) ?? false),
+  );
+}
+
+/**
+ * Lazy, zero-leak background Agent Deck orchestrator.
+ * - Performs ZERO disk/SQLite/process I/O in its constructor (preserving 10x onload zero-IO invariant).
+ * - Scans installed 19+ local collectors + custom ACP incrementally using byte cursors.
+ * - Respects `dayCutoffHour` / `schedulePreset`, uses DST-safe local day arithmetic,
+ *   and averages 7 FULL prior days for the 7-day delta baseline.
+ */
+export class AgentDeckRuntime {
+  readonly #deps: AgentDeckRuntimeDependencies;
+  readonly #cursorStore = new IncrementalJsonlCursorStore();
+  readonly #listeners = new Set<(snapshot: AgentDeckRuntimeSnapshot) => void>();
+  #snapshot: AgentDeckRuntimeSnapshot;
+  #initialTimer: ReturnType<typeof setTimeout> | undefined;
+  #pollTimer: ReturnType<typeof setInterval> | undefined;
+  #scanInFlight: Promise<AgentDeckRuntimeSnapshot> | undefined;
+  #disposed = false;
+
+  constructor(deps: AgentDeckRuntimeDependencies) {
+    this.#deps = deps;
+    const now = this.#now();
+    const todayStart = this.#dayStart(now);
+    const todayEnd = this.#nextDayStart(todayStart);
+    this.#snapshot = Object.freeze({
+      scanning: false,
+      lastScanEpochMs: null,
+      deduplicatedCount: 0,
+      installedProviders: Object.freeze([]),
+      allSessions: Object.freeze([]),
+      todaySessions: Object.freeze([]),
+      dayMetrics: computeAgentDeckDayMetrics([], {
+        dayStartEpochMs: todayStart,
+        dayEndEpochMs: todayEnd,
+      }),
+      innerTrackSpans: Object.freeze([]),
+      sevenDayHistory: this.#buildHistoryDays([], todayStart, 7),
+      warnings: Object.freeze([]),
+    });
+  }
+
+  get snapshot(): AgentDeckRuntimeSnapshot {
+    return this.#snapshot;
+  }
+
+  subscribe(listener: (snapshot: AgentDeckRuntimeSnapshot) => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  /**
+   * Schedules a lazy deferred scan (and optional periodic refresh) outside `onload()`.
+   * Every timer is guaranteed to be cleared by `stopPolling()` / `dispose()`.
+   */
+  scheduleLazyStart(initialDelayMs = 1_500, pollIntervalMs = 30_000): void {
+    if (this.#disposed || !this.#deps.host.isDesktop) return;
+    if (this.#initialTimer !== undefined || this.#pollTimer !== undefined) return;
+    this.#initialTimer = setTimeout(() => {
+      this.#initialTimer = undefined;
+      if (this.#disposed) return;
+      void this.scanNow().catch(() => undefined);
+      if (pollIntervalMs > 0 && !this.#disposed) {
+        this.#pollTimer = setInterval(() => {
+          if (this.#disposed) {
+            this.#clearTimers();
+            return;
+          }
+          void this.scanNow().catch(() => undefined);
+        }, pollIntervalMs);
+      }
+    }, initialDelayMs);
+  }
+
+  stopPolling(): void {
+    this.#clearTimers();
+  }
+
+  async scanNow(): Promise<AgentDeckRuntimeSnapshot> {
+    if (this.#disposed) return this.#snapshot;
+    if (this.#scanInFlight) return this.#scanInFlight;
+    this.#scanInFlight = this.#executeScan().finally(() => {
+      this.#scanInFlight = undefined;
+    });
+    return this.#scanInFlight;
+  }
+
+  searchSessions(
+    query: string,
+    windowDays: 7 | 30 | 120 = 7,
+  ): readonly DeduplicatedSession[] {
+    const lower = query.trim().toLowerCase();
+    const cutoff = this.#shiftDay(this.#dayStart(this.#now()), -(windowDays - 1));
+    return Object.freeze(
+      this.#snapshot.allSessions.filter(
+        (session) =>
+          session.lastActiveAtEpochMs >= cutoff && sessionMatchesQuery(session, lower),
+      ),
+    );
+  }
+
+  sessionsForDateKey(dateKey: string): readonly DeduplicatedSession[] {
+    const entry = this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
+    const window = entry
+      ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
+      : parseDateKeyWindow(dateKey, this.#cutoffHour());
+    if (!window) return Object.freeze([]);
+    return Object.freeze(
+      this.#snapshot.allSessions.filter(
+        (s) => s.lastActiveAtEpochMs >= window.startMs && s.startedAtEpochMs < window.endMs,
+      ),
+    );
+  }
+
+  innerTrackSpansForDateKey(dateKey: string): readonly InnerTrackSpan[] {
+    const entry = this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
+    const window = entry
+      ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
+      : parseDateKeyWindow(dateKey, this.#cutoffHour());
+    if (!window) return Object.freeze([]);
+    return this.#toInnerTrackSpans(this.sessionsForDateKey(dateKey), window.startMs, window.endMs);
+  }
+
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#clearTimers();
+    this.#listeners.clear();
+    this.#cursorStore.clear();
+  }
+
+  #clearTimers(): void {
+    if (this.#initialTimer !== undefined) {
+      clearTimeout(this.#initialTimer);
+      this.#initialTimer = undefined;
+    }
+    if (this.#pollTimer !== undefined) {
+      clearInterval(this.#pollTimer);
+      this.#pollTimer = undefined;
+    }
+  }
+
+  #now(): number {
+    return this.#deps.now ? this.#deps.now() : Date.now();
+  }
+
+  #cutoffHour(): number {
+    const settings = this.#deps.getSettings();
+    const cfg = resolveDayCutoffConfig(settings.schedulePreset, {
+      startHour: settings.customStartHour,
+      endHour: settings.customEndHour,
+      cutoffHour: settings.dayCutoffHour,
+    });
+    return cfg.cutoffHour;
+  }
+
+  #dayStart(epochMs: number): number {
+    if (this.#deps.dayStartEpochMs) return this.#deps.dayStartEpochMs(epochMs);
+    return defaultDayStart(epochMs, this.#cutoffHour());
+  }
+
+  #shiftDay(dayStartEpochMs: number, deltaDays: number): number {
+    if (this.#deps.dayStartEpochMs) return dayStartEpochMs + deltaDays * 86_400_000;
+    return shiftLocalDayStart(dayStartEpochMs, deltaDays);
+  }
+
+  #nextDayStart(dayStartEpochMs: number): number {
+    return this.#shiftDay(dayStartEpochMs, 1);
+  }
+
+  #dateKey(dayStartEpochMs: number): string {
+    return this.#deps.formatDateKey
+      ? this.#deps.formatDateKey(dayStartEpochMs)
+      : defaultFormatDateKey(dayStartEpochMs);
+  }
+
+  #minutesOfDay(epochMs: number): number {
+    return this.#deps.minutesOfDay
+      ? this.#deps.minutesOfDay(epochMs)
+      : defaultMinutesOfDay(epochMs);
+  }
+
+  #emit(): void {
+    if (this.#disposed) return;
+    for (const listener of [...this.#listeners]) listener(this.#snapshot);
+  }
+
+  #buildHistoryDays(
+    sessions: readonly DeduplicatedSession[],
+    todayStartEpochMs: number,
+    count: number,
+  ): readonly DailyHistorySummary[] {
+    const days: DailyHistorySummary[] = [];
+    for (let offset = count - 1; offset >= 0; offset -= 1) {
+      const dayStart = this.#shiftDay(todayStartEpochMs, -offset);
+      const dayEnd = this.#nextDayStart(dayStart);
+      const metrics = computeAgentDeckDayMetrics(sessions, {
+        dayStartEpochMs: dayStart,
+        dayEndEpochMs: dayEnd,
+      });
+      days.push(
+        Object.freeze({
+          dateKey: this.#dateKey(dayStart),
+          dayStartEpochMs: dayStart,
+          activeMinutes: metrics.dedupActiveMinutes,
+          sessionCount: metrics.sessionCount,
+          totalTokens: metrics.totalTokens,
+        }),
+      );
+    }
+    return Object.freeze(days);
+  }
+
+  #toInnerTrackSpans(
+    sessions: readonly DeduplicatedSession[],
+    dayStartEpochMs: number,
+    dayEndEpochMs = this.#nextDayStart(dayStartEpochMs),
+  ): readonly InnerTrackSpan[] {
+    const settings = this.#deps.getSettings();
+    const cutoffConfig = resolveDayCutoffConfig(settings.schedulePreset, {
+      startHour: settings.customStartHour,
+      endHour: settings.customEndHour,
+      cutoffHour: settings.dayCutoffHour,
+    });
+    const maxDayMinute = Math.max(1440, cutoffConfig.endHour * 60);
+
+    const spans: InnerTrackSpan[] = [];
+    for (const session of sessions) {
+      const clippedStart = Math.max(dayStartEpochMs, session.startedAtEpochMs);
+      const clippedEnd = Math.min(dayEndEpochMs, Math.max(clippedStart + 60_000, session.lastActiveAtEpochMs));
+      const rawStartMin = this.#minutesOfDay(clippedStart);
+      const rawEndMin = this.#minutesOfDay(clippedEnd);
+      const startMinutes =
+        cutoffConfig.endHour > 24
+          ? mapToExtendedDayMinute(rawStartMin, cutoffConfig)
+          : rawStartMin;
+      let endMinutes =
+        clippedEnd >= dayEndEpochMs
+          ? maxDayMinute
+          : cutoffConfig.endHour > 24
+            ? mapToExtendedDayMinute(rawEndMin, cutoffConfig)
+            : rawEndMin;
+      if (endMinutes <= startMinutes) {
+        endMinutes = Math.min(maxDayMinute, startMinutes + Math.max(1, session.activeMinutes));
+      }
+      if (endMinutes <= startMinutes) continue;
+
+      spans.push(
+        Object.freeze({
+          id: `deck-${session.provider}-${session.sessionId}`,
+          sessionId: session.sessionId,
+          provider: session.provider,
+          title: session.title,
+          startMinutes,
+          endMinutes,
+          status:
+            session.status === "waiting-reply"
+              ? "NEEDOK?"
+              : session.status === "completed"
+                ? "DONE"
+                : session.status === "error"
+                  ? "PAUSED"
+                  : "DOING",
+          ...(session.usage.totalTokens !== undefined ? { tokens: session.usage.totalTokens } : {}),
+          ...(session.boundBlockId ? { blockId: session.boundBlockId } : {}),
+          ...(session.boundNotePath ? { sourcePath: session.boundNotePath } : {}),
+        }),
+      );
+    }
+    return Object.freeze(spans);
+  }
+
+  async #executeScan(): Promise<AgentDeckRuntimeSnapshot> {
+    const settings = this.#deps.getSettings();
+    const nowEpochMs = this.#now();
+    const todayStartEpochMs = this.#dayStart(nowEpochMs);
+    const todayEndEpochMs = this.#nextDayStart(todayStartEpochMs);
+    this.#snapshot = Object.freeze({ ...this.#snapshot, scanning: true });
+    this.#emit();
+
+    const collectors = createCollectorRegistry(settings.customAcpProviders);
+    const installedProviders = await detectInstalledProviders(
+      this.#deps.host,
+      settings.customAcpProviders,
+      settings.primaryAgents,
+    );
+    const installedIds = new Set<AgentProviderId>(
+      installedProviders.filter((p) => p.installed).map((p) => p.catalog.id),
+    );
+    // Scan at least 8 calendar days so the 7-day delta averages 7 FULL prior days!
+    const effectiveHistoryWindow = Math.max(8, settings.historyWindowDays);
+    const windows = resolveCollectorScanWindows(
+      collectors.filter((c) => installedIds.has(c.catalog.id)),
+      settings.primaryAgents,
+      todayStartEpochMs,
+      effectiveHistoryWindow,
+    );
+
+    const results = await Promise.all(
+      windows.map((win) =>
+        win.collector
+          .scan(this.#deps.host, {
+            nowEpochMs,
+            sinceEpochMs: win.sinceEpochMs,
+            cursorStore: this.#cursorStore,
+          })
+          .catch((error) =>
+            Object.freeze({
+              provider: win.collector.catalog.id,
+              installed: true,
+              sessions: Object.freeze([]),
+              scannedFiles: 0,
+              durationMs: 0,
+              warning: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+      ),
+    );
+
+    if (this.#disposed) return this.#snapshot;
+
+    const rawSessions = results.flatMap((r) => [...r.sessions]);
+    const warnings = results
+      .map((r) => r.warning)
+      .filter((w): w is string => typeof w === "string" && w.length > 0);
+
+    const dedup = deduplicateCollectedSessions(rawSessions);
+    // Compute 8 calendar days: prior 7 FULL days (`slice(0, 7)`) for 7-day baseline, latest 7 days (`slice(1)`) for UI pills
+    const eightDayHistory = this.#buildHistoryDays(dedup.sessions, todayStartEpochMs, 8);
+    const previousSevenFullDays = eightDayHistory.slice(0, 7).map((d) => d.activeMinutes);
+    const sevenDayHistory = Object.freeze(eightDayHistory.slice(1));
+    const dayMetrics = computeAgentDeckDayMetrics(dedup.sessions, {
+      dayStartEpochMs: todayStartEpochMs,
+      dayEndEpochMs: todayEndEpochMs,
+      previousSevenDayDailyMinutes: previousSevenFullDays,
+    });
+    const todaySessions = Object.freeze(
+      dedup.sessions.filter(
+        (s) => s.lastActiveAtEpochMs >= todayStartEpochMs && s.startedAtEpochMs < todayEndEpochMs,
+      ),
+    );
+    const innerTrackSpans = this.#toInnerTrackSpans(todaySessions, todayStartEpochMs, todayEndEpochMs);
+
+    this.#snapshot = Object.freeze({
+      scanning: false,
+      lastScanEpochMs: nowEpochMs,
+      deduplicatedCount: dedup.deduplicatedCount,
+      installedProviders,
+      allSessions: dedup.sessions,
+      todaySessions,
+      dayMetrics,
+      innerTrackSpans,
+      sevenDayHistory,
+      warnings: Object.freeze(warnings),
+    });
+    this.#emit();
+    return this.#snapshot;
+  }
+}

@@ -1,5 +1,7 @@
 export const PLANNER_PLAYBACK_DURATION_MILLISECONDS = 6_000;
 
+export type PlannerPlaybackSpeed = 1 | 2;
+
 export interface PlannerPlaybackBounds {
   readonly endMinutes: number;
   readonly startMinutes: number;
@@ -22,6 +24,7 @@ export interface PlannerAnimationScheduler {
 export interface PlannerPlaybackOptions {
   readonly scheduler?: PlannerAnimationScheduler;
   readonly reducedMotion?: boolean;
+  readonly speed?: PlannerPlaybackSpeed;
   readonly onFinish?: (reason: PlannerPlaybackFinishReason) => void;
   readonly onFrame: (frame: PlannerPlaybackFrame) => void;
   readonly onStart?: () => void;
@@ -29,8 +32,14 @@ export interface PlannerPlaybackOptions {
 
 export interface PlannerPlaybackController {
   readonly running: boolean;
+  readonly paused: boolean;
+  readonly speed: PlannerPlaybackSpeed;
   readonly reducedMotion: boolean;
   start(bounds: PlannerPlaybackBounds): boolean;
+  pause(): boolean;
+  resume(): boolean;
+  setSpeed(speed: PlannerPlaybackSpeed): void;
+  seekProgress(progress: number): boolean;
   cancel(reason?: PlannerPlaybackFinishReason): boolean;
   setReducedMotion(reducedMotion: boolean): void;
   setVisible(visible: boolean): void;
@@ -47,8 +56,9 @@ function browserScheduler(): PlannerAnimationScheduler {
 
 function validateBounds(bounds: PlannerPlaybackBounds): PlannerPlaybackBounds {
   if (!Number.isFinite(bounds.startMinutes) || !Number.isFinite(bounds.endMinutes)
-    || bounds.startMinutes < 0 || bounds.endMinutes > 24 * 60
-    || bounds.endMinutes <= bounds.startMinutes) {
+    || bounds.startMinutes < 0 || bounds.endMinutes > 28 * 60
+    || bounds.endMinutes <= bounds.startMinutes
+    || bounds.endMinutes - bounds.startMinutes > 24 * 60) {
     throw new RangeError("Planner playback requires valid same-day bounds");
   }
   return Object.freeze({ ...bounds });
@@ -57,15 +67,18 @@ function validateBounds(bounds: PlannerPlaybackBounds): PlannerPlaybackBounds {
 export function createPlannerPlayback(options: PlannerPlaybackOptions): PlannerPlaybackController {
   const scheduler = options.scheduler ?? browserScheduler();
   let reducedMotion = options.reducedMotion ?? false;
+  let speed: PlannerPlaybackSpeed = options.speed === 2 ? 2 : 1;
   let visible = true;
   let destroyed = false;
-  let startedAt: number | null = null;
+  let paused = false;
+  let anchorTime: number | null = null;
+  let accumulatedElapsed = 0;
   let bounds: PlannerPlaybackBounds | null = null;
   let frameHandle: number | null = null;
   let runSequence = 0;
   let activeRun = 0;
 
-  const running = (): boolean => startedAt !== null;
+  const running = (): boolean => bounds !== null && activeRun !== 0;
   const clearFrame = (): void => {
     if (frameHandle === null) return;
     const handle = frameHandle;
@@ -88,7 +101,9 @@ export function createPlannerPlayback(options: PlannerPlaybackOptions): PlannerP
     if (!running()) return false;
     const handle = frameHandle;
     frameHandle = null;
-    startedAt = null;
+    anchorTime = null;
+    accumulatedElapsed = 0;
+    paused = false;
     bounds = null;
     activeRun = 0;
     if (handle !== null) scheduler.cancelFrame(handle);
@@ -97,45 +112,54 @@ export function createPlannerPlayback(options: PlannerPlaybackOptions): PlannerP
   };
   const isActiveRun = (
     run: number,
-    activeStartedAt: number,
     activeBounds: PlannerPlaybackBounds,
-  ): boolean => !destroyed && visible && activeRun === run
-    && startedAt === activeStartedAt && bounds === activeBounds;
-  const tick = (run: number): void => {
-    frameHandle = null;
-    if (destroyed || !visible || activeRun !== run || startedAt === null || bounds === null) return;
-    const activeStartedAt = startedAt;
-    const activeBounds = bounds;
-    const currentTime = scheduler.now();
-    if (!isActiveRun(run, activeStartedAt, activeBounds)) return;
-    const elapsed = Math.max(0, currentTime - activeStartedAt);
-    const progress = Math.min(1, elapsed / PLANNER_PLAYBACK_DURATION_MILLISECONDS);
-    options.onFrame(frameFor(activeBounds, progress, elapsed));
-    if (!isActiveRun(run, activeStartedAt, activeBounds)) return;
-    if (progress >= 1) {
-      finish("completed");
-      return;
-    }
+  ): boolean => !destroyed && visible && activeRun === run && bounds === activeBounds;
+  const scheduleNextFrame = (run: number, activeBounds: PlannerPlaybackBounds): void => {
     const handle = scheduler.requestFrame(() => tick(run));
-    if (!isActiveRun(run, activeStartedAt, activeBounds)) {
+    if (!isActiveRun(run, activeBounds) || paused) {
       scheduler.cancelFrame(handle);
       return;
     }
     frameHandle = handle;
   };
+  const tick = (run: number): void => {
+    frameHandle = null;
+    if (destroyed || !visible || paused || activeRun !== run || anchorTime === null || bounds === null) return;
+    const activeBounds = bounds;
+    const previousAnchor = anchorTime;
+    const currentTime = scheduler.now();
+    if (!isActiveRun(run, activeBounds) || paused) return;
+    const delta = Math.max(0, currentTime - previousAnchor);
+    accumulatedElapsed += delta * speed;
+    anchorTime = currentTime;
+    const elapsed = accumulatedElapsed;
+    const progress = Math.min(1, elapsed / PLANNER_PLAYBACK_DURATION_MILLISECONDS);
+    options.onFrame(frameFor(activeBounds, progress, elapsed));
+    if (!isActiveRun(run, activeBounds) || paused) return;
+    if (progress >= 1) {
+      finish("completed");
+      return;
+    }
+    scheduleNextFrame(run, activeBounds);
+  };
   const finishReducedMotion = (
     run: number,
-    activeStartedAt: number,
     activeBounds: PlannerPlaybackBounds,
   ): void => {
     options.onFrame(frameFor(activeBounds, 1, 0));
-    if (!isActiveRun(run, activeStartedAt, activeBounds)) return;
+    if (!isActiveRun(run, activeBounds)) return;
     finish("completed");
   };
 
   return Object.freeze({
     get running() {
       return running();
+    },
+    get paused() {
+      return paused;
+    },
+    get speed() {
+      return speed;
     },
     get reducedMotion() {
       return reducedMotion;
@@ -147,24 +171,76 @@ export function createPlannerPlayback(options: PlannerPlaybackOptions): PlannerP
       activeRun = runSequence;
       const run = activeRun;
       bounds = activeBounds;
-      startedAt = 0;
+      paused = false;
+      accumulatedElapsed = 0;
+      anchorTime = 0;
       const startTime = scheduler.now();
-      if (!isActiveRun(run, 0, activeBounds)) return true;
-      startedAt = startTime;
-      const activeStartedAt = startedAt;
+      if (!isActiveRun(run, activeBounds)) return true;
+      anchorTime = startTime;
       options.onStart?.();
-      if (!isActiveRun(run, activeStartedAt, activeBounds)) return true;
+      if (!isActiveRun(run, activeBounds)) return true;
       options.onFrame(frameFor(activeBounds, 0, 0));
-      if (!isActiveRun(run, activeStartedAt, activeBounds)) return true;
+      if (!isActiveRun(run, activeBounds)) return true;
       if (reducedMotion) {
-        finishReducedMotion(run, activeStartedAt, activeBounds);
+        finishReducedMotion(run, activeBounds);
+      } else if (!paused) {
+        scheduleNextFrame(run, activeBounds);
+      }
+      return true;
+    },
+    pause() {
+      if (destroyed || !running() || paused || bounds === null || anchorTime === null) return false;
+      const run = activeRun;
+      const activeBounds = bounds;
+      const currentTime = scheduler.now();
+      if (!isActiveRun(run, activeBounds)) return false;
+      accumulatedElapsed += Math.max(0, currentTime - anchorTime) * speed;
+      anchorTime = currentTime;
+      paused = true;
+      clearFrame();
+      return true;
+    },
+    resume() {
+      if (destroyed || !visible || !running() || !paused || bounds === null) return false;
+      const run = activeRun;
+      const activeBounds = bounds;
+      const currentTime = scheduler.now();
+      if (!isActiveRun(run, activeBounds)) return false;
+      paused = false;
+      anchorTime = currentTime;
+      if (reducedMotion) {
+        finishReducedMotion(run, activeBounds);
       } else {
-        const handle = scheduler.requestFrame(() => tick(run));
-        if (!isActiveRun(run, activeStartedAt, activeBounds)) {
-          scheduler.cancelFrame(handle);
-          return true;
-        }
-        frameHandle = handle;
+        scheduleNextFrame(run, activeBounds);
+      }
+      return true;
+    },
+    setSpeed(nextSpeed: PlannerPlaybackSpeed) {
+      const normalized: PlannerPlaybackSpeed = nextSpeed === 2 ? 2 : 1;
+      if (destroyed || normalized === speed) return;
+      if (running() && !paused && bounds !== null && anchorTime !== null) {
+        const run = activeRun;
+        const activeBounds = bounds;
+        const currentTime = scheduler.now();
+        if (!isActiveRun(run, activeBounds)) return;
+        accumulatedElapsed += Math.max(0, currentTime - anchorTime) * speed;
+        anchorTime = currentTime;
+      }
+      speed = normalized;
+    },
+    seekProgress(targetProgress: number) {
+      if (destroyed || !running() || bounds === null || !Number.isFinite(targetProgress)) return false;
+      const run = activeRun;
+      const activeBounds = bounds;
+      const clamped = Math.max(0, Math.min(1, targetProgress));
+      const currentTime = scheduler.now();
+      if (!isActiveRun(run, activeBounds)) return false;
+      accumulatedElapsed = clamped * PLANNER_PLAYBACK_DURATION_MILLISECONDS;
+      anchorTime = currentTime;
+      options.onFrame(frameFor(activeBounds, clamped, accumulatedElapsed));
+      if (!isActiveRun(run, activeBounds)) return true;
+      if (!paused && clamped >= 1) {
+        finish("completed");
       }
       return true;
     },
@@ -174,8 +250,8 @@ export function createPlannerPlayback(options: PlannerPlaybackOptions): PlannerP
     setReducedMotion(next: boolean) {
       if (destroyed || next === reducedMotion) return;
       reducedMotion = next;
-      if (reducedMotion && startedAt !== null && bounds !== null) {
-        finishReducedMotion(activeRun, startedAt, bounds);
+      if (reducedMotion && running() && bounds !== null) {
+        finishReducedMotion(activeRun, bounds);
       }
     },
     setVisible(next: boolean) {

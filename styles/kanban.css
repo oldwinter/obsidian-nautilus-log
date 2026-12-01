@@ -1,0 +1,598 @@
+/* Spiral Day v2 — In-Place Fractal Kanban, Dispatch Modal, Workbench Modal & Reply Inbox */
+
+.spiral-day-kanban {
+  margin: 4px 0 8px 0;
+}
+
+.spiral-day-kanban__toggle-pill {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.spiral-day-kanban__board {
+  margin-top: 6px;
+  padding: 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-secondary);
+  overflow-x: auto;
+}
+
+.spiral-day-kanban__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.spiral-day-kanban__progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.spiral-day-kanban__progress-track {
+  width: 96px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.spiral-day-kanban__progress-fill {
+  height: 100%;
+  background: var(--interactive-accent);
+}
+
+.spiral-day-kanban__progress-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.spiral-day-kanban__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.spiral-day-kanban__ctrl-btn {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.spiral-day-kanban__ctrl-btn[data-active="true"] {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.spiral-day-kanban__columns {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.spiral-day-kanban__column {
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  min-height: 72px;
+}
+
+.spiral-day-kanban__column-header {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.spiral-day-kanban__column-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spiral-day-kanban__card {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  cursor: grab;
+  font-size: 12px;
+}
+
+.spiral-day-kanban[data-zoom="compact"] .spiral-day-kanban__card {
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.spiral-day-kanban[data-zoom="large"] .spiral-day-kanban__card {
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.spiral-day-kanban__card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.spiral-day-kanban__batch-badge,
+.spiral-day-kanban__agent-chip,
+.spiral-day-kanban__mirror-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.spiral-day-kanban__batch-badge {
+  background: rgba(29, 78, 216, 0.14);
+  color: #1d4ed8;
+}
+
+.spiral-day-kanban__agent-chip {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.spiral-day-kanban__mirror-badge {
+  background: rgba(109, 40, 217, 0.14);
+  color: #6d28d9;
+}
+
+body.theme-dark .spiral-day-kanban__batch-badge,
+.theme-dark .spiral-day-kanban__batch-badge {
+  background: rgba(59, 130, 246, 0.24);
+  color: #93c5fd;
+}
+
+body.theme-dark .spiral-day-kanban__mirror-badge,
+.theme-dark .spiral-day-kanban__mirror-badge {
+  background: rgba(168, 85, 247, 0.26);
+  color: #e9d5ff;
+}
+
+.spiral-day-kanban__card-title {
+  font-weight: 600;
+  color: var(--text-normal);
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.spiral-day-kanban__card-title:hover {
+  text-decoration: underline;
+}
+
+.spiral-day-kanban__card-conclusion {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.spiral-day-kanban__quick-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.spiral-day-kanban__quick-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+}
+
+.spiral-day-kanban__quick-select {
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+}
+
+.spiral-day-kanban__quick-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--interactive-accent);
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+/* Dispatch & Workbench Modals */
+.spiral-day-dispatch-modal,
+.spiral-day-workbench-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.spiral-day-dispatch-modal__title,
+.spiral-day-workbench-modal__title {
+  margin: 0 0 2px;
+  font-size: 1.15em;
+  font-weight: 700;
+  color: var(--text-normal);
+}
+
+.spiral-day-dispatch-modal__label,
+.spiral-day-workbench-modal__section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.spiral-day-dispatch-modal__input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+}
+
+.spiral-day-dispatch-modal__folder-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.spiral-day-dispatch-modal__chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.spiral-day-dispatch-modal__chip:hover {
+  background: var(--background-modifier-hover);
+}
+
+.spiral-day-dispatch-modal__source {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spiral-day-dispatch-modal__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spiral-day-workbench-modal__meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+
+.spiral-day-workbench-modal__presets,
+.spiral-day-workbench-modal__goal,
+.spiral-day-workbench-modal__mode-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spiral-day-workbench-modal__mode-seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spiral-day-workbench-modal__mode-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.spiral-day-workbench-modal__mode-btn[data-active="true"] {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.spiral-day-dispatch-modal__group,
+.spiral-day-workbench-modal__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.spiral-day-dispatch-modal__segmented,
+.spiral-day-workbench-modal__preset-row,
+.spiral-day-workbench-modal__split-actions,
+.spiral-day-workbench-modal__toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spiral-day-dispatch-modal__seg-btn,
+.spiral-day-workbench-modal__preset-pill,
+.spiral-day-workbench-modal__toggle-btn,
+.spiral-day-dispatch-modal__btn,
+.spiral-day-workbench-modal__btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.spiral-day-dispatch-modal__seg-btn[data-active="true"],
+.spiral-day-workbench-modal__preset-pill[data-active="true"],
+.spiral-day-dispatch-modal__btn--primary,
+.spiral-day-workbench-modal__btn--primary {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.spiral-day-dispatch-modal__banner,
+.spiral-day-workbench-modal__warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border-inline-start: 3px solid var(--interactive-accent);
+  font-size: 12px;
+}
+
+.spiral-day-dispatch-modal__banner--privacy,
+.spiral-day-workbench-modal__warning {
+  border-inline-start-color: #d97706;
+}
+
+.spiral-day-dispatch-modal__textarea,
+.spiral-day-workbench-modal__textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 110px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  resize: vertical;
+}
+
+.spiral-day-dispatch-modal__footer,
+.spiral-day-workbench-modal__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.spiral-day-workbench-modal__roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spiral-day-workbench-modal__role-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: 11px;
+}
+
+.spiral-day-workbench-modal__role-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.spiral-day-workbench-modal__role-select,
+.spiral-day-workbench-modal__agent-select {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 11px;
+}
+
+.spiral-day-workbench-modal__model-input {
+  width: 112px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 11px;
+}
+
+.spiral-day-workbench-modal__subtasks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spiral-day-workbench-modal__subtask-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.spiral-day-workbench-modal__subtask-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12px;
+}
+
+.spiral-day-workbench-modal__remove-btn {
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--spiral-day-v2-needok, #b91c1c);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.spiral-day-workbench-modal__remove-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+/* Sidebar Reply Inbox */
+.spiral-day-reply-inbox {
+  margin: 6px 0;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.spiral-day-reply-inbox__header {
+  margin-bottom: 6px;
+}
+
+.spiral-day-reply-inbox__title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-normal);
+}
+
+.spiral-day-reply-inbox__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.spiral-day-reply-inbox__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.spiral-day-reply-inbox__card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.spiral-day-reply-inbox__provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spiral-day-reply-inbox__question {
+  margin: 0;
+  font-size: 12px;
+}
+
+.spiral-day-reply-inbox__input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 54px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font: inherit;
+  font-size: 12px;
+  resize: vertical;
+}
+
+.spiral-day-reply-inbox__quick-pills,
+.spiral-day-reply-inbox__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.spiral-day-reply-inbox__quick-pill,
+.spiral-day-reply-inbox__btn,
+.spiral-day-reply-inbox__jump-btn {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.spiral-day-reply-inbox__btn--primary {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.spiral-day-deck__agent-card[data-drop-hover="true"] {
+  outline: 2px dashed var(--interactive-accent);
+  outline-offset: 2px;
+}

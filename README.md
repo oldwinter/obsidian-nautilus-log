@@ -121,6 +121,43 @@ surface is empty, stale, blocked, or unavailable.
   Clock In or Clock Out. Use the Planner or the Plan tab for progress and
   completion actions.
 
+## Multi-Agent Journal Workflow (v2)
+
+Spiral Day includes an optional local-only **Multi-Agent Journal Workflow (v2)**
+that turns Markdown Daily Notes into a control plane for local AI coding agents
+while preserving all v1 Planner and Execution contracts:
+
+- **Spiral V2 & Pomodoro Rail:** works directly on pure v2 Daily Notes (10-state
+  task syntax, `[#A]`/`[#B]`/`[#C]` priorities, schedule presets, late-night
+  `dayCutoffHour`) with 5-color semantic outer arcs, an outer Pomodoro rail,
+  concentric inner AI collaboration tracks, and isolated per-day history.
+- **Agent Deck & Passive Auto-Log:** passively collects local sessions across
+  19+ desktop/CLI agents (Claude Code, Codex, Cursor, Gemini CLI, OpenCode,
+  Antigravity, Orca, Trae, and custom ACP providers) with zero network requests,
+  deduplicated interval-union duration, and atomic `BlockWriteQueue` logging.
+- **In-Editor Dispatch, Fractal Kanban & 4-View Records:** inline status/priority
+  badges, draggable `➤` dispatch handles, right-click delegation menu, prompt
+  draft materialization with hard `#private` exclusion and secret redaction,
+  in-place Fractal Kanban with bidirectional `![[Note#^block-id]]` mirror cards,
+  and 4-view (`Outline / Table / Cards / Timeline`) round logs with 5-format
+  export.
+- **Multi-Agent Squad Workbench:** staged parallel waves (`Batch 1/2/3`),
+  per-role agent/model/permission-mode selection, file-overlap conflict
+  staggering, quota failover, and Steward synthesis.
+- **Dreaming 2.0, Collaboration Dashboard & Security Guardrails:** distills
+  reviewable memory notes indexed by `记忆.base`, provides a multi-range review
+  dashboard (heatmap, 24h rhythm, agent/model/project drill-down), and enforces
+  live pre-dispatch ACP guardrails backed by offline security replay audits.
+- **External CLI/MCP & macOS Menu Bar Companion:**
+  - Read-only vault context CLI & stdio MCP server:
+    [scripts/context-layer-query.mjs](scripts/context-layer-query.mjs) (standalone
+    Node 20+ script with zero external dependencies; Obsidian plugin releases
+    only package `manifest.json`, `main.js`, and `styles.css`).
+  - macOS Menu Bar bridge & companion:
+    [companion/macos/README.md](companion/macos/README.md).
+  - Architecture & PRD specifications:
+    [docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md](docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md).
+
 ## Data and safety
 
 The planner projects only the Primary Plan in the configured Daily Note. A

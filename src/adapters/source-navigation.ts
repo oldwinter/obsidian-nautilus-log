@@ -109,6 +109,31 @@ export class ObsidianSourceNavigator {
     return Object.freeze({ kind: "opened", path, line: 0, location: "main" });
   }
 
+  async openLine(
+    path: string,
+    line: number,
+    location: "main" | "sidebar" = "main",
+  ): Promise<SourceNavigationResult> {
+    if (this.#disposed) return this.#cancelled();
+    const file = markdownFile(this.#dependencies.app, path);
+    if (!file) return this.#unavailable("source-file-missing");
+    const leaf = await openLeaf(this.#dependencies.app, file, location, () => !this.#disposed);
+    if (this.#disposed) return this.#cancelled();
+    if (!leaf) return this.#unavailable("workspace-unavailable");
+    let openedLine = Number.isFinite(line) ? Math.max(0, Math.floor(line)) : 0;
+    if (leaf.view instanceof MarkdownView) {
+      openedLine = Math.min(openedLine, Math.max(0, leaf.view.editor.lineCount() - 1));
+      leaf.view.editor.setCursor({ line: openedLine, ch: 0 });
+      leaf.view.editor.scrollIntoView(
+        { from: { line: openedLine, ch: 0 }, to: { line: openedLine, ch: 0 } },
+        true,
+      );
+      leaf.view.editor.focus();
+      this.#flash(leaf.view, leaf, openedLine);
+    }
+    return Object.freeze({ kind: "opened", path, line: openedLine, location });
+  }
+
   #unavailable(code: string): SourceNavigationResult {
     if (this.#disposed) return this.#cancelled();
     new Notice(this.#dependencies.unavailableMessage(code), 5_000);

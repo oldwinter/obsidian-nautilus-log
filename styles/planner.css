@@ -104,7 +104,7 @@
 
 .spiral-day-planner__icon-button[aria-disabled="true"] {
   cursor: default;
-  opacity: 0.46;
+  opacity: 0.62;
 }
 
 .spiral-day-planner__icon-button svg {
@@ -171,7 +171,7 @@
 }
 
 .spiral-day-planner__metric-percent {
-  color: var(--spiral-day-faint);
+  color: var(--spiral-day-muted);
 }
 
 .spiral-day-planner__legend {

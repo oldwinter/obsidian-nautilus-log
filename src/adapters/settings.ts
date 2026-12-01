@@ -21,8 +21,96 @@ import {
   settingsOnboardingKind,
   type SettingsOnboardingKind,
 } from "./settings-onboarding";
+import { SCHEDULE_PRESETS } from "../core/spiral-v2";
+import type { SchedulePresetId, TimingWriteStyle, V2Settings } from "../core/v2-types";
+import { createMessages } from "../i18n/resolver";
+import { agentDeckNamespace, type AgentDeckMessages } from "../ui/deck/deck-view";
+import { insightsNamespace, type InsightsMessages } from "../ui/dreaming/memory-review-modal";
 import type { ExecutionCatalog } from "../i18n/locales/en/execution";
 import type { ExecutionMessages } from "../ui/execution/shared-controls";
+
+export interface ExternalAgentConfigSnippet {
+  readonly client: string;
+  readonly configPathHint: string;
+  readonly snippet: string;
+}
+
+/**
+ * Generates ready-to-copy local read-only MCP / CLI snippets exposing `scripts/context-layer-query.mjs`
+ * to external coding agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode, DeepSeek Harness).
+ */
+export function buildExternalAgentConfigSnippets(
+  vaultPath: string,
+  scriptPath = "scripts/context-layer-query.mjs",
+  memoryFolder = "记忆",
+): readonly ExternalAgentConfigSnippet[] {
+  const args = [scriptPath, "--mcp", "--vault", vaultPath, "--memory-folder", memoryFolder];
+  const mcpServerEntry = {
+    command: "node",
+    args,
+  };
+  const jsonBlock = JSON.stringify({ mcpServers: { "spiral-day-context": mcpServerEntry } }, null, 2);
+  const tomlBlock = [
+    "[mcp_servers.spiral-day-context]",
+    'command = "node"',
+    `args = ${JSON.stringify(args)}`,
+  ].join("\n");
+  const cliCmd = `node ${JSON.stringify(scriptPath)} --vault ${JSON.stringify(vaultPath)} --memory-folder ${JSON.stringify(memoryFolder)} --query "<your query>" --json`;
+
+  return Object.freeze([
+    Object.freeze({
+      client: "Claude Code",
+      configPathHint: "~/.claude.json / .mcp.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "Codex",
+      configPathHint: "~/.codex/config.toml",
+      snippet: tomlBlock,
+    }),
+    Object.freeze({
+      client: "Cursor",
+      configPathHint: "~/.cursor/mcp.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "Antigravity",
+      configPathHint: "~/.gemini/antigravity/mcp_config.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "Gemini CLI",
+      configPathHint: "~/.gemini/settings.json",
+      snippet: jsonBlock,
+    }),
+    Object.freeze({
+      client: "OpenCode",
+      configPathHint: "~/.config/opencode/opencode.json",
+      snippet: JSON.stringify(
+        {
+          mcp: {
+            "spiral-day-context": {
+              type: "local",
+              command: ["node", ...args],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    }),
+    Object.freeze({
+      client: "DeepSeek Harness",
+      configPathHint: "CLI read-only query command",
+      snippet: cliCmd,
+    }),
+  ]);
+}
+
+export interface V2SettingsTabBridge {
+  readonly settings: () => V2Settings;
+  readonly update: (patch: Partial<V2Settings>) => Promise<V2Settings>;
+}
 
 export interface ExecutionSettingsDependencies {
   readonly app: App;
@@ -39,6 +127,7 @@ export interface ExecutionSettingsDependencies {
     listener: (snapshot: RuntimeSnapshot<RuntimePlanProjection>) => void,
   ) => () => void;
   readonly hostDailyNote?: () => HostDailyNoteSeed | undefined;
+  readonly v2?: V2SettingsTabBridge;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -99,9 +188,33 @@ export class SpiralDaySettingTab extends PluginSettingTab {
         })));
 
     this.#select(containerEl, "settings.chartStart", current.chartStartHour, CHART_START,
-      (value) => ({ chartStartHour: value }));
+      (value) => ({ chartStartHour: value }),
+      async (value) => {
+        const v2 = this.#dependencies.v2;
+        if (!v2) return;
+        const latest = this.#dependencies.settings();
+        const prevPreset = v2.settings().schedulePreset;
+        await v2.update({
+          schedulePreset: "custom",
+          customStartHour: value,
+          customEndHour: latest.chartEndHour,
+        });
+        if (prevPreset !== "custom") this.display();
+      });
     this.#select(containerEl, "settings.chartEnd", current.chartEndHour, CHART_END,
-      (value) => ({ chartEndHour: value }));
+      (value) => ({ chartEndHour: value }),
+      async (value) => {
+        const v2 = this.#dependencies.v2;
+        if (!v2) return;
+        const latest = this.#dependencies.settings();
+        const prevPreset = v2.settings().schedulePreset;
+        await v2.update({
+          schedulePreset: "custom",
+          customStartHour: latest.chartStartHour,
+          customEndHour: value,
+        });
+        if (prevPreset !== "custom") this.display();
+      });
     this.#text(containerEl, "settings.componentPrefix", current.componentPrefix,
       (value) => ({ componentPrefix: value }), "settings.componentPrefixDesc");
     this.#select(containerEl, "settings.legendLength", current.legendMaxLength, LEGEND_LENGTH,
@@ -153,6 +266,233 @@ export class SpiralDaySettingTab extends PluginSettingTab {
       );
       containerEl.append(hint);
     }
+    this.#appendV2AgentDeckSettings(containerEl, generation);
+  }
+
+  #appendV2AgentDeckSettings(containerEl: HTMLElement, generation: number): void {
+    const v2 = this.#dependencies.v2;
+    if (!v2) return;
+    const deckMessages = createMessages({
+      locale: this.#dependencies.messages.locale,
+      namespaces: { agentDeck: agentDeckNamespace },
+    }) as unknown as AgentDeckMessages;
+    const current = v2.settings();
+
+    const sectionHeading = containerEl.ownerDocument.createElement("h3");
+    sectionHeading.textContent = deckMessages.t("agentDeck", "settings.sectionTitle");
+    containerEl.append(sectionHeading);
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.schedulePreset"))
+      .setDesc(deckMessages.t("agentDeck", "settings.schedulePresetDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          custom: deckMessages.t("agentDeck", "settings.scheduleCustom"),
+          "early-bird": deckMessages.t("agentDeck", "settings.scheduleEarlyBird"),
+          standard: deckMessages.t("agentDeck", "settings.scheduleStandard"),
+          "night-owl": deckMessages.t("agentDeck", "settings.scheduleNightOwl"),
+        })
+        .setValue(current.schedulePreset)
+        .onChange((value) => this.#run(generation, async () => {
+          const nextPreset: SchedulePresetId =
+            value === "early-bird" || value === "standard" || value === "night-owl" || value === "custom"
+              ? value
+              : "custom";
+          if (nextPreset === "custom") {
+            const base = this.#dependencies.settings();
+            await v2.update({
+              schedulePreset: "custom",
+              customStartHour: base.chartStartHour,
+              customEndHour: base.chartEndHour,
+            });
+          } else {
+            const presetCfg = SCHEDULE_PRESETS[nextPreset];
+            await v2.update({
+              schedulePreset: nextPreset,
+              dayCutoffHour: presetCfg.cutoffHour,
+            });
+          }
+          this.display();
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.dayCutoffHour"))
+      .setDesc(deckMessages.t("agentDeck", "settings.dayCutoffHourDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          "0": "00:00",
+          "1": "01:00",
+          "2": "02:00",
+          "3": "03:00",
+          "4": "04:00",
+          "5": "05:00",
+          "6": "06:00",
+        })
+        .setValue(String(Math.max(0, Math.min(6, current.dayCutoffHour))))
+        .onChange((value) => this.#run(generation, async () => {
+          const nextCutoff = Number.parseInt(value, 10);
+          if (!Number.isInteger(nextCutoff) || nextCutoff < 0 || nextCutoff > 6) return;
+          const active = v2.settings();
+          if (active.schedulePreset !== "custom" && nextCutoff !== SCHEDULE_PRESETS[active.schedulePreset].cutoffHour) {
+            const presetCfg = SCHEDULE_PRESETS[active.schedulePreset];
+            await v2.update({
+              schedulePreset: "custom",
+              customStartHour: presetCfg.startHour,
+              customEndHour: presetCfg.endHour,
+              dayCutoffHour: nextCutoff,
+            });
+            this.display();
+          } else {
+            await v2.update({ dayCutoffHour: nextCutoff });
+          }
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.agentDeckEnabled"))
+      .setDesc(deckMessages.t("agentDeck", "settings.agentDeckEnabledDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.agentDeckEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ agentDeckEnabled: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.passiveAutoLog"))
+      .setDesc(deckMessages.t("agentDeck", "settings.passiveAutoLogDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.passiveAutoLogEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ passiveAutoLogEnabled: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.verbosity"))
+      .setDesc(deckMessages.t("agentDeck", "settings.verbosityDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          concise: deckMessages.t("agentDeck", "settings.verbosityConcise"),
+          standard: deckMessages.t("agentDeck", "settings.verbosityStandard"),
+          detailed: deckMessages.t("agentDeck", "settings.verbosityDetailed"),
+        })
+        .setValue(current.recordVerbosity)
+        .onChange((value) => this.#run(generation, async () => {
+          const next: V2Settings["recordVerbosity"] =
+            value === "concise" || value === "detailed" ? value : "standard";
+          await v2.update({ recordVerbosity: next });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.timingWriteStyle"))
+      .setDesc(deckMessages.t("agentDeck", "settings.timingWriteStyleDesc"))
+      .addDropdown((dropdown) => dropdown
+        .addOptions({
+          "child-block": deckMessages.t("agentDeck", "settings.timingChildBlock"),
+          "inline-prefix": deckMessages.t("agentDeck", "settings.timingInlinePrefix"),
+        })
+        .setValue(current.timingWriteStyle)
+        .onChange((value) => this.#run(generation, async () => {
+          const next: TimingWriteStyle = value === "inline-prefix" ? "inline-prefix" : "child-block";
+          await v2.update({ timingWriteStyle: next });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.archiveNotePath"))
+      .setDesc(deckMessages.t("agentDeck", "settings.archiveNotePathDesc"))
+      .addText((text) => text
+        .setValue(current.archiveNotePath)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ archiveNotePath: value.trim() });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.longReplyFolder"))
+      .setDesc(deckMessages.t("agentDeck", "settings.longReplyFolderDesc"))
+      .addText((text) => text
+        .setValue(current.longReplyFolder)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ longReplyFolder: value.trim() });
+        })));
+
+    new Setting(containerEl)
+      .setName(deckMessages.t("agentDeck", "settings.dispatchTimeout"))
+      .setDesc(deckMessages.t("agentDeck", "settings.dispatchTimeoutDesc"))
+      .addText((text) => text
+        .setValue(String(Math.round((current.dispatchTimeoutMs ?? 900_000) / 60_000)))
+        .onChange((value) => this.#run(generation, async () => {
+          const mins = Number.parseInt(value.trim(), 10);
+          if (Number.isFinite(mins) && mins >= 1 && mins <= 120) {
+            await v2.update({ dispatchTimeoutMs: mins * 60_000 });
+          }
+        })));
+
+    const insightMessages = createMessages({
+      locale: this.#dependencies.messages.locale,
+      namespaces: { insights: insightsNamespace },
+    }) as unknown as InsightsMessages;
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.dreamingEnabled"))
+      .setDesc(insightMessages.t("insights", "settings.dreamingEnabledDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.dreamingEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ dreamingEnabled: value });
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.memoryFolder"))
+      .setDesc(insightMessages.t("insights", "settings.memoryFolderDesc"))
+      .addText((text) => text
+        .setValue(current.memoryFolder)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ memoryFolder: value.trim() });
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.securityAuditPath"))
+      .setDesc(insightMessages.t("insights", "settings.securityAuditPathDesc"))
+      .addText((text) => text
+        .setValue(current.securityAuditNotePath)
+        .onChange((value) => this.#run(generation, async () => {
+          if (value.trim().length > 0) await v2.update({ securityAuditNotePath: value.trim() });
+        })));
+
+    new Setting(containerEl)
+      .setName(insightMessages.t("insights", "settings.menuBarBridge"))
+      .setDesc(insightMessages.t("insights", "settings.menuBarBridgeDesc"))
+      .addToggle((toggle) => toggle
+        .setValue(current.menuBarBridgeEnabled)
+        .onChange((value) => this.#run(generation, async () => {
+          await v2.update({ menuBarBridgeEnabled: value });
+        })));
+
+    // External Agent Access (MCP / CLI) snippet generator
+    const extSec = containerEl.ownerDocument.createElement("section");
+    extSec.className = "spiral-day-ext-access";
+    const extHeading = containerEl.ownerDocument.createElement("h4");
+    extHeading.textContent = insightMessages.t("insights", "settings.extAccessTitle");
+    const extDesc = containerEl.ownerDocument.createElement("p");
+    extDesc.textContent = insightMessages.t("insights", "settings.extAccessDesc");
+    extSec.append(extHeading, extDesc);
+
+    const adapter = this.#dependencies.app.vault.adapter as unknown as { basePath?: string } | undefined;
+    const vaultRoot = adapter?.basePath ?? "<VAULT_PATH>";
+    const snippets = buildExternalAgentConfigSnippets(
+      vaultRoot,
+      "<SPIRAL_DAY_REPO>/scripts/context-layer-query.mjs",
+      current.memoryFolder,
+    );
+    for (const item of snippets) {
+      const details = containerEl.ownerDocument.createElement("details");
+      const summary = containerEl.ownerDocument.createElement("summary");
+      summary.textContent = `${item.client} (${item.configPathHint})`;
+      const pre = containerEl.ownerDocument.createElement("pre");
+      pre.className = "spiral-day-ext-access__code";
+      pre.textContent = item.snippet;
+      details.append(summary, pre);
+      extSec.append(details);
+    }
+    containerEl.append(extSec);
   }
 
   override hide(): void {
@@ -231,6 +571,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
     current: Value,
     values: readonly Value[],
     patch: (value: Value) => Pick<PluginSettings, Key>,
+    afterUpdate?: (value: Value) => void | Promise<void>,
   ): void {
     const generation = this.#displayGeneration;
     new Setting(container)
@@ -238,8 +579,11 @@ export class SpiralDaySettingTab extends PluginSettingTab {
       .addDropdown((dropdown) => dropdown
         .addOptions(choices(values))
         .setValue(String(current))
-        .onChange((value) => this.#run(generation, () =>
-          this.#dependencies.update(patch(Number(value) as Value)))));
+        .onChange((value) => this.#run(generation, async () => {
+          const numeric = Number(value) as Value;
+          await this.#dependencies.update(patch(numeric));
+          if (afterUpdate) await afterUpdate(numeric);
+        })));
   }
 
   #text<Key extends keyof PluginSettings>(

@@ -1,0 +1,518 @@
+import { extractQuickOptions, indentationWidth, parseAnswerChild, parseQuestionChild, parseV2ListLine } from "../../core/grammar-v2";
+import { rewriteLineStatus } from "../../core/task-state";
+import { detectLineEnding } from "../../core/text-lines";
+import type {
+  AgentProviderId,
+  CustomAcpProviderEntry,
+  JournalDocument,
+  JournalTaskNode,
+} from "../../core/v2-types";
+import type { DeduplicatedSession } from "../../core/dedup";
+import {
+  locateAnchoredLine,
+  type BlockAnchor,
+  type BlockWriteOutcome,
+  type BlockWriteQueue,
+  type JournalTextPort,
+} from "../../workspace/block-write-queue";
+import type { LocalHostPort } from "../host/host-port";
+import { buildSshInvocation } from "../host/ssh-command";
+import type { DispatchInvocationSpec, GuardrailCheckPort } from "./acp-dispatcher";
+
+export interface PendingReplyItem {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly provider: AgentProviderId;
+  readonly title: string;
+  readonly question: string;
+  readonly quickOptions: readonly string[];
+  readonly sourcePath?: string;
+  readonly lineNumber?: number;
+  readonly blockId?: string;
+  readonly questionLineNumber?: number;
+  readonly questionId?: string;
+  readonly cwd?: string;
+}
+
+export type ReplyActionMode = "record-only" | "send-and-resume";
+
+export interface ReplyRouterDependencies {
+  readonly host: LocalHostPort;
+  readonly queue: BlockWriteQueue;
+  readonly textPort: JournalTextPort;
+  readonly guardrails?: GuardrailCheckPort;
+  readonly customAcpByProvider?: (provider: AgentProviderId) => CustomAcpProviderEntry | undefined;
+  readonly getTimeoutMs?: () => number;
+}
+
+export interface ReplyRouteOutcome {
+  readonly ok: boolean;
+  readonly mode: ReplyActionMode;
+  readonly wroteJournal: boolean;
+  readonly resumedAgent: boolean;
+  readonly error?: string;
+}
+
+const KNOWN_FORMAT_TOKENS = [
+  "PDF",
+  "HTML",
+  "JSON",
+  "CSV",
+  "Markdown",
+  "YAML",
+  "SQL",
+  "PNG",
+  "SVG",
+  "DOCX",
+  "XLSX",
+] as const;
+
+/**
+ * Extracts clickable quick-choice option pills from an agent question,
+ * combining Grammar v2 `extractQuickOptions` with multi-format token detection
+ * (e.g. `PDF / HTML / JSON`).
+ */
+export function extractReplyQuickOptions(question: string): readonly string[] {
+  const fromGrammar = extractQuickOptions(question);
+  if (fromGrammar.length >= 2) return fromGrammar;
+
+  // Detect Chinese/English enumeration of options like `PDF、HTML 或 JSON` / `PDF, HTML, or CSV`
+  const enumMatch =
+    /([A-Za-z0-9\u4e00-\u9fff._+-]{2,20})(?:\s*[、,/]\s*([A-Za-z0-9\u4e00-\u9fff._+-]{2,20}))+(?:\s*(?:还是|或者|或|or)\s*([A-Za-z0-9\u4e00-\u9fff._+-]{2,20}))?/i.exec(
+      question,
+    );
+  if (enumMatch) {
+    const tokens = enumMatch[0]
+      .split(/\s*(?:[、,/]|还是|或者|或|\bor\b)\s*/i)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2 && s.length <= 24);
+    const deduped = [...new Set(tokens)];
+    if (deduped.length >= 2 && deduped.length <= 5) {
+      return Object.freeze(deduped);
+    }
+  }
+
+  // Fallback: detect 2+ known format keywords appearing anywhere in the question
+  const formatHits: string[] = [];
+  for (const token of KNOWN_FORMAT_TOKENS) {
+    if (new RegExp(`\\b${token}\\b`, "i").test(question)) {
+      formatHits.push(token);
+    }
+  }
+  if (formatHits.length >= 2) {
+    return Object.freeze(formatHits);
+  }
+
+  return Object.freeze([]);
+}
+
+function walkTasks(
+  tasks: readonly JournalTaskNode[],
+  visitor: (task: JournalTaskNode) => void,
+): void {
+  for (const task of tasks) {
+    visitor(task);
+    if (task.children.length > 0) walkTasks(task.children, visitor);
+  }
+}
+
+/**
+ * Aggregates waiting-reply items across live Agent Deck sessions (`waiting-reply`)
+ * and unanswered `❓` blocks in the active Daily Note (`NEEDOK?`).
+ */
+export function collectPendingReplies(
+  sessions: readonly DeduplicatedSession[],
+  journalDoc?: JournalDocument,
+): readonly PendingReplyItem[] {
+  const items: PendingReplyItem[] = [];
+  const seenSessions = new Set<string>();
+  const taskBySession = new Map<string, JournalTaskNode>();
+  const taskByBlock = new Map<string, JournalTaskNode>();
+
+  if (journalDoc) {
+    walkTasks(journalDoc.tasks, (task) => {
+      if (task.blockId) taskByBlock.set(task.blockId, task);
+      for (const link of task.sessionLinks) {
+        if (link.sessionId) taskBySession.set(link.sessionId, task);
+      }
+    });
+  }
+
+  for (const session of sessions) {
+    if (session.status !== "waiting-reply") continue;
+    seenSessions.add(session.sessionId);
+    const boundTask =
+      taskBySession.get(session.sessionId)
+      ?? (session.boundBlockId ? taskByBlock.get(session.boundBlockId) : undefined);
+    const lastQuestion = boundTask?.questions[boundTask.questions.length - 1];
+    const lastRound = session.rounds[session.rounds.length - 1];
+    const questionText =
+      lastQuestion?.question
+      ?? lastRound?.assistantReply?.trim()
+      ?? lastRound?.conclusion
+      ?? session.title;
+    const quickOptions = extractReplyQuickOptions(questionText);
+
+    items.push(
+      Object.freeze({
+        id: `reply-sess-${session.sessionId}`,
+        sessionId: session.sessionId,
+        provider: session.provider,
+        title: boundTask?.title ?? session.title,
+        question: questionText,
+        quickOptions,
+        ...(boundTask?.path
+          ? { sourcePath: boundTask.path }
+          : session.boundNotePath
+            ? { sourcePath: session.boundNotePath }
+            : {}),
+        ...(boundTask ? { lineNumber: boundTask.lineNumber } : {}),
+        ...(boundTask?.blockId
+          ? { blockId: boundTask.blockId }
+          : session.boundBlockId
+            ? { blockId: session.boundBlockId }
+            : {}),
+        ...(lastQuestion ? { questionLineNumber: lastQuestion.lineNumber } : {}),
+        ...(lastQuestion?.questionId ? { questionId: lastQuestion.questionId } : {}),
+        ...(session.workspacePath ? { cwd: session.workspacePath } : {}),
+      }),
+    );
+  }
+
+  if (journalDoc) {
+    walkTasks(journalDoc.tasks, (task) => {
+      if (task.status !== "NEEDOK?" && task.questions.length === 0) return;
+      const linkedSessionId = task.sessionLinks[0]?.sessionId;
+      if (linkedSessionId && seenSessions.has(linkedSessionId)) return;
+
+      const lastQuestion = task.questions[task.questions.length - 1];
+      if (!lastQuestion) return;
+      const hasLaterAnswer = task.answers.some((ans) => ans.lineNumber > lastQuestion.lineNumber);
+      if (hasLaterAnswer && task.status !== "NEEDOK?") return;
+
+      const provider = task.mention?.provider ?? task.sessionLinks[0]?.provider ?? "claude";
+      const sessionId = linkedSessionId ?? task.blockId ?? task.id;
+      items.push(
+        Object.freeze({
+          id: `reply-note-${task.path}-${lastQuestion.lineNumber}`,
+          sessionId,
+          provider,
+          title: task.title,
+          question: lastQuestion.question,
+          quickOptions: extractReplyQuickOptions(lastQuestion.question),
+          sourcePath: task.path,
+          lineNumber: task.lineNumber,
+          ...(task.blockId ? { blockId: task.blockId } : {}),
+          questionLineNumber: lastQuestion.lineNumber,
+          ...(lastQuestion.questionId ? { questionId: lastQuestion.questionId } : {}),
+        }),
+      );
+    });
+  }
+
+  return Object.freeze(items);
+}
+
+/**
+ * Pure Markdown transform: appends `- ✍️ 答: <answerText>` beneath the anchored task or `❓`
+ * line (idempotent if identical answer is already recorded) and transitions `NEEDOK? -> DOING`.
+ */
+export function writeAnswerInMarkdown(
+  markdown: string,
+  anchor: BlockAnchor,
+  answerText: string,
+  questionLineNumber?: number,
+): Readonly<
+  | {
+      readonly ok: true;
+      readonly changed: boolean;
+      readonly markdown: string;
+      readonly meta: Readonly<{ readonly answerLineNumber: number; readonly taskLineNumber: number }>;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "anchor-missing" | "duplicate-block-id" | "line-out-of-range" | "source-changed" | "invalid-target";
+    }
+> {
+  const trimmedAnswer = answerText.trim();
+  if (!trimmedAnswer) {
+    return Object.freeze({ ok: false, code: "invalid-target" });
+  }
+  const located = locateAnchoredLine(markdown, anchor);
+  if (!located.ok) return located;
+
+  const eol = detectLineEnding(markdown);
+  const lines = markdown.split(/\r?\n/);
+  const taskLineIndex = located.lineNumber;
+  const taskLine = lines[taskLineIndex]!;
+  const parsedTask = parseV2ListLine(taskLine);
+  const taskIndent = indentationWidth(/^([ \t]*)/.exec(taskLine)![1]!);
+
+  // Determine the question line (if inside subtree) and check for existing identical answer
+  let insertAfter = taskLineIndex;
+  let answerIndent = `${/^([ \t]*)/.exec(taskLine)![1]!}  `;
+  let foundQuestionLine =
+    questionLineNumber !== undefined && questionLineNumber > taskLineIndex && questionLineNumber < lines.length
+      ? questionLineNumber
+      : undefined;
+
+  for (let i = taskLineIndex + 1; i < lines.length; i += 1) {
+    const candidate = lines[i]!;
+    if (candidate.trim() === "") break;
+    const candidateWs = /^([ \t]*)/.exec(candidate)![1]!;
+    const candidateIndent = indentationWidth(candidateWs);
+    if (candidateIndent <= taskIndent) break;
+
+    if (parseQuestionChild(candidate, i)) {
+      foundQuestionLine = i;
+      insertAfter = i;
+      answerIndent = `${candidateWs}  `;
+      continue;
+    }
+
+    const existingAnswer = parseAnswerChild(candidate, i);
+    if (existingAnswer && foundQuestionLine !== undefined && i > foundQuestionLine) {
+      if (existingAnswer.answer === trimmedAnswer) {
+        let changed = false;
+        if (parsedTask?.status === "NEEDOK?") {
+          lines[taskLineIndex] = rewriteLineStatus(taskLine, "DOING");
+          changed = true;
+        }
+        return Object.freeze({
+          ok: true,
+          changed,
+          markdown: changed ? lines.join(eol) : markdown,
+          meta: Object.freeze({ answerLineNumber: i, taskLineNumber: taskLineIndex }),
+        });
+      }
+      insertAfter = i;
+      continue;
+    }
+
+    if (foundQuestionLine === undefined) {
+      insertAfter = i;
+    }
+  }
+
+  let changed = false;
+  if (parsedTask?.status === "NEEDOK?") {
+    lines[taskLineIndex] = rewriteLineStatus(taskLine, "DOING");
+    changed = true;
+  }
+
+  const formattedAnswer = `${answerIndent}- ✍️ 答: ${trimmedAnswer}`;
+  lines.splice(insertAfter + 1, 0, formattedAnswer);
+  changed = true;
+
+  return Object.freeze({
+    ok: true,
+    changed,
+    markdown: lines.join(eol),
+    meta: Object.freeze({ answerLineNumber: insertAfter + 1, taskLineNumber: taskLineIndex }),
+  });
+}
+
+export async function writeAnswerToJournal(
+  queue: BlockWriteQueue,
+  port: JournalTextPort,
+  path: string,
+  anchor: BlockAnchor,
+  answerText: string,
+  questionLineNumber?: number,
+): Promise<BlockWriteOutcome<Readonly<{ readonly answerLineNumber: number; readonly taskLineNumber: number }>>> {
+  return queue.mutate(port, path, (current) =>
+    writeAnswerInMarkdown(current, anchor, answerText, questionLineNumber),
+  );
+}
+
+/**
+ * Pure safe (`shell: false`) argv builder for resuming an Agent session with the user's answer.
+ */
+export function buildAgentResumeInvocation(
+  provider: AgentProviderId,
+  sessionId: string,
+  answerText: string,
+  cwd?: string,
+  customAcp?: CustomAcpProviderEntry,
+): DispatchInvocationSpec {
+  if (provider.startsWith("acp:") && customAcp?.command) {
+    const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", answerText];
+    if (customAcp.sshHost) {
+      const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, args);
+      return Object.freeze({
+        command: sshInv.command,
+        args: sshInv.args,
+        ...(cwd ? { cwd } : {}),
+      });
+    }
+    return Object.freeze({
+      command: customAcp.command,
+      args: Object.freeze(args),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+
+  if (provider === "claude") {
+    return Object.freeze({
+      command: "claude",
+      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "codex") {
+    return Object.freeze({
+      command: "codex",
+      args: Object.freeze(["exec", "resume", sessionId, answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "antigravity") {
+    return Object.freeze({
+      command: "agy",
+      args: Object.freeze(["resume", sessionId, answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "gemini-cli") {
+    return Object.freeze({
+      command: "gemini",
+      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  const cmd = provider.startsWith("acp:") ? provider.slice(4) : provider;
+  return Object.freeze({
+    command: cmd,
+    args: Object.freeze(["--resume", sessionId, answerText]),
+    ...(cwd ? { cwd } : {}),
+  });
+}
+
+/**
+ * Routes a human reply either to Daily Note only (`先记下回答`) or to Daily Note + live Agent
+ * CLI resume (`发回并续跑`), always serializing Markdown mutations via `BlockWriteQueue`.
+ */
+export async function sendReplyAndResume(
+  deps: ReplyRouterDependencies,
+  item: PendingReplyItem,
+  answerText: string,
+  mode: ReplyActionMode,
+): Promise<ReplyRouteOutcome> {
+  const trimmed = answerText.trim();
+  if (!trimmed) {
+    return Object.freeze({
+      ok: false,
+      mode,
+      wroteJournal: false,
+      resumedAgent: false,
+      error: "Reply text cannot be empty.",
+    });
+  }
+
+  let wroteJournal = false;
+  if (item.sourcePath && (item.blockId !== undefined || item.lineNumber !== undefined)) {
+    const anchor: BlockAnchor = Object.freeze({
+      ...(item.blockId !== undefined ? { blockId: item.blockId } : {}),
+      ...(item.lineNumber !== undefined ? { lineNumber: item.lineNumber } : {}),
+    });
+    const writeOutcome = await writeAnswerToJournal(
+      deps.queue,
+      deps.textPort,
+      item.sourcePath,
+      anchor,
+      trimmed,
+      item.questionLineNumber,
+    );
+    if (!writeOutcome.ok) {
+      return Object.freeze({
+        ok: false,
+        mode,
+        wroteJournal: false,
+        resumedAgent: false,
+        error: `Journal write conflict: ${writeOutcome.code}`,
+      });
+    }
+    wroteJournal = writeOutcome.changed;
+  }
+
+  if (mode === "record-only") {
+    return Object.freeze({
+      ok: true,
+      mode,
+      wroteJournal,
+      resumedAgent: false,
+    });
+  }
+
+  if (!deps.host.isDesktop) {
+    return Object.freeze({
+      ok: false,
+      mode,
+      wroteJournal,
+      resumedAgent: false,
+      error: "Sending reply back to local Agent CLI requires Obsidian Desktop.",
+    });
+  }
+
+  let inv: DispatchInvocationSpec;
+  try {
+    inv = buildAgentResumeInvocation(
+      item.provider,
+      item.sessionId,
+      trimmed,
+      item.cwd,
+      deps.customAcpByProvider?.(item.provider),
+    );
+  } catch (error) {
+    return Object.freeze({
+      ok: false,
+      mode,
+      wroteJournal,
+      resumedAgent: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  if (deps.guardrails) {
+    const check = await deps.guardrails.evaluateDispatch({
+      provider: item.provider,
+      command: inv.command,
+      args: inv.args,
+      ...(inv.cwd ? { cwd: inv.cwd } : {}),
+      permissionMode: "manual",
+      prompt: trimmed,
+    });
+    if (!check.allowed) {
+      return Object.freeze({
+        ok: false,
+        mode,
+        wroteJournal,
+        resumedAgent: false,
+        error: check.reason ?? "Blocked by security allowlist guardrail.",
+      });
+    }
+  }
+
+  const timeoutMs = Math.max(5_000, deps.getTimeoutMs?.() ?? 60_000);
+  const spawn = await deps.host.spawnLocal(inv.command, inv.args, {
+    ...(inv.cwd ? { cwd: inv.cwd } : {}),
+    timeoutMs,
+  });
+
+  if (!spawn.ok) {
+    return Object.freeze({
+      ok: false,
+      mode,
+      wroteJournal,
+      resumedAgent: false,
+      error: spawn.stderr || spawn.errorCode || `Resume exited with code ${String(spawn.exitCode)}`,
+    });
+  }
+
+  return Object.freeze({
+    ok: true,
+    mode,
+    wroteJournal,
+    resumedAgent: true,
+  });
+}

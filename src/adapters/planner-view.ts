@@ -21,6 +21,7 @@ import {
   type PlannerIconName,
   type PlannerRuntimePort,
   type PlannerSurface,
+  type PlannerV2SurfaceOptions,
   type PlannerViewContext,
 } from "../ui/planner/view";
 
@@ -37,6 +38,7 @@ export interface PlannerItemViewDependencies {
   readonly dispatchPlannerProgress?: (intent: PlannerProgressIntent) => void | Promise<void>;
   readonly locale?: () => string;
   readonly subscribeLocale?: (listener: (locale: string) => void) => () => void;
+  readonly v2?: PlannerV2SurfaceOptions;
   readonly resolveContext: (
     logicalDate: LogicalDate,
     leaf: WorkspaceLeaf,
@@ -266,6 +268,9 @@ export class SpiralDayPlannerView extends ItemView {
             : {}),
           ...(this.#dependencies.dispatchPlannerProgress
             ? { onProgressIntent: this.#dependencies.dispatchPlannerProgress }
+            : {}),
+          ...(this.#dependencies.v2
+            ? { v2: this.#dependencies.v2 }
             : {}),
           renderIcon: (element, icon) => setIcon(element, ICONS[icon]),
         },

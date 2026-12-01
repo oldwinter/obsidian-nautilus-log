@@ -1,4 +1,7 @@
+import type { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import {
+  editorInfoField,
   MarkdownView,
   Notice,
   Plugin,
@@ -9,16 +12,35 @@ import {
   type WorkspaceItem,
   type WorkspaceLeaf,
 } from "obsidian";
+import { ObsidianJournalTextPort } from "./adapters/obsidian-journal-port";
 import {
   ACTIVE_TASK_VIEW_TYPE,
   createActiveTaskViewFactory,
   openActiveTaskView,
 } from "./adapters/active-task-view";
-import { ExecutionCommandRegistry } from "./adapters/commands";
+import {
+  AGENT_DECK_VIEW_TYPE,
+  AgentDeckItemView,
+  createAgentDeckViewFactory,
+  openAgentDeckView,
+} from "./adapters/agent-deck-view";
+import {
+  createDashboardViewFactory,
+  DASHBOARD_VIEW_TYPE,
+  openDashboardView,
+} from "./adapters/dashboard-view";
+import { registerSpiralDayProtocolHandler } from "./adapters/protocol-handler";
+import {
+  ExecutionCommandRegistry,
+  V2JournalCommandRegistry,
+} from "./adapters/commands";
 import { createLoadedMarkdownEditorResolver } from "./adapters/editor-buffer";
 import { readHostDailyNoteConfiguration } from "./adapters/host-daily-note";
 import { readHostLanguage } from "./adapters/host-language";
-import { registerExecutionEditorMenu } from "./adapters/editor-menu";
+import {
+  registerExecutionEditorMenu,
+  registerV2DelegateEditorMenu,
+} from "./adapters/editor-menu";
 import { ExecutionEntryAdapter } from "./adapters/execution-entry";
 import {
   insertPrimaryPlan,
@@ -40,12 +62,126 @@ import {
   type SourceTaskReference,
 } from "./adapters/source-navigation";
 import { copyTaskMarkdownLink } from "./adapters/task-link";
+import {
+  handleSessionDroppedOnEditorLine,
+  handleTaskDroppedOnAgent,
+  type SessionDragPayload,
+  type TaskDragPayload,
+} from "./adapters/drag-drop-bridge";
+import { MAX_PRIMARY_AGENTS, normalizePrimaryAgents } from "./agent-deck/collectors/builtin-registry";
+import { AcpDispatcher } from "./agent-deck/dispatch/acp-dispatcher";
+import {
+  composeDispatchContext,
+  type VaultNoteLookupPort,
+} from "./agent-deck/dispatch/context-composer";
+import { AcpGuardrailEnforcer } from "./agent-deck/dispatch/guardrail-enforcer";
+import { materializePromptDraft } from "./agent-deck/dispatch/prompt-draft";
+import {
+  collectPendingReplies,
+  sendReplyAndResume,
+  type PendingReplyItem,
+  type ReplyActionMode,
+} from "./agent-deck/dispatch/reply-router";
+import { SquadOrchestrator } from "./agent-deck/dispatch/squad-orchestrator";
+import { createDesktopHostPort } from "./agent-deck/host/desktop-bridge";
+import type { LocalHostPort } from "./agent-deck/host/host-port";
+import { createMobileNoopHostPort } from "./agent-deck/host/mobile-noop-host";
+import { AgentDeckRuntime } from "./agent-deck/runtime/agent-deck-runtime";
+import { syncSessionToJournal } from "./agent-deck/runtime/auto-logger";
+import { MenubarBridge } from "./agent-deck/runtime/menubar-bridge";
+import { TriPaneCoordinator } from "./agent-deck/runtime/tri-pane-coordinator";
+import {
+  buildCollaborationDashboard,
+  formatCollaborationBrief,
+} from "./core/dashboard-metrics";
 import { calendarDayBounds, type LogicalDate } from "./core/day";
+import type { DeduplicatedSession } from "./core/dedup";
+import {
+  createDreamingMemoryLookup,
+  distillMemoriesFromNotes,
+  runMemoryHealthCheck,
+} from "./core/dreaming-engine";
+import { parseV2ListLine } from "./core/grammar-v2";
 import type { EpochInterval } from "./core/history";
+import {
+  createIdlePomodoroState,
+  formatDurationCompact,
+  projectPomodoro,
+  settlePomodoro,
+  startPomodoro,
+  switchPomodoroTask,
+} from "./core/pomo-rail";
 import type { ReviewClock } from "./core/review";
+import {
+  parseAllowlistFromMarkdown,
+  replaySecurityAudit,
+} from "./core/security-rules";
+import {
+  mapToExtendedDayMinute,
+  resolveDayCutoffConfig,
+  resolveEffectiveLogicalDate,
+} from "./core/spiral-v2";
+import { splitGoalBySquadTemplate } from "./core/squad-planner";
+import type {
+  AgentProviderId,
+  CustomAcpProviderEntry,
+  DayCutoffConfig,
+  InnerTrackSpan,
+  JournalDocument,
+  JournalTaskNode,
+  MemoryEntry,
+  PomodoroBoundTask,
+  PomodoroPreset,
+  PomodoroReservationState,
+  SquadPresetId,
+  V2Settings,
+  V2TaskStatus,
+} from "./core/v2-types";
+import { AgentAtEditorSuggest, normalizeLineOnLeave } from "./editor/at-suggest";
+import {
+  appendKanbanChild,
+  createFractalKanbanExtension,
+  createFractalKanbanPostProcessor,
+  extractKanbanParentNodes,
+  KanbanBoardStateStore,
+  kanbanNamespace,
+  refreshFractalKanbanEffect,
+  type KanbanCardModel,
+  type KanbanMessages,
+} from "./editor/fractal-kanban";
+import {
+  createInlineWidgetsExtension,
+  createInlineWidgetsPostProcessor,
+} from "./editor/inline-widgets";
+import { createJournalDocField } from "./editor/journal-doc-field";
+import {
+  createLineHighlighterExtension,
+  pulseHighlightEditorLine,
+} from "./editor/line-highlighter";
+import {
+  createRecordViewsExtension,
+  createRecordViewsPostProcessor,
+  RecordViewStateStore,
+  toggleRoundPin,
+  type RecordExportFormat,
+} from "./editor/record-views";
+import { ManualReplyWatcher } from "./editor/reply-watcher";
 import { enExecution } from "./i18n/locales/en/execution";
 import { zhCNExecution } from "./i18n/locales/zh-CN/execution";
 import { createMessages, defineLocaleNamespace } from "./i18n/resolver";
+import { DispatchModal } from "./ui/deck/dispatch-modal";
+import { WorkbenchModal } from "./ui/deck/workbench-modal";
+import {
+  insightsNamespace,
+  MemoryHealthModal,
+  MemoryReviewModal,
+  type InsightsMessages,
+} from "./ui/dreaming/memory-review-modal";
+import { writeSecurityAuditReport } from "./ui/security/security-replay";
+import {
+  mountStatusBarPopover,
+  type StatusBarPopoverController,
+} from "./ui/status/status-popover";
 import {
   executionClockOutContext,
   type ExecutionMessages,
@@ -53,6 +189,9 @@ import {
 } from "./ui/execution/shared-controls";
 import type { ExecutionRecentTask } from "./ui/execution/timing-view";
 import type { PlannerProgressIntent } from "./ui/planner/controls";
+import type { TaskContextMenuAction } from "./ui/planner/day-lists";
+import { playPomodoroChime } from "./ui/planner/pomo-bar";
+import type { PlannerV2Snapshot } from "./ui/planner/view";
 import {
   ExecutionApplication,
   type ExecutionApplicationIntent,
@@ -73,10 +212,36 @@ import {
   type ZonedLocalTimeResolver,
   zonedTimeParts,
 } from "./runtime/system-clock";
+import { V2SettingsStore } from "./runtime/v2-settings";
+import { BlockWriteQueue, locateAnchoredLine } from "./workspace/block-write-queue";
 import { ObsidianAtomicTextAccess, type AtomicTextAccess } from "./workspace/commit";
 import { resolveDailyNotePath } from "./workspace/daily-notes";
 import { HistoryIndex, type HistoryIndexSnapshot } from "./workspace/history-index";
 import { WorkspaceIndex } from "./workspace/identity-index";
+import {
+  extractInnerTrackSpansFromJournal,
+  parseJournalDocument,
+} from "./workspace/journal-parser";
+import {
+  applyArchiveCompletedAiTasks,
+  applyOrganizeJournalLayout,
+  confirmTaskUnderReview,
+  updateTaskPriority,
+  updateTaskStatus,
+  writePomodoroTiming,
+} from "./workspace/journal-writer";
+import {
+  applyMemoryReviewDecision,
+  ensureMemoryBaseFile,
+  parseMemoryNoteMarkdown,
+  saveMemoryNote,
+} from "./workspace/memory-store";
+import {
+  resolveMirrorCard,
+  syncMirrorCardStatus,
+  type ResolvedMirrorCard,
+} from "./workspace/mirror-sync";
+import { isPrivateNote } from "./workspace/privacy-filter";
 import type {
   SourceChange,
   SourceChangeListener,
@@ -150,11 +315,6 @@ class ObsidianVaultTextAccess implements TextAccess {
   }
 }
 
-function logicalDateAt(clock: RealSystemClock): LogicalDate {
-  const parts = zonedTimeParts(clock.now(), clock.timeZone());
-  return Object.freeze({ year: parts.year, month: parts.month, day: parts.day });
-}
-
 function sameDate(left: LogicalDate, right: LogicalDate): boolean {
   return left.year === right.year && left.month === right.month && left.day === right.day;
 }
@@ -218,6 +378,39 @@ export default class SpiralDayPlugin extends Plugin {
   #suspendedExecution: ExecutionApplication | undefined;
   #executionEntry: ExecutionEntryAdapter | undefined;
   #commands: ExecutionCommandRegistry | undefined;
+  #v2Commands: V2JournalCommandRegistry | undefined;
+  #v2Queue: BlockWriteQueue | undefined;
+  #v2Settings: V2SettingsStore | undefined;
+  #v2SettingsUnsub: Unsubscribe | undefined;
+  #lastAgentDeckEnabled: boolean | undefined;
+  #lastMenuBarBridgeEnabled: boolean | undefined;
+  #v2TextPort: ObsidianJournalTextPort | undefined;
+  #v2JournalDoc: JournalDocument | undefined;
+  readonly #v2HistoricalJournalCache = new Map<string, JournalDocument>();
+  readonly #v2HistoricalJournalLoading = new Set<string>();
+  readonly #resolvedMirrorsCache = new Map<string, readonly ResolvedMirrorCard[]>();
+  readonly #mirrorHydratingKeys = new Set<string>();
+  #lastEditedCursorLine: Readonly<{ path: string; lineNumber: number }> | undefined;
+  #hostPort: LocalHostPort | undefined;
+  #agentDeckRuntime: AgentDeckRuntime | undefined;
+  #agentDeckUnsubscribe: Unsubscribe | undefined;
+  #agentDeckRibbon: HTMLElement | undefined;
+  #acpDispatcher: AcpDispatcher | undefined;
+  #guardrailEnforcer: AcpGuardrailEnforcer | undefined;
+  #menubarBridge: MenubarBridge | undefined;
+  #statusPopover: StatusBarPopoverController | undefined;
+  #statusPopoverLocaleUnsub: Unsubscribe | undefined;
+  #squadOrchestrator: SquadOrchestrator | undefined;
+  #triPane: TriPaneCoordinator | undefined;
+  #triPaneUnsubs: Array<() => void> = [];
+  #kanbanStateStore: KanbanBoardStateStore | undefined;
+  #recordViewStateStore: RecordViewStateStore | undefined;
+  #replyWatcher: ManualReplyWatcher | undefined;
+  #lastActiveReplyPath: string | undefined;
+  #activeHighlightDispose: (() => void) | undefined;
+  #pomodoroState: PomodoroReservationState = createIdlePomodoroState();
+  #pomodoroTimer: ReturnType<typeof setInterval> | undefined;
+  readonly #v2Listeners = new Set<() => void>();
   #plannerRibbon: HTMLElement | undefined;
   #executionUnsubscribe: Unsubscribe | undefined;
   #editorForPath: ((path: string) => { getValue(): string; setValue?(value: string): void } | undefined) | undefined;
@@ -291,7 +484,7 @@ export default class SpiralDayPlugin extends Plugin {
         label,
       }),
       notify: (message, timeoutMs) => new Notice(message, timeoutMs),
-      today: () => logicalDateAt(this.#requireClock()),
+      today: () => this.#effectiveTodayDate(),
       selectDate: async (date) => {
         this.#reviewDate = date ? Object.freeze({ ...date }) : undefined;
         await this.#refreshReview();
@@ -302,8 +495,7 @@ export default class SpiralDayPlugin extends Plugin {
         const clock = this.#requireClock();
         const execution = this.#requireExecution().snapshot;
         const sample = clock.sample();
-        const local = zonedTimeParts(sample.wallEpochMs, sample.timeZone);
-        const today = Object.freeze({ year: local.year, month: local.month, day: local.day });
+        const today = this.#effectiveTodayDate();
         if (!execution.writeBlocked && !this.#reviewDate && coordinator.snapshot.state === "ready"
           && !sameDate(coordinator.snapshot.displayedDate, today)) {
           this.#requestReviewRefresh();
@@ -327,9 +519,425 @@ export default class SpiralDayPlugin extends Plugin {
       insertPrimaryPlan: () => this.#insertPrimaryPlan(),
     });
 
+    this.#v2Queue = new BlockWriteQueue();
+    this.#v2Settings = new V2SettingsStore(
+      this.#pluginData.data.v2,
+      async (next) => {
+        if (this.#stopping || !this.#pluginData) return;
+        await this.#pluginData.saveV2Settings(next);
+      },
+    );
+    this.#v2TextPort = new ObsidianJournalTextPort({
+      vault: this.app.vault,
+      isFile: (entry): entry is TFile => entry instanceof TFile,
+      editorForPath: editorResolver.editorForPath,
+    });
+    this.#pomodoroState = createIdlePomodoroState();
+    this.#hostPort =
+      typeof globalThis !== "undefined" && "process" in globalThis
+        ? createDesktopHostPort()
+        : createMobileNoopHostPort();
+    this.#agentDeckRuntime = new AgentDeckRuntime({
+      host: this.#hostPort,
+      getSettings: () => this.#v2Settings!.settings,
+      now: () => this.#requireClock().now(),
+      minutesOfDay: (epochMs) => {
+        const parts = zonedTimeParts(epochMs, this.#requireClock().timeZone());
+        return parts.hour * 60 + parts.minute;
+      },
+    });
+    this.#guardrailEnforcer = new AcpGuardrailEnforcer({
+      textPort: this.#v2TextPort,
+      getAuditNotePath: () => this.#v2Settings!.settings.securityAuditNotePath,
+      getLocale: () => this.#requireMessages().locale,
+    });
+    this.#acpDispatcher = new AcpDispatcher({
+      host: this.#hostPort,
+      queue: this.#v2Queue,
+      textPort: this.#v2TextPort,
+      guardrails: this.#guardrailEnforcer,
+      getTimeoutMs: () => this.#v2Settings?.settings.dispatchTimeoutMs ?? 900_000,
+      now: () => this.#requireClock().now(),
+    });
+    this.#menubarBridge = new MenubarBridge({
+      host: this.#hostPort,
+      runtime: this.#agentDeckRuntime,
+      getVaultName: () => (typeof this.app.vault.getName === "function" ? this.app.vault.getName() : "Vault"),
+      isEnabled: () => this.#v2Settings?.settings.menuBarBridgeEnabled === true,
+      getLocale: () => this.#requireMessages().locale,
+      resolveLineNumber: (path, blockId) => this.#resolveBlockLineNumber(path, blockId),
+      now: () => this.#requireClock().now(),
+    });
+    this.#lastAgentDeckEnabled = this.#v2Settings.settings.agentDeckEnabled;
+    this.#lastMenuBarBridgeEnabled = this.#v2Settings.settings.menuBarBridgeEnabled;
+    if (this.#lastMenuBarBridgeEnabled) {
+      this.#menubarBridge.start();
+    }
+    this.#v2SettingsUnsub = this.#v2Settings.subscribe((next) => {
+      if (this.#stopping) return;
+      this.#onV2SettingsChanged(next);
+    });
+    this.#squadOrchestrator = new SquadOrchestrator({
+      dispatcher: this.#acpDispatcher,
+      queue: this.#v2Queue,
+      textPort: this.#v2TextPort,
+      onCheckIn: (_runId, activeSubtasks) => {
+        if (this.#stopping || activeSubtasks.length === 0) return;
+        const msg = this.#insightsMessages().t("insights", "squad.checkInNotice", {
+          title: activeSubtasks[0]!,
+          minutes: 15,
+        });
+        new Notice(msg, 6_000);
+        this.#emitV2();
+      },
+      now: () => this.#requireClock().now(),
+    });
+    this.#kanbanStateStore = new KanbanBoardStateStore();
+    this.#recordViewStateStore = new RecordViewStateStore(this.#v2Settings.settings.defaultRecordView);
+    this.#triPane = new TriPaneCoordinator({
+      debounceMs: 50,
+      onOpenLine: async (path, lineNumber) => {
+        await this.#requireNavigator().openLine(path, lineNumber);
+      },
+      now: () => this.#requireClock().now(),
+    });
+    this.#triPaneUnsubs.push(
+      this.#triPane.subscribePlanner(() => {
+        if (!this.#stopping) this.#emitV2();
+      }),
+      this.#triPane.subscribeDeck(() => {
+        if (!this.#stopping) this.#rerenderOpenAgentDeckLeaves();
+      }),
+      this.#triPane.subscribeHighlight((event) => {
+        if (this.#stopping) return;
+        const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const cmView = (activeView?.editor as unknown as { cm?: { dispatch(tr: unknown): void } } | undefined)?.cm;
+        if (cmView && activeView?.file?.path === event.path) {
+          this.#activeHighlightDispose?.();
+          this.#activeHighlightDispose = pulseHighlightEditorLine(cmView, event.lineNumber);
+        }
+      }),
+    );
+    this.#replyWatcher = new ManualReplyWatcher({
+      debounceMs: 800,
+      onNewManualReply: async (reply) => {
+        if (this.#stopping || !this.#hostPort || !this.#v2Queue || !this.#v2TextPort) return;
+        const item: PendingReplyItem = Object.freeze({
+          id: reply.key,
+          sessionId: reply.sessionId ?? reply.parentBlockId ?? `line-${reply.parentTaskLineNumber}`,
+          provider: reply.provider,
+          title: reply.parentTaskTitle,
+          question: reply.question,
+          quickOptions: Object.freeze([]),
+          sourcePath: reply.path,
+          lineNumber: reply.parentTaskLineNumber,
+          ...(reply.parentBlockId ? { blockId: reply.parentBlockId } : {}),
+          questionLineNumber: reply.questionLineNumber,
+        });
+        const outcome = await sendReplyAndResume(
+          {
+            host: this.#hostPort,
+            queue: this.#v2Queue,
+            textPort: this.#v2TextPort,
+            ...(this.#guardrailEnforcer ? { guardrails: this.#guardrailEnforcer } : {}),
+            customAcpByProvider: (provider) =>
+              this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
+            getTimeoutMs: () => this.#v2Settings?.settings.dispatchTimeoutMs ?? 900_000,
+          },
+          item,
+          reply.answer,
+          "send-and-resume",
+        );
+        if (!outcome.ok && outcome.error) {
+          new Notice(outcome.error, 5_000);
+        }
+      },
+    });
+    this.registerEvent(
+      this.app.workspace.on("editor-change", (editor, info) => {
+        if (this.#stopping || !info.file) return;
+        const path = info.file.path;
+        this.#lastActiveReplyPath = path;
+        const text = editor.getValue();
+        const cursorLine = typeof editor.getCursor === "function" ? editor.getCursor().line : undefined;
+        void this.#replyWatcher?.onDocumentChanged(path, text, cursorLine).catch(() => undefined);
+        this.#triPane?.notifyJournalMutated(path);
+      }),
+    );
+    this.registerEvent(
+      this.app.workspace.on("file-open", (file) => {
+        if (this.#stopping || !file || !(file instanceof TFile) || file.extension !== "md") return;
+        const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const editorText = activeView?.file?.path === file.path ? activeView.editor?.getValue() : undefined;
+        if (typeof editorText === "string") {
+          this.#replyWatcher?.seedDocument(file.path, editorText);
+          return;
+        }
+        void this.app.vault.cachedRead(file)
+          .then((content) => {
+            if (!this.#stopping) this.#replyWatcher?.seedDocument(file.path, content);
+          })
+          .catch(() => undefined);
+      }),
+    );
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => {
+        if (this.#stopping) return;
+        const currentPath = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+        if (this.#lastActiveReplyPath && this.#lastActiveReplyPath !== currentPath) {
+          const prevPath = this.#lastActiveReplyPath;
+          void this.#replyWatcher?.flushPending(prevPath).catch(() => undefined);
+        }
+        this.#lastActiveReplyPath = currentPath;
+      }),
+    );
+    this.registerEditorSuggest(
+      new AgentAtEditorSuggest({
+        app: this.app,
+        getInstalledProviders: () => this.#agentDeckRuntime?.snapshot.installedProviders ?? [],
+        getCustomAcpProviders: () => this.#v2Settings?.settings.customAcpProviders ?? [],
+      }),
+    );
+    const resolveEditorFilePath = (state?: EditorState): string | undefined => {
+      if (state && editorInfoField) {
+        try {
+          const info = state.field(editorInfoField, false);
+          if (info?.file?.path) return info.file.path;
+        } catch {
+          // Fall back to active view below when editorInfoField is absent
+        }
+      }
+      return this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+    };
+    const sharedJournalDocField = createJournalDocField(resolveEditorFilePath);
+    const replyCursorListener = EditorView.updateListener.of((update) => {
+      if (this.#stopping) return;
+      const path = resolveEditorFilePath(update.state);
+      if (!path) return;
+      const cursorLine = update.state.doc.lineAt(update.state.selection.main.head).number - 1;
+      const prev = this.#lastEditedCursorLine;
+      const leftPreviousLine = Boolean(prev && prev.path === path && prev.lineNumber !== cursorLine);
+      if (leftPreviousLine && prev && this.#v2Queue && this.#v2TextPort) {
+        const left = prev;
+        this.#lastEditedCursorLine = update.docChanged
+          ? Object.freeze({ path, lineNumber: cursorLine })
+          : undefined;
+        const parsedDoc = update.state.field(sharedJournalDocField, false);
+        const section = parsedDoc?.sections.find(
+          (s) => left.lineNumber >= s.startLine && left.lineNumber <= s.endLine,
+        );
+        const underTodos = Boolean(section && /todo|待办/i.test(section.heading));
+        void normalizeLineOnLeave(
+          this.#v2Queue,
+          this.#v2TextPort,
+          left.path,
+          left.lineNumber,
+          underTodos,
+        ).catch(() => undefined);
+      } else if (update.docChanged) {
+        this.#lastEditedCursorLine = Object.freeze({ path, lineNumber: cursorLine });
+      }
+      if ((!update.docChanged && update.selectionSet) || (update.docChanged && leftPreviousLine)) {
+        void this.#replyWatcher?.onCursorMoved(path, cursorLine).catch(() => undefined);
+      }
+    });
+    this.registerEditorExtension([
+      sharedJournalDocField,
+      createLineHighlighterExtension(),
+      createInlineWidgetsExtension({
+        journalDocField: sharedJournalDocField,
+        getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+        getActiveSessions: () => this.#agentDeckRuntime?.snapshot.todaySessions ?? [],
+        getDispatchJobs: () => this.#acpDispatcher?.jobs ?? [],
+        getLocale: () => this.#requireMessages().locale,
+        subscribeExternal: (onChange) => {
+          const unsubDeck = this.#agentDeckRuntime?.subscribe(() => onChange());
+          const unsubDisp = this.#acpDispatcher?.subscribe(() => onChange());
+          return () => {
+            unsubDeck?.();
+            unsubDisp?.();
+          };
+        },
+        onDispatchLine: (payload, shiftKey) => {
+          if (shiftKey) return this.#openDispatchModalForTask(payload);
+          const defaultProvider = this.#v2Settings?.settings.primaryAgents[0] ?? "claude";
+          return this.#onTaskDroppedOnAgent(payload, defaultProvider, false);
+        },
+        onCancelJob: (jobId) => {
+          this.#acpDispatcher?.cancel(jobId);
+        },
+        onRetryJob: async (jobId) => {
+          await this.#acpDispatcher?.retry(jobId);
+        },
+        onSessionDroppedOnLine: (path, lineNumber, session, altKey) =>
+          this.#handleSessionDroppedOnLine(path, lineNumber, session, altKey),
+      }),
+      createFractalKanbanExtension({
+        journalDocField: sharedJournalDocField,
+        stateStore: this.#kanbanStateStore,
+        getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+        getLocale: () => this.#requireMessages().locale,
+        getAvailableProviders: () =>
+          (this.#agentDeckRuntime?.snapshot.installedProviders ?? [])
+            .filter((p) => p.installed)
+            .map((p) => p.catalog.id),
+        getResolvedMirrors: (parentNode) => this.#getResolvedMirrorsSync(parentNode),
+        onMoveCardStatus: (card, nextStatus) => this.#moveKanbanCardStatus(card, nextStatus),
+        onQuickAddChild: (parentNode, title, provider) =>
+          this.#quickAddKanbanChild(parentNode, title, provider),
+        onBulkUpdateStatus: (cards, nextStatus) => this.#bulkUpdateKanbanCards(cards, nextStatus),
+        onOpenWorkbench: (parentNode) => this.#openSquadWorkbenchModal(parentNode.title),
+        onJumpToCard: async (card) => {
+          if (card.lineNumber !== undefined) {
+            await this.#triPane?.navigateToJournalLine(card.sourcePath, card.lineNumber);
+          }
+        },
+      }),
+      createRecordViewsExtension({
+        journalDocField: sharedJournalDocField,
+        stateStore: this.#recordViewStateStore,
+        getActiveFilePath: () => this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+        getLocale: () => this.#requireMessages().locale,
+        onTogglePin: async (path, round) => {
+          if (!this.#v2Queue || !this.#v2TextPort) return;
+          await toggleRoundPin(this.#v2Queue, this.#v2TextPort, path, round.lineNumber);
+          this.#triPane?.notifyJournalMutated(path, round.lineNumber);
+        },
+        onDelegateRound: (task) =>
+          this.#openDispatchModalForTask({
+            path: task.path,
+            lineNumber: task.lineNumber,
+            title: task.title,
+            ...(task.blockId ? { blockId: task.blockId } : {}),
+          }),
+        onOpenSession: async (task) => {
+          const link = task.sessionLinks[0];
+          const found = this.#agentDeckRuntime?.snapshot.allSessions.find(
+            (s) => s.sessionId === link?.sessionId,
+          );
+          if (found) await this.#openSessionTarget(found);
+        },
+        onExport: (format, content, task) => this.#exportRecordView(format, content, task),
+      }),
+      replyCursorListener,
+    ]);
+    this.registerMarkdownPostProcessor(createInlineWidgetsPostProcessor());
+    this.registerMarkdownPostProcessor(
+      createFractalKanbanPostProcessor(
+        this.#kanbanStateStore,
+        () => this.#requireMessages().locale,
+        (parentNode) => this.#getResolvedMirrorsSync(parentNode),
+      ),
+    );
+    this.registerMarkdownPostProcessor(
+      createRecordViewsPostProcessor(this.#recordViewStateStore, () => this.#requireMessages().locale),
+    );
+    this.#agentDeckUnsubscribe = this.#agentDeckRuntime.subscribe((snap) => {
+      if (this.#stopping) return;
+      this.#triPane?.notifySessionsUpdated();
+      this.#emitV2();
+      if (this.#v2Settings?.settings.passiveAutoLogEnabled && snap.todaySessions.length > 0) {
+        void this.#syncPassiveSessionsToDaily(snap.todaySessions).catch((error) =>
+          this.#reportError(error),
+        );
+      }
+    });
+    this.registerView(AGENT_DECK_VIEW_TYPE, createAgentDeckViewFactory({
+      runtime: this.#agentDeckRuntime,
+      getSettings: () => this.#v2Settings!.settings,
+      locale: () => this.#requireMessages().locale,
+      subscribeLocale: (listener) => this.#requireMessages().subscribe(listener),
+      subscribeSettings: (listener) => this.#v2Settings!.subscribe(() => listener()),
+      onOrganizeLayout: () => this.#organizeCurrentJournalLayout(),
+      onArchiveCompleted: () => this.#archiveCompletedAiFromToday(),
+      onJumpToDoing: () => this.#jumpToDoingTask(),
+      onSelectSession: (session) => this.#openSessionTarget(session),
+      onOpenWorkspaceFolder: async (workspacePath) => {
+        await this.#hostPort?.openExternalPath(workspacePath);
+      },
+      onOpenWorkbench: () => this.#openSquadWorkbenchModal(),
+      onOpenDashboard: async () => {
+        await openDashboardView(this.app);
+      },
+      onOpenSettings: () => this.#openPluginSettingsTab(),
+      onTogglePrimaryAgent: (provider) => this.#togglePrimaryAgent(provider),
+      onAddCustomAcp: (config) => this.#addCustomAcpProvider(config),
+      onTogglePassiveAutoLog: (enabled) => this.#setPassiveAutoLog(enabled),
+      onSelectHistoryDate: (dateKey) => this.#openPlannerForDateKey(dateKey),
+      getPendingReplies: () =>
+        collectPendingReplies(
+          this.#agentDeckRuntime?.snapshot.allSessions ?? [],
+          this.#v2JournalDoc,
+        ),
+      onJumpToSource: (path, lineNumber) => this.#triPane?.navigateToJournalLine(path, lineNumber),
+      onSubmitReply: (item, answerText, mode) => this.#submitInboxReply(item, answerText, mode),
+      onTaskDroppedOnAgent: (payload, provider, shiftKey) =>
+        this.#onTaskDroppedOnAgent(payload, provider, shiftKey),
+    }));
+    this.registerView(DASHBOARD_VIEW_TYPE, createDashboardViewFactory({
+      runtime: this.#agentDeckRuntime,
+      getSettings: () => this.#v2Settings!.settings,
+      locale: () => this.#requireMessages().locale,
+      subscribeLocale: (listener) => this.#requireMessages().subscribe(listener),
+      subscribeSettings: (listener) => this.#v2Settings!.subscribe(() => listener()),
+      now: () => this.#requireClock().now(),
+      onOpenDeck: async () => {
+        await openAgentDeckView(this.app);
+      },
+      onCopyBrief: (briefMarkdown) =>
+        this.#copyTextToClipboard(
+          briefMarkdown,
+          this.#insightsMessages().t("insights", "dashboard.noticeCopiedBrief"),
+        ),
+      onSelectHeatmapDate: (dateKey) => this.#openPlannerForDateKey(dateKey),
+      onOpenProjectPage: async (projectName) => {
+        const note = await this.#vaultNoteLookup().readNoteByLink(projectName);
+        if (note) await this.#triPane?.navigateToJournalLine(note.path, 0);
+      },
+      onJumpToSession: async (notePath, blockId) => {
+        await this.#jumpToNoteBlock(notePath, blockId);
+      },
+      onOverrideProjectAttribution: (sessionOrWorkspaceKey, newProjectName) =>
+        this.#overrideProjectAttribution(sessionOrWorkspaceKey, newProjectName),
+    }));
+    if (typeof this.addStatusBarItem === "function") {
+      const statusItemEl = this.addStatusBarItem();
+      const popoverHostEl = statusItemEl.ownerDocument?.body;
+      if (popoverHostEl) {
+        this.#statusPopover = mountStatusBarPopover({
+          statusItemEl,
+          popoverHostEl,
+          runtime: this.#agentDeckRuntime,
+          locale: this.#requireMessages().locale,
+          onOpenDeck: async () => {
+            await openAgentDeckView(this.app);
+          },
+          onRescan: () => this.#scanAgentSessionsCommand(),
+          onSelectSession: (session) => this.#openSessionTarget(session),
+        });
+        this.#statusPopoverLocaleUnsub = this.#requireMessages().subscribe((locale) => {
+          this.#statusPopover?.setLocale(locale);
+        });
+      }
+    }
+    registerSpiralDayProtocolHandler(this, {
+      openDeck: async () => {
+        await openAgentDeckView(this.app);
+      },
+      rescan: () => this.#scanAgentSessionsCommand(),
+      openDashboard: async () => {
+        await openDashboardView(this.app);
+      },
+      openWorkbench: () => this.#openSquadWorkbenchModal(),
+      jumpToLine: async (file, line) => {
+        if (this.#triPane) await this.#triPane.navigateToJournalLine(file, line);
+        else await this.#requireNavigator().openLine(file, line);
+      },
+      onError: (error) => this.#reportError(error),
+    });
     this.registerView(PLANNER_VIEW_TYPE, createPlannerViewFactory({
       runtime: this.#projectionRuntime,
-      defaultLogicalDate: () => logicalDateAt(this.#requireClock()),
+      defaultLogicalDate: () => this.#effectiveTodayDate(),
       copySummary: (summary) => copyPlannerSummary({ summary }),
       insertPrimaryPlan: () => this.#insertPrimaryPlan(),
       openPrimary: async (path) => {
@@ -338,14 +946,36 @@ export default class SpiralDayPlugin extends Plugin {
       dispatchPlannerProgress: (intent) => this.#dispatchPlannerProgress(intent),
       locale: () => this.#requireMessages().locale,
       subscribeLocale: (listener) => this.#requireMessages().subscribe(listener),
-      resolveContext: (logicalDate, leaf) => ({
-        logicalDate,
-        bounds: {
-          startMinutes: this.#requirePluginData().data.settings.chartStartHour * 60,
-          endMinutes: this.#requirePluginData().data.settings.chartEndHour * 60,
+      v2: {
+        getSnapshot: (logicalDate) => this.#currentV2Snapshot(logicalDate),
+        subscribe: (listener) => this.#subscribeV2(listener),
+        onStartPomodoro: (preset, customMinutes, boundTask) =>
+          this.#startV2Pomodoro(preset, customMinutes, boundTask),
+        onStopPomodoro: () => this.#stopV2Pomodoro(false),
+        onJumpToLine: async (path, lineNumber) => {
+          if (this.#triPane) {
+            await this.#triPane.navigateToJournalLine(path, lineNumber);
+          } else {
+            await this.#requireNavigator().openLine(path, lineNumber);
+          }
         },
-        hostContext: hostContextFor(leaf, this.app.workspace.rightSplit),
-      }),
+        onCycleStatus: (task, nextStatus) => this.#applyTaskStatus(task, nextStatus),
+        onTaskAction: (action) => this.#handleV2TaskAction(action),
+        onSelectSession: (span) => {
+          void this.#focusSessionInAgentDeck(span.sessionId).catch((error) => this.#reportError(error));
+        },
+      },
+      resolveContext: (logicalDate, leaf) => {
+        const cutoff = this.#resolveEffectiveScheduleConfig();
+        return {
+          logicalDate,
+          bounds: {
+            startMinutes: cutoff.startHour * 60,
+            endMinutes: cutoff.endHour * 60,
+          },
+          hostContext: hostContextFor(leaf, this.app.workspace.rightSplit),
+        };
+      },
     }));
     this.registerView(ACTIVE_TASK_VIEW_TYPE, createActiveTaskViewFactory({
       subscribe: (listener) => this.#requireExecution().subscribe(listener),
@@ -373,7 +1003,7 @@ export default class SpiralDayPlugin extends Plugin {
       "shell",
       this.#requireMessages().t("planner", "ribbon.openPlanner"),
       () => {
-        void openPlannerView(this.app, logicalDateAt(this.#requireClock()))
+        void openPlannerView(this.app, this.#effectiveTodayDate())
           .then(() => {
             if (this.#planSnapshot?.state === "missing") {
               new Notice(
@@ -386,6 +1016,13 @@ export default class SpiralDayPlugin extends Plugin {
             }
           })
           .catch((error) => this.#reportError(error));
+      },
+    );
+    this.#agentDeckRibbon = this.addRibbonIcon(
+      "bot",
+      this.#requireMessages().t("planner", "v2.cmdOpenAgentDeck"),
+      () => {
+        void openAgentDeckView(this.app).catch((error) => this.#reportError(error));
       },
     );
     this.addSettingTab(new SpiralDaySettingTab({
@@ -403,6 +1040,14 @@ export default class SpiralDayPlugin extends Plugin {
       planSnapshot: () => this.#planSnapshot,
       subscribePlan: (listener) => this.#subscribePlan(listener),
       hostDailyNote: () => this.#hostDailyNote,
+      v2: {
+        settings: () => this.#v2Settings!.settings,
+        update: async (patch) => {
+          const updated = await this.#v2Settings!.update(patch);
+          this.#emitV2();
+          return updated;
+        },
+      },
       onError: (error) => this.#reportError(error),
     }));
     registerExecutionEditorMenu({
@@ -425,6 +1070,87 @@ export default class SpiralDayPlugin extends Plugin {
       dispatch: (expected, editor, info) => this.#dispatchEditorAction(expected.kind, editor, info),
       onError: (error) => this.#reportError(error),
     });
+    registerV2DelegateEditorMenu({
+      plugin: this,
+      enabled: () => !this.#stopping,
+      canDelegateLine: (editor, info) => {
+        if (!info.file) return false;
+        const lineText = editor.getLine(editor.getCursor().line).trim();
+        return lineText.length > 0 && !/^#{1,6}\s/.test(lineText) && lineText !== "---";
+      },
+      titleDelegateDefault: () => this.#kanbanMessages().t("kanban", "menu.delegateDefault"),
+      titleDelegateChooseModel: () => this.#kanbanMessages().t("kanban", "menu.delegateChooseModel"),
+      onDelegateDefault: async (editor, info) => {
+        if (!info.file) return;
+        const lineNumber = editor.getCursor().line;
+        const lineText = editor.getLine(lineNumber);
+        const parsed = parseV2ListLine(lineText);
+        const defaultProvider =
+          parsed?.mention?.provider
+          ?? this.#v2Settings?.settings.primaryAgents[0]
+          ?? "claude";
+        await this.#onTaskDroppedOnAgent(
+          {
+            path: info.file.path,
+            lineNumber,
+            title: parsed?.title ?? lineText.trim(),
+            ...(parsed?.blockId ? { blockId: parsed.blockId } : {}),
+          },
+          defaultProvider,
+          false,
+        );
+      },
+      onDelegateChooseModel: async (editor, info) => {
+        if (!info.file) return;
+        const lineNumber = editor.getCursor().line;
+        const lineText = editor.getLine(lineNumber);
+        const parsed = parseV2ListLine(lineText);
+        await this.#openDispatchModalForTask({
+          path: info.file.path,
+          lineNumber,
+          title: parsed?.title ?? lineText.trim(),
+          ...(parsed?.blockId ? { blockId: parsed.blockId } : {}),
+        });
+      },
+      onError: (error) => this.#reportError(error),
+    });
+
+    this.#v2Commands = new V2JournalCommandRegistry({
+      plugin: this,
+      titles: () => this.#v2CommandTitles(),
+      organizeLayout: () => this.#organizeCurrentJournalLayout(),
+      archiveCompletedAi: () => this.#archiveCompletedAiFromToday(),
+      togglePomodoro: () => this.#togglePomodoroCommand(),
+      confirmReviewTask: () => this.#confirmActiveReviewTask(),
+      openAgentDeck: async () => {
+        await openAgentDeckView(this.app);
+      },
+      scanAgentSessions: () => this.#scanAgentSessionsCommand(),
+      togglePassiveAutoLog: () => this.#setPassiveAutoLog(!(this.#v2Settings?.settings.passiveAutoLogEnabled ?? false)),
+      openWorkbench: () => this.#openSquadWorkbenchModal(),
+      dispatchActiveTask: () => this.#dispatchActiveCursorTaskCommand(),
+      toggleFractalKanban: () => this.#toggleActiveBlockKanbanCommand(),
+      dreamingReview: () => this.#runDreamingReviewCommand(),
+      memoryHealth: () => this.#runMemoryHealthCommand(),
+      openDashboard: async () => {
+        await openDashboardView(this.app);
+      },
+      copyCollaborationBrief: () => this.#copyCollaborationBriefCommand(),
+      securityReplay7d: () => this.#runSecurityReplayCommand(7),
+      securityReplay30d: () => this.#runSecurityReplayCommand(30),
+      recomputeGuardrailCache: () => this.#recomputeGuardrailCacheCommand(),
+      toggleStatusPopover: () => this.#toggleStatusPopoverCommand(),
+      onError: (error) => this.#reportError(error),
+    });
+    this.#v2Commands.start();
+
+    if (typeof this.app.workspace.onLayoutReady === "function") {
+      this.app.workspace.onLayoutReady(() => {
+        if (!this.#stopping && this.#v2Settings?.settings.agentDeckEnabled) {
+          this.#agentDeckRuntime?.scheduleLazyStart(1_200, 30_000);
+        }
+      });
+    }
 
     if (this.#pluginData.data.settings.executionEnabled) {
       await this.#activateExecution(true);
@@ -436,8 +1162,35 @@ export default class SpiralDayPlugin extends Plugin {
   override onunload(): void {
     if (this.#stopping) return;
     this.#stopping = true;
+    this.#clearPomodoroTimer();
+    this.#activeHighlightDispose?.();
+    this.#activeHighlightDispose = undefined;
+    for (const unsub of this.#triPaneUnsubs.splice(0)) unsub();
+    this.#triPane?.dispose();
+    this.#replyWatcher?.dispose();
+    this.#squadOrchestrator?.dispose();
+    this.#acpDispatcher?.dispose();
+    this.#guardrailEnforcer?.clearCache();
+    this.#menubarBridge?.dispose();
+    this.#statusPopoverLocaleUnsub?.();
+    this.#statusPopoverLocaleUnsub = undefined;
+    this.#statusPopover?.destroy();
+    this.#statusPopover = undefined;
+    this.#kanbanStateStore?.clear();
+    this.#recordViewStateStore?.clear();
+    this.#v2SettingsUnsub?.();
+    this.#v2SettingsUnsub = undefined;
+    this.#resolvedMirrorsCache.clear();
+    this.#mirrorHydratingKeys.clear();
+    this.#v2HistoricalJournalCache.clear();
+    this.#v2HistoricalJournalLoading.clear();
+    this.#lastEditedCursorLine = undefined;
+    this.#agentDeckUnsubscribe?.();
+    this.#agentDeckUnsubscribe = undefined;
+    this.#agentDeckRuntime?.dispose();
     this.#executionEntry?.stop();
     this.#commands?.stop();
+    this.#v2Commands?.stop();
     void this.#shutdown().catch((error: unknown) => {
       console.error("Spiral Day unload", error);
     });
@@ -689,6 +1442,9 @@ export default class SpiralDayPlugin extends Plugin {
   async #updateSettings(patch: Partial<PluginSettings>): Promise<void> {
     await this.#requireProjectionRuntime().updateSettings(patch);
     if (patch.language) this.#requireMessages().setLocale(patch.language);
+    if (patch.chartStartHour !== undefined || patch.chartEndHour !== undefined) {
+      this.#refreshOpenPlannerContexts();
+    }
     await this.#execution?.refresh();
     this.#requestReviewRefresh();
   }
@@ -715,20 +1471,24 @@ export default class SpiralDayPlugin extends Plugin {
     const title = this.#requireMessages().t("planner", "ribbon.openPlanner");
     this.#plannerRibbon?.setAttribute("aria-label", title);
     this.#plannerRibbon?.setAttribute("title", title);
+    const deckTitle = this.#requireMessages().t("planner", "v2.cmdOpenAgentDeck");
+    this.#agentDeckRibbon?.setAttribute("aria-label", deckTitle);
+    this.#agentDeckRibbon?.setAttribute("title", deckTitle);
     this.#commands?.refresh();
+    this.#v2Commands?.refresh();
   }
 
   #connectTodayPlan(): void {
     this.#planConnection = this.#requireProjectionRuntime().connect(
-      { logicalDate: logicalDateAt(this.#requireClock()) },
+      { logicalDate: this.#effectiveTodayDate() },
       (snapshot) => {
         this.#planSnapshot = snapshot;
-        const today = logicalDateAt(this.#requireClock());
+        const today = this.#effectiveTodayDate();
         if (!sameDate(snapshot.revision.logicalDate, today)) {
           queueMicrotask(() => {
             if (this.#stopping) return;
             const current = this.#planSnapshot;
-            const currentToday = logicalDateAt(this.#requireClock());
+            const currentToday = this.#effectiveTodayDate();
             if (current && !sameDate(current.revision.logicalDate, currentToday)) {
               this.#planConnection?.setContext({ logicalDate: currentToday });
             }
@@ -736,6 +1496,7 @@ export default class SpiralDayPlugin extends Plugin {
           return;
         }
         for (const listener of [...this.#planListeners]) listener(snapshot);
+        if (this.#v2Listeners.size > 0) void this.#refreshV2Journal();
         this.#requestReviewRefresh();
       },
       true,
@@ -745,7 +1506,7 @@ export default class SpiralDayPlugin extends Plugin {
   #subscribePlan(listener: (snapshot: RuntimeSnapshot<RuntimePlanProjection>) => void): Unsubscribe {
     this.#planListeners.add(listener);
     const snapshot = this.#planSnapshot;
-    if (snapshot && sameDate(snapshot.revision.logicalDate, logicalDateAt(this.#requireClock()))) {
+    if (snapshot && sameDate(snapshot.revision.logicalDate, this.#effectiveTodayDate())) {
       listener(snapshot);
     }
     return () => this.#planListeners.delete(listener);
@@ -927,7 +1688,7 @@ export default class SpiralDayPlugin extends Plugin {
       const outcome = await insertPrimaryPlan({
         app: this.app,
         locale: () => messages.locale,
-        today: () => logicalDateAt(clock),
+        today: () => this.#effectiveTodayDate(),
         configuration: () => ({
           folder: pluginData.data.settings.dailyNoteFolder,
           format: pluginData.data.settings.dailyNoteFormat,
@@ -952,7 +1713,7 @@ export default class SpiralDayPlugin extends Plugin {
     const clock = this.#clock;
     const pluginData = this.#pluginData;
     if (!clock || !pluginData) return null;
-    const resolved = resolveDailyNotePath(logicalDateAt(clock), {
+    const resolved = resolveDailyNotePath(this.#effectiveTodayDate(), {
       folder: pluginData.data.settings.dailyNoteFolder,
       format: pluginData.data.settings.dailyNoteFormat,
     });
@@ -973,7 +1734,1481 @@ export default class SpiralDayPlugin extends Plugin {
     new Notice(this.#messages?.t("execution", "error.generic") ?? "Spiral Day could not complete that action.", 5_000);
   }
 
+  #v2CommandTitles(): {
+    readonly organizeLayout: string;
+    readonly archiveCompletedAi: string;
+    readonly togglePomodoro: string;
+    readonly confirmReviewTask: string;
+    readonly openAgentDeck: string;
+    readonly scanAgentSessions: string;
+    readonly togglePassiveAutoLog: string;
+    readonly openWorkbench: string;
+    readonly dispatchActiveTask: string;
+    readonly toggleFractalKanban: string;
+    readonly dreamingReview: string;
+    readonly memoryHealth: string;
+    readonly openDashboard: string;
+    readonly copyCollaborationBrief: string;
+    readonly securityReplay7d: string;
+    readonly securityReplay30d: string;
+    readonly recomputeGuardrailCache: string;
+    readonly toggleStatusPopover: string;
+  } {
+    const messages = this.#requireMessages();
+    return {
+      organizeLayout: messages.t("planner", "v2.cmdOrganizeLayout"),
+      archiveCompletedAi: messages.t("planner", "v2.cmdArchiveCompletedAi"),
+      togglePomodoro: messages.t("planner", "v2.cmdTogglePomodoro"),
+      confirmReviewTask: messages.t("planner", "v2.cmdConfirmReviewTask"),
+      openAgentDeck: messages.t("planner", "v2.cmdOpenAgentDeck"),
+      scanAgentSessions: messages.t("planner", "v2.cmdScanAgentSessions"),
+      togglePassiveAutoLog: messages.t("planner", "v2.cmdTogglePassiveAutoLog"),
+      openWorkbench: messages.t("planner", "v2.cmdOpenWorkbench"),
+      dispatchActiveTask: messages.t("planner", "v2.cmdDispatchActiveTask"),
+      toggleFractalKanban: messages.t("planner", "v2.cmdToggleFractalKanban"),
+      dreamingReview: messages.t("planner", "v2.cmdDreamingReview"),
+      memoryHealth: messages.t("planner", "v2.cmdMemoryHealth"),
+      openDashboard: messages.t("planner", "v2.cmdOpenDashboard"),
+      copyCollaborationBrief: messages.t("planner", "v2.cmdCopyCollaborationBrief"),
+      securityReplay7d: messages.t("planner", "v2.cmdSecurityReplay7d"),
+      securityReplay30d: messages.t("planner", "v2.cmdSecurityReplay30d"),
+      recomputeGuardrailCache: messages.t("planner", "v2.cmdRecomputeGuardrailCache"),
+      toggleStatusPopover: messages.t("planner", "v2.cmdToggleStatusPopover"),
+    };
+  }
+
+  #subscribeV2(listener: () => void): () => void {
+    this.#v2Listeners.add(listener);
+    void this.#refreshV2Journal();
+    return () => {
+      this.#v2Listeners.delete(listener);
+    };
+  }
+
+  #emitV2(): void {
+    if (this.#stopping) return;
+    for (const listener of [...this.#v2Listeners]) listener();
+  }
+
+  #kanbanMessages(): KanbanMessages {
+    return createMessages({
+      locale: this.#requireMessages().locale,
+      namespaces: { kanban: kanbanNamespace },
+    }) as unknown as KanbanMessages;
+  }
+
+  #insightsMessages(): InsightsMessages {
+    return createMessages({
+      locale: this.#requireMessages().locale,
+      namespaces: { insights: insightsNamespace },
+    }) as unknown as InsightsMessages;
+  }
+
+  #resolveEffectiveScheduleConfig(): DayCutoffConfig {
+    const baseSettings = this.#pluginData?.data.settings;
+    const baseStart = baseSettings?.chartStartHour ?? 5;
+    const baseEnd = baseSettings?.chartEndHour ?? 21;
+    const v2 = this.#v2Settings?.settings;
+    if (!v2) {
+      return Object.freeze({ preset: "custom", startHour: baseStart, endHour: baseEnd, cutoffHour: 0 });
+    }
+    return resolveDayCutoffConfig(v2.schedulePreset, {
+      startHour: baseStart,
+      endHour: v2.customEndHour > 24 ? v2.customEndHour : baseEnd,
+      cutoffHour: v2.dayCutoffHour,
+    });
+  }
+
+  #effectiveTodayDate(): LogicalDate {
+    const clock = this.#requireClock();
+    const parts = zonedTimeParts(clock.now(), clock.timeZone());
+    const raw: LogicalDate = Object.freeze({ year: parts.year, month: parts.month, day: parts.day });
+    const v2 = this.#v2Settings?.settings;
+    if (!v2 || !v2.journalModeEnabled) return raw;
+    const cutoff = this.#resolveEffectiveScheduleConfig();
+    return resolveEffectiveLogicalDate(raw, parts.hour, cutoff.cutoffHour);
+  }
+
+  #refreshOpenPlannerContexts(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(PLANNER_VIEW_TYPE)) {
+      const view = leaf.view as { onResize?: () => void } | undefined;
+      view?.onResize?.();
+    }
+  }
+
+  #onV2SettingsChanged(next: V2Settings): void {
+    if (this.#lastAgentDeckEnabled !== next.agentDeckEnabled) {
+      this.#lastAgentDeckEnabled = next.agentDeckEnabled;
+      if (next.agentDeckEnabled) {
+        this.#agentDeckRuntime?.scheduleLazyStart(200, 30_000);
+      } else {
+        this.#agentDeckRuntime?.stopPolling();
+      }
+    }
+    if (this.#lastMenuBarBridgeEnabled !== next.menuBarBridgeEnabled) {
+      this.#lastMenuBarBridgeEnabled = next.menuBarBridgeEnabled;
+      if (next.menuBarBridgeEnabled) {
+        this.#menubarBridge?.start();
+        void this.#menubarBridge?.flushNow().catch(() => undefined);
+      } else {
+        this.#menubarBridge?.stop();
+      }
+    }
+    if (this.#clock) {
+      this.#planConnection?.setContext({ logicalDate: this.#effectiveTodayDate() });
+    }
+    this.#refreshOpenPlannerContexts();
+    this.#emitV2();
+  }
+
+  #rerenderOpenAgentDeckLeaves(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(AGENT_DECK_VIEW_TYPE)) {
+      if (leaf.view instanceof AgentDeckItemView) {
+        leaf.view.rerender();
+      }
+    }
+  }
+
+  #openPluginSettingsTab(): void {
+    const settingApi = (
+      this.app as unknown as {
+        readonly setting?: {
+          open?(): void;
+          openTabById?(id: string): void;
+        };
+      }
+    ).setting;
+    settingApi?.open?.();
+    settingApi?.openTabById?.(this.manifest.id);
+  }
+
+  async #focusSessionInAgentDeck(sessionId: string): Promise<void> {
+    const leaf = await openAgentDeckView(this.app);
+    if (leaf?.view instanceof AgentDeckItemView) {
+      leaf.view.focusSession(sessionId);
+    }
+  }
+
+  #mirrorNotePathResolver(): { resolvePath(targetNote: string): string } {
+    return {
+      resolvePath: (targetNote: string) => {
+        const cleaned = targetNote.trim();
+        const candidatePaths = cleaned.toLowerCase().endsWith(".md")
+          ? [cleaned]
+          : [`${cleaned}.md`, cleaned];
+        for (const candidate of candidatePaths) {
+          const abstract = this.app.vault.getAbstractFileByPath(candidate);
+          if (abstract instanceof TFile) return abstract.path;
+        }
+        const match = this.app.vault
+          .getMarkdownFiles()
+          .find(
+            (f) =>
+              f.basename.toLowerCase() === cleaned.toLowerCase()
+              || f.path.toLowerCase().endsWith(`/${cleaned.toLowerCase()}.md`),
+          );
+        return match?.path ?? (cleaned.toLowerCase().endsWith(".md") ? cleaned : `${cleaned}.md`);
+      },
+    };
+  }
+
+  #getResolvedMirrorsSync(parentNode: JournalTaskNode): readonly ResolvedMirrorCard[] {
+    if (parentNode.mirrorRefs.length === 0) return Object.freeze([]);
+    const cacheKey = `${parentNode.path}::${parentNode.blockId ?? parentNode.lineNumber}::${parentNode.mirrorRefs.map((r) => `${r.targetNote}#${r.targetBlockId}`).join("|")}`;
+    const cached = this.#resolvedMirrorsCache.get(cacheKey);
+    if (cached) return cached;
+    if (!this.#mirrorHydratingKeys.has(cacheKey) && this.#v2TextPort) {
+      this.#mirrorHydratingKeys.add(cacheKey);
+      const port = this.#v2TextPort;
+      const resolver = this.#mirrorNotePathResolver();
+      void Promise.all(parentNode.mirrorRefs.map((ref) => resolveMirrorCard(port, ref, resolver)))
+        .then((resolved) => {
+          this.#mirrorHydratingKeys.delete(cacheKey);
+          if (this.#stopping) return;
+          this.#resolvedMirrorsCache.set(cacheKey, Object.freeze(resolved));
+          const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+          const cmView = (activeView?.editor as unknown as { cm?: { dispatch(tr: unknown): void } } | undefined)?.cm;
+          if (cmView) {
+            try {
+              cmView.dispatch({ effects: refreshFractalKanbanEffect.of(undefined) });
+            } catch {
+              // ignore if CM6 view is mid-update
+            }
+          }
+        })
+        .catch(() => {
+          this.#mirrorHydratingKeys.delete(cacheKey);
+        });
+    }
+    return Object.freeze([]);
+  }
+
+  async #exportRecordView(
+    format: RecordExportFormat,
+    content: string,
+    task: JournalTaskNode,
+  ): Promise<void> {
+    const noticeMsg = this.#kanbanMessages().t("kanban", "records.exportedNotice", {
+      format: format.toUpperCase(),
+    });
+    if ((format === "html" || format === "pdf-print-html") && this.#v2Queue && this.#v2TextPort) {
+      const safeSlug = task.title
+        .replace(/[^a-zA-Z0-9\u4e00-\u9fff._-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 40) || "records";
+      const ext = format === "pdf-print-html" ? "print.html" : "html";
+      const exportPath = `Agent Deck/导出/${safeSlug}.${ext}`;
+      const port = this.#v2TextPort;
+      await this.#v2Queue.enqueue(exportPath, async () => {
+        const existing = await port.read(exportPath);
+        if (existing === undefined && port.create) {
+          await port.create(exportPath, content);
+        } else if (existing !== undefined) {
+          await port.write(exportPath, existing, content);
+        }
+      });
+    }
+    await this.#copyTextToClipboard(content, noticeMsg);
+  }
+
+  async #resolveBlockLineNumber(path: string, blockId?: string): Promise<number> {
+    if (!blockId || !this.#v2TextPort) return 0;
+    const content = await this.#v2TextPort.read(path);
+    if (content === undefined) return 0;
+    const located = locateAnchoredLine(content, { blockId });
+    return located.ok ? located.lineNumber : 0;
+  }
+
+  async #jumpToNoteBlock(notePath: string, blockId?: string): Promise<void> {
+    const lineNumber = await this.#resolveBlockLineNumber(notePath, blockId);
+    if (this.#triPane) {
+      await this.#triPane.navigateToJournalLine(notePath, lineNumber);
+    } else {
+      await this.#requireNavigator().openLine(notePath, lineNumber);
+    }
+  }
+
+  async #runCopilotSquadPlan(goal: string, presetId: SquadPresetId): Promise<string> {
+    const readiness = (this.#agentDeckRuntime?.snapshot.installedProviders ?? []).map((p) =>
+      Object.freeze({ provider: p.catalog.id, installed: p.installed }),
+    );
+    const fallbackSubtasks = splitGoalBySquadTemplate(goal, presetId, readiness);
+    const fallbackJson = JSON.stringify({ subtasks: fallbackSubtasks }, null, 2);
+
+    if (!this.#acpDispatcher || !this.#hostPort?.isDesktop) {
+      return fallbackJson;
+    }
+    const readyProvider = readiness.find((r) => r.installed)?.provider;
+    if (!readyProvider) return fallbackJson;
+
+    const prompt = [
+      `Break the following goal into 2-4 parallelizable subtasks for squad preset "${presetId}".`,
+      `Goal: ${goal}`,
+      `Return STRICT JSON only: { "subtasks": [{ "id": "sub-1", "title": "...", "roleId": "backend|frontend|qa|custom", "provider": "${readyProvider}", "batch": 1, "touchPaths": ["src/..."] }] }`,
+    ].join("\n\n");
+
+    try {
+      const outcome = await this.#acpDispatcher.dispatch({
+        provider: readyProvider,
+        permissionMode: "plan",
+        destination: "background",
+        prompt,
+        title: `Copilot Squad Split: ${goal.slice(0, 48)}`,
+      });
+      const stdout = outcome.ok ? outcome.job.stdout?.trim() : "";
+      return stdout && stdout.includes("[") ? stdout : fallbackJson;
+    } catch {
+      return fallbackJson;
+    }
+  }
+
+  async #loadHistoricalJournal(logicalDate: LogicalDate, dateKey: string): Promise<void> {
+    if (this.#stopping || this.#v2HistoricalJournalLoading.has(dateKey) || !this.#v2TextPort || !this.#pluginData) {
+      return;
+    }
+    this.#v2HistoricalJournalLoading.add(dateKey);
+    try {
+      const settings = this.#pluginData.data.settings;
+      const resolved = resolveDailyNotePath(logicalDate, {
+        folder: settings.dailyNoteFolder,
+        format: settings.dailyNoteFormat,
+      });
+      if (!resolved.ok) return;
+      const dailyPath = resolved.path;
+      const content = await this.#v2TextPort.read(dailyPath);
+      if (this.#stopping) return;
+      const parsed = content !== undefined
+        ? parseJournalDocument(dailyPath, content)
+        : parseJournalDocument(dailyPath, "");
+      this.#v2HistoricalJournalCache.set(dateKey, parsed);
+      this.#emitV2();
+    } finally {
+      this.#v2HistoricalJournalLoading.delete(dateKey);
+    }
+  }
+
+  async #refreshV2Journal(): Promise<void> {
+    if (this.#stopping) return;
+    this.#resolvedMirrorsCache.clear();
+    const path = this.#primaryPath();
+    if (!path || !this.#v2TextPort) {
+      this.#v2JournalDoc = undefined;
+      return;
+    }
+    const content = await this.#v2TextPort.read(path);
+    if (this.#stopping) return;
+    this.#v2JournalDoc = content === undefined ? undefined : parseJournalDocument(path, content);
+    this.#emitV2();
+  }
+
+  #currentV2Snapshot(logicalDate?: LogicalDate): PlannerV2Snapshot | undefined {
+    const clock = this.#clock;
+    const pluginData = this.#pluginData;
+    const v2Settings = this.#v2Settings?.settings;
+    if (!clock || !pluginData || !v2Settings) return undefined;
+
+    const effectiveToday = this.#effectiveTodayDate();
+    const targetDate = logicalDate ?? effectiveToday;
+    const targetDateKey = `${String(targetDate.year).padStart(4, "0")}-${String(targetDate.month).padStart(2, "0")}-${String(targetDate.day).padStart(2, "0")}`;
+    const isToday = sameDate(targetDate, effectiveToday);
+
+    let doc: JournalDocument | undefined;
+    if (isToday) {
+      doc = this.#v2JournalDoc;
+      if (!doc && this.#v2TextPort) {
+        const resolved = resolveDailyNotePath(targetDate, {
+          folder: pluginData.data.settings.dailyNoteFolder,
+          format: pluginData.data.settings.dailyNoteFormat,
+        });
+        doc = parseJournalDocument(resolved.ok ? resolved.path : `${targetDateKey}.md`, "");
+      }
+    } else {
+      doc = this.#v2HistoricalJournalCache.get(targetDateKey);
+      if (!doc) {
+        void this.#loadHistoricalJournal(targetDate, targetDateKey);
+        const resolved = resolveDailyNotePath(targetDate, {
+          folder: pluginData.data.settings.dailyNoteFolder,
+          format: pluginData.data.settings.dailyNoteFormat,
+        });
+        doc = parseJournalDocument(resolved.ok ? resolved.path : `${targetDateKey}.md`, "");
+      }
+    }
+    if (!doc) return undefined;
+
+    const journalSpans = extractInnerTrackSpansFromJournal(doc);
+    const liveSpans = this.#agentDeckRuntime?.innerTrackSpansForDateKey(targetDateKey) ?? [];
+    const seenSessionIds = new Set(journalSpans.map((s) => s.sessionId));
+    const mergedSpans: InnerTrackSpan[] = [...journalSpans];
+    for (const span of liveSpans) {
+      if (!seenSessionIds.has(span.sessionId)) {
+        seenSessionIds.add(span.sessionId);
+        mergedSpans.push(span);
+      }
+    }
+    return Object.freeze({
+      journal: doc,
+      innerTracks: Object.freeze(mergedSpans),
+      pomodoroState: isToday ? this.#pomodoroState : createIdlePomodoroState(),
+      nowEpochMs: clock.now(),
+      defaultDurationMinutes: pluginData.data.settings.defaultDurationMinutes,
+      defaultCustomPomodoroMinutes: v2Settings.defaultPomodoroMinutes,
+      journalModeEnabled: v2Settings.journalModeEnabled,
+      schedulePreset: v2Settings.schedulePreset,
+      dayCutoffHour: v2Settings.dayCutoffHour,
+    });
+  }
+
+  #currentLocalMinutesOfDay(): number {
+    const clock = this.#requireClock();
+    const nowMs = clock.now();
+    const parts = zonedTimeParts(nowMs, clock.timeZone());
+    const rawMinutes = parts.hour * 60 + parts.minute + ((nowMs % 60_000) + 60_000) % 60_000 / 60_000;
+    const v2 = this.#v2Settings?.settings;
+    if (!v2) return rawMinutes;
+    return mapToExtendedDayMinute(rawMinutes, this.#resolveEffectiveScheduleConfig());
+  }
+
+  #clearPomodoroTimer(): void {
+    if (this.#pomodoroTimer !== undefined) {
+      clearInterval(this.#pomodoroTimer);
+      this.#pomodoroTimer = undefined;
+    }
+  }
+
+  #ensurePomodoroTimer(): void {
+    if (this.#pomodoroTimer !== undefined || this.#stopping) return;
+    this.#pomodoroTimer = setInterval(() => {
+      if (this.#stopping || !this.#pomodoroState.active) {
+        this.#clearPomodoroTimer();
+        return;
+      }
+      const clock = this.#clock;
+      if (!clock) return;
+      const projection = projectPomodoro(this.#pomodoroState, clock.now());
+      if (projection.finished) {
+        void this.#stopV2Pomodoro(true).catch((error) => this.#reportError(error));
+        return;
+      }
+      this.#emitV2();
+    }, 1_000);
+  }
+
+  async #startV2Pomodoro(
+    preset: PomodoroPreset,
+    customMinutes?: number,
+    boundTask?: PomodoroBoundTask,
+  ): Promise<void> {
+    const clock = this.#requireClock();
+    const nowEpochMs = clock.now();
+    const startMinutesOfDay = this.#currentLocalMinutesOfDay();
+    const input = {
+      preset,
+      ...(customMinutes !== undefined ? { customMinutes } : {}),
+      startedAtEpochMs: nowEpochMs,
+      startMinutesOfDay,
+      ...(boundTask ? { boundTask } : {}),
+    };
+
+    if (this.#pomodoroState.active) {
+      const switched = switchPomodoroTask(this.#pomodoroState, input, nowEpochMs);
+      this.#pomodoroState = switched.nextState;
+      await this.#persistPomodoroSettlement(switched.settlement);
+      if (switched.pausePreviousTask && this.#v2Queue && this.#v2TextPort) {
+        const prev = switched.pausePreviousTask;
+        await updateTaskStatus(
+          this.#v2Queue,
+          this.#v2TextPort,
+          prev.path,
+          {
+            ...(prev.blockId !== undefined ? { blockId: prev.blockId } : {}),
+            lineNumber: prev.lineNumber,
+          },
+          "PAUSED",
+        );
+      }
+    } else {
+      this.#pomodoroState = startPomodoro(this.#pomodoroState, input);
+    }
+
+    if (boundTask && this.#v2Queue && this.#v2TextPort) {
+      await updateTaskStatus(
+        this.#v2Queue,
+        this.#v2TextPort,
+        boundTask.path,
+        {
+          ...(boundTask.blockId !== undefined ? { blockId: boundTask.blockId } : {}),
+          lineNumber: boundTask.lineNumber,
+        },
+        "DOING",
+      );
+    }
+
+    this.#ensurePomodoroTimer();
+    this.#emitV2();
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticePomodoroStarted", {
+        minutes: this.#pomodoroState.plannedDurationMinutes,
+      }),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #stopV2Pomodoro(completedNaturally: boolean): Promise<void> {
+    this.#clearPomodoroTimer();
+    if (!this.#pomodoroState.active) return;
+    const clock = this.#requireClock();
+    const settlement = settlePomodoro(this.#pomodoroState, clock.now());
+    this.#pomodoroState = settlement.nextState;
+    this.#emitV2();
+
+    if (completedNaturally && this.#v2Settings?.settings.pomodoroChimeEnabled) {
+      playPomodoroChime(typeof window !== "undefined" ? window : null);
+    }
+
+    if (!settlement.shouldWriteBack) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticePomodoroCancelledShort"), 4_000);
+      return;
+    }
+
+    await this.#persistPomodoroSettlement(settlement);
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticePomodoroStopped", {
+        minutes: settlement.elapsedMinutes,
+      }),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #persistPomodoroSettlement(
+    settlement: ReturnType<typeof settlePomodoro>,
+  ): Promise<void> {
+    if (
+      !settlement.shouldWriteBack
+      || !settlement.timingChildLine
+      || settlement.startMinutes === null
+      || settlement.endMinutes === null
+      || !settlement.settledBoundTask
+      || !this.#v2Queue
+      || !this.#v2TextPort
+      || !this.#v2Settings
+    ) {
+      return;
+    }
+    const target = settlement.settledBoundTask;
+    const outcome = await writePomodoroTiming(
+      this.#v2Queue,
+      this.#v2TextPort,
+      target.path,
+      {
+        ...(target.blockId !== undefined ? { blockId: target.blockId } : {}),
+        lineNumber: target.lineNumber,
+      },
+      settlement.timingChildLine,
+      this.#v2Settings.settings.timingWriteStyle,
+      settlement.startMinutes,
+      settlement.endMinutes,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+    }
+  }
+
+  async #togglePomodoroCommand(): Promise<void> {
+    if (this.#pomodoroState.active) {
+      await this.#stopV2Pomodoro(false);
+      return;
+    }
+    const defaultMins = this.#v2Settings?.settings.defaultPomodoroMinutes ?? 25;
+    const preset: PomodoroPreset = defaultMins === 15 ? 15 : defaultMins === 25 ? 25 : "custom";
+    await this.#startV2Pomodoro(preset, preset === "custom" ? defaultMins : undefined);
+  }
+
+  async #applyTaskStatus(task: JournalTaskNode, nextStatus: V2TaskStatus): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await updateTaskStatus(
+      this.#v2Queue,
+      this.#v2TextPort,
+      task.path,
+      {
+        ...(task.blockId !== undefined ? { blockId: task.blockId } : {}),
+        lineNumber: task.lineNumber,
+        expectedLineText: task.rawFirstLine,
+      },
+      nextStatus,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    await this.#refreshV2Journal();
+  }
+
+  async #handleV2TaskAction(action: TaskContextMenuAction): Promise<void> {
+    if (action.kind === "jump-to-line") {
+      await this.#requireNavigator().openLine(action.path, action.lineNumber);
+      return;
+    }
+    if (action.kind === "stop-pomodoro") {
+      await this.#stopV2Pomodoro(false);
+      return;
+    }
+    if (action.kind === "start-pomodoro") {
+      const bound: PomodoroBoundTask = Object.freeze({
+        id: action.task.id,
+        ...(action.task.blockId !== undefined ? { blockId: action.task.blockId } : {}),
+        path: action.task.path,
+        lineNumber: action.task.lineNumber,
+        title: action.task.title,
+        ...(action.task.estimateMinutes !== undefined ? { estimateMinutes: action.task.estimateMinutes } : {}),
+      });
+      await this.#startV2Pomodoro(action.preset, action.customMinutes, bound);
+      return;
+    }
+    if (action.kind === "set-status") {
+      await this.#applyTaskStatus(action.task, action.status);
+      return;
+    }
+    if (action.kind === "set-priority" && this.#v2Queue && this.#v2TextPort) {
+      const outcome = await updateTaskPriority(
+        this.#v2Queue,
+        this.#v2TextPort,
+        action.task.path,
+        {
+          ...(action.task.blockId !== undefined ? { blockId: action.task.blockId } : {}),
+          lineNumber: action.task.lineNumber,
+          expectedLineText: action.task.rawFirstLine,
+        },
+        action.priority,
+      );
+      if (!outcome.ok) {
+        new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+        return;
+      }
+      await this.#refreshV2Journal();
+    }
+  }
+
+  async #organizeCurrentJournalLayout(): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const activeFile = this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path;
+    const targetPath = this.#primaryPath() ?? activeFile;
+    if (!targetPath) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    const outcome = await applyOrganizeJournalLayout(this.#v2Queue, this.#v2TextPort, targetPath);
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    if (!outcome.changed || !outcome.meta) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeOrganizeUnchanged"), 4_000);
+      return;
+    }
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticeOrganized", outcome.meta.counts),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #archiveCompletedAiFromToday(): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort || !this.#v2Settings || !this.#clock) return;
+    const sourcePath = this.#primaryPath();
+    if (!sourcePath) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeArchiveNone"), 4_000);
+      return;
+    }
+    const today = this.#effectiveTodayDate();
+    const dateKey = `${String(today.year).padStart(4, "0")}-${String(today.month).padStart(2, "0")}-${String(today.day).padStart(2, "0")}`;
+    const outcome = await applyArchiveCompletedAiTasks(
+      this.#v2Queue,
+      this.#v2TextPort,
+      sourcePath,
+      this.#v2Settings.settings.archiveNotePath,
+      dateKey,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    if (outcome.archivedCount === 0) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeArchiveNone"), 4_000);
+      return;
+    }
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticeArchived", {
+        count: outcome.archivedCount,
+        duration: formatDurationCompact(outcome.totalMinutes),
+      }),
+      4_000,
+    );
+    await this.#refreshV2Journal();
+  }
+
+  async #confirmActiveReviewTask(): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.file) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeReviewNotFound"), 4_000);
+      return;
+    }
+    const lineNumber = view.editor.getCursor().line;
+    const lineText = view.editor.getLine(lineNumber);
+    if (!/\bTOREVIEW\b/.test(lineText)) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeReviewNotFound"), 4_000);
+      return;
+    }
+    const endMinutes = Math.floor(this.#currentLocalMinutesOfDay());
+    const doc = parseJournalDocument(view.file.path, view.editor.getValue());
+    const findTaskAtLine = (nodes: readonly JournalTaskNode[]): JournalTaskNode | undefined => {
+      for (const n of nodes) {
+        if (n.lineNumber === lineNumber) return n;
+        const child = findTaskAtLine(n.children);
+        if (child) return child;
+      }
+      return undefined;
+    };
+    const taskNode = findTaskAtLine(doc.tasks);
+    let startMinutes = Math.max(0, endMinutes - 15);
+    if (taskNode?.timingBlocks[0]) {
+      startMinutes = taskNode.timingBlocks[0].startMinutes;
+    } else if (taskNode) {
+      const linkedSession = this.#agentDeckRuntime?.snapshot.allSessions.find(
+        (s) =>
+          (taskNode.blockId && s.boundBlockId === taskNode.blockId)
+          || taskNode.sessionLinks.some((link) => link.sessionId === s.sessionId),
+      );
+      if (linkedSession && this.#clock) {
+        const startParts = zonedTimeParts(linkedSession.startedAtEpochMs, this.#clock.timeZone());
+        const sessionStartMin = startParts.hour * 60 + startParts.minute;
+        if (sessionStartMin >= 0 && sessionStartMin < endMinutes) {
+          startMinutes = sessionStartMin;
+        } else if (linkedSession.activeMinutes > 0) {
+          startMinutes = Math.max(0, endMinutes - Math.round(linkedSession.activeMinutes));
+        }
+      } else if (taskNode.estimateMinutes && taskNode.estimateMinutes > 0) {
+        startMinutes = Math.max(0, endMinutes - taskNode.estimateMinutes);
+      }
+    }
+    const outcome = await confirmTaskUnderReview(
+      this.#v2Queue,
+      this.#v2TextPort,
+      view.file.path,
+      { lineNumber, expectedLineText: lineText },
+      startMinutes,
+      endMinutes,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    new Notice(this.#requireMessages().t("planner", "v2.noticeReviewConfirmed"), 4_000);
+    await this.#refreshV2Journal();
+  }
+
+  async #scanAgentSessionsCommand(): Promise<void> {
+    if (!this.#agentDeckRuntime) return;
+    const snap = await this.#agentDeckRuntime.scanNow();
+    new Notice(
+      this.#requireMessages().t("planner", "v2.noticeAgentScanComplete", {
+        count: snap.allSessions.length,
+      }),
+      4_000,
+    );
+  }
+
+  async #setPassiveAutoLog(enabled: boolean): Promise<void> {
+    if (!this.#v2Settings) return;
+    await this.#v2Settings.update({ passiveAutoLogEnabled: enabled });
+    new Notice(
+      this.#requireMessages().t(
+        "planner",
+        enabled ? "v2.noticePassiveAutoLogOn" : "v2.noticePassiveAutoLogOff",
+      ),
+      4_000,
+    );
+    this.#emitV2();
+  }
+
+  async #togglePrimaryAgent(provider: AgentProviderId): Promise<void> {
+    if (!this.#v2Settings) return;
+    const current = [...this.#v2Settings.settings.primaryAgents];
+    const idx = current.indexOf(provider);
+    if (idx >= 0) {
+      current.splice(idx, 1);
+    } else {
+      if (current.length >= MAX_PRIMARY_AGENTS) current.shift();
+      current.push(provider);
+    }
+    await this.#v2Settings.update({ primaryAgents: normalizePrimaryAgents(current) });
+    await this.#agentDeckRuntime?.scanNow();
+  }
+
+  async #addCustomAcpProvider(config: CustomAcpProviderEntry): Promise<void> {
+    if (!this.#v2Settings) return;
+    const next = [
+      ...this.#v2Settings.settings.customAcpProviders.filter((c) => c.id !== config.id),
+      config,
+    ];
+    await this.#v2Settings.update({ customAcpProviders: next });
+    await this.#agentDeckRuntime?.scanNow();
+  }
+
+  async #jumpToDoingTask(): Promise<void> {
+    const path = this.#primaryPath();
+    if (!path) return;
+    const doc = this.#v2JournalDoc;
+    const doingTask = doc?.tasks.find(
+      (t) => t.status === "DOING" || t.status === "DELEGATED" || t.status === "NEEDOK?",
+    );
+    const doingSection = doc?.sections.find((s) => s.heading.includes("正在做"));
+    const targetLine = doingTask?.lineNumber ?? doingSection?.startLine ?? 0;
+    await this.#requireNavigator().openLine(path, targetLine);
+  }
+
+  async #openSessionTarget(session: DeduplicatedSession): Promise<void> {
+    const path = session.boundNotePath ?? this.#primaryPath();
+    if (!path) return;
+    const doc = this.#v2JournalDoc;
+    const matched = doc?.tasks.find(
+      (t) =>
+        (session.boundBlockId && t.blockId === session.boundBlockId)
+        || t.sessionLinks.some((link) => link.sessionId === session.sessionId),
+    );
+    if (matched) {
+      await this.#requireNavigator().openLine(path, matched.lineNumber);
+      return;
+    }
+    await this.#requireNavigator().openPrimary(path);
+  }
+
+  async #openPlannerForDateKey(dateKey: string): Promise<void> {
+    const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(dateKey);
+    if (!match) return;
+    await openPlannerView(this.app, {
+      year: Number.parseInt(match[1]!, 10),
+      month: Number.parseInt(match[2]!, 10),
+      day: Number.parseInt(match[3]!, 10),
+    });
+  }
+
+  async #syncPassiveSessionsToDaily(sessions: readonly DeduplicatedSession[]): Promise<void> {
+    const path = this.#primaryPath();
+    if (!path || !this.#v2Queue || !this.#v2TextPort || !this.#v2Settings || !this.#clock) return;
+    const settings = this.#v2Settings.settings;
+    const tz = this.#clock.timeZone();
+
+    // Group sessions targeting the same bound task so multi-session `🤖 协作汇总` is emitted cleanly
+    const currentText = await this.#v2TextPort.read(path);
+    const currentDoc = currentText !== undefined ? parseJournalDocument(path, currentText) : this.#v2JournalDoc;
+    const flatTasks: JournalTaskNode[] = [];
+    const walk = (nodes: readonly JournalTaskNode[]): void => {
+      for (const n of nodes) {
+        flatTasks.push(n);
+        if (n.children.length > 0) walk(n.children);
+      }
+    };
+    if (currentDoc) walk(currentDoc.tasks);
+
+    const groups = new Map<string, DeduplicatedSession[]>();
+    const groupKeyFor = (session: DeduplicatedSession): string => {
+      if (session.boundBlockId) return `block:${session.boundBlockId}`;
+      const matched = flatTasks.find(
+        (t) =>
+          t.sessionLinks.some(
+            (link) =>
+              link.sessionId === session.sessionId
+              || link.uri.includes(`/${session.sessionId}`)
+              || link.uri.includes(`session=${session.sessionId}`),
+          ),
+      );
+      if (matched) return `task:${matched.blockId ?? matched.lineNumber}`;
+      return `solo:${session.sessionId}`;
+    };
+    for (const session of sessions) {
+      const key = groupKeyFor(session);
+      const list = groups.get(key) ?? [];
+      list.push(session);
+      groups.set(key, list);
+    }
+
+    for (const session of sessions) {
+      if (this.#stopping) return;
+      const group = groups.get(groupKeyFor(session));
+      await syncSessionToJournal(
+        this.#v2Queue,
+        this.#v2TextPort,
+        path,
+        session,
+        {
+          verbosity: settings.recordVerbosity,
+          timingWriteStyle: settings.timingWriteStyle,
+          maxInlineReplyChars: settings.maxInlineReplyChars,
+          longReplyFolder: settings.longReplyFolder,
+          unboundInsertHeading: settings.unboundInsertHeading,
+          minutesOfDayFromEpoch: (epochMs) => {
+            const parts = zonedTimeParts(epochMs, tz);
+            return parts.hour * 60 + parts.minute;
+          },
+        },
+        group && group.length >= 2 ? group : undefined,
+      );
+    }
+    await this.#refreshV2Journal();
+  }
+
+  #vaultNoteLookup(): VaultNoteLookupPort {
+    return Object.freeze({
+      readNoteByLink: async (linkTarget: string) => {
+        const cleaned = linkTarget.trim();
+        const candidatePaths = cleaned.toLowerCase().endsWith(".md")
+          ? [cleaned]
+          : [`${cleaned}.md`, cleaned];
+        for (const candidate of candidatePaths) {
+          const abstract = this.app.vault.getAbstractFileByPath(candidate);
+          if (abstract instanceof TFile) {
+            const content = await this.app.vault.cachedRead(abstract);
+            return Object.freeze({ path: abstract.path, content });
+          }
+        }
+        const match = this.app.vault
+          .getMarkdownFiles()
+          .find((f) => f.basename.toLowerCase() === cleaned.toLowerCase() || f.path.toLowerCase().endsWith(`/${cleaned.toLowerCase()}.md`));
+        if (!match) return undefined;
+        const content = await this.app.vault.cachedRead(match);
+        return Object.freeze({ path: match.path, content });
+      },
+      listNotesInFolder: async (folder: string) => {
+        const prefix = `${folder.replace(/\/+$/, "")}/`;
+        const files = this.app.vault.getMarkdownFiles().filter((f) => f.path.startsWith(prefix));
+        const loaded = await Promise.all(
+          files.map(async (f) => Object.freeze({ path: f.path, content: await this.app.vault.cachedRead(f) })),
+        );
+        return Object.freeze(loaded);
+      },
+    });
+  }
+
+  async #openDispatchModalForTask(
+    payload: TaskDragPayload,
+    explicitProvider?: AgentProviderId,
+  ): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort || !this.#acpDispatcher || !this.#v2Settings) return;
+    const markdown = await this.#v2TextPort.read(payload.path);
+    if (markdown === undefined) return;
+    const lines = markdown.split(/\r?\n/);
+    const parsedLine = parseV2ListLine(lines[payload.lineNumber] ?? "");
+    const provider = explicitProvider
+      ?? parsedLine?.mention?.provider
+      ?? this.#v2Settings.settings.primaryAgents[0]
+      ?? "claude";
+    const recentFolders = [
+      ...new Set(
+        (this.#agentDeckRuntime?.snapshot.allSessions ?? [])
+          .map((s) => s.workspacePath)
+          .filter((w): w is string => typeof w === "string" && w.length > 0),
+      ),
+    ];
+
+    const context = await composeDispatchContext(payload.path, markdown, payload.lineNumber, {
+      vault: this.#vaultNoteLookup(),
+      memoryLookup: createDreamingMemoryLookup(() => this.#loadStoredMemories()),
+      recentProjectPaths: recentFolders,
+      memoryFolder: this.#v2Settings.settings.memoryFolder,
+    });
+    const draft = await materializePromptDraft(this.#v2Queue, this.#v2TextPort, {
+      context,
+      provider,
+      ...(parsedLine?.mention?.model ? { model: parsedLine.mention.model } : {}),
+      ...(parsedLine?.mention?.effort ? { effort: parsedLine.mention.effort } : {}),
+      permissionMode: "plan",
+      destination: "background",
+      ...(context.resolvedCwd ? { cwd: context.resolvedCwd } : {}),
+      nowEpochMs: this.#requireClock().now(),
+    });
+
+    const modal = new DispatchModal(this.app, {
+      provider,
+      ...(parsedLine?.mention?.model ? { model: parsedLine.mention.model } : {}),
+      ...(parsedLine?.mention?.effort ? { effort: parsedLine.mention.effort } : {}),
+      context,
+      initialPrompt: draft.content,
+      draftPath: draft.draftPath,
+      recentFolders,
+      locale: this.#requireMessages().locale,
+      onConfirm: async (confirmed) => {
+        if (!this.#acpDispatcher) return;
+        if (confirmed.draftPath && confirmed.promptModified && this.#v2Queue && this.#v2TextPort) {
+          await this.#v2Queue.mutate(this.#v2TextPort, confirmed.draftPath, () =>
+            Object.freeze({
+              ok: true as const,
+              changed: true,
+              markdown: confirmed.prompt,
+            }),
+          );
+        }
+        const customAcp = this.#v2Settings?.settings.customAcpProviders.find(
+          (c) => c.id === confirmed.provider,
+        );
+        const outcome = await this.#acpDispatcher.dispatch({
+          provider: confirmed.provider,
+          ...(confirmed.model ? { model: confirmed.model } : {}),
+          ...(confirmed.effort ? { effort: confirmed.effort } : {}),
+          permissionMode: confirmed.permissionMode,
+          destination: confirmed.destination,
+          prompt: confirmed.prompt,
+          ...(confirmed.draftPath ? { draftPath: confirmed.draftPath } : {}),
+          preferRequestPrompt: confirmed.promptModified,
+          ...(confirmed.cwd ? { cwd: confirmed.cwd } : {}),
+          title: context.taskTitle,
+          sourcePath: payload.path,
+          sourceAnchor: {
+            ...(payload.blockId ? { blockId: payload.blockId } : {}),
+            lineNumber: payload.lineNumber,
+          },
+          ...(customAcp ? { customAcp } : {}),
+        });
+        if (!outcome.ok) {
+          new Notice(outcome.reason, 5_000);
+        }
+        this.#triPane?.notifyJournalMutated(payload.path, payload.lineNumber);
+        await this.#refreshV2Journal();
+      },
+    });
+    modal.open();
+  }
+
+  async #onTaskDroppedOnAgent(
+    payload: TaskDragPayload,
+    provider: AgentProviderId,
+    shiftKey: boolean,
+  ): Promise<void> {
+    await handleTaskDroppedOnAgent(
+      payload,
+      provider,
+      { shiftKey },
+      {
+        openDispatchModal: (taskPayload, targetProvider) =>
+          this.#openDispatchModalForTask(taskPayload, targetProvider),
+        dispatchImmediate: async (taskPayload, targetProvider) => {
+          if (!this.#v2Queue || !this.#v2TextPort || !this.#acpDispatcher || !this.#v2Settings) return;
+          const markdown = await this.#v2TextPort.read(taskPayload.path);
+          if (markdown === undefined) return;
+          const recentFolders = [
+            ...new Set(
+              (this.#agentDeckRuntime?.snapshot.allSessions ?? [])
+                .map((s) => s.workspacePath)
+                .filter((w): w is string => typeof w === "string" && w.length > 0),
+            ),
+          ];
+          const context = await composeDispatchContext(taskPayload.path, markdown, taskPayload.lineNumber, {
+            vault: this.#vaultNoteLookup(),
+            memoryLookup: createDreamingMemoryLookup(() => this.#loadStoredMemories()),
+            recentProjectPaths: recentFolders,
+            memoryFolder: this.#v2Settings.settings.memoryFolder,
+          });
+          const lines = markdown.split(/\r?\n/);
+          const parsedLine = parseV2ListLine(lines[taskPayload.lineNumber] ?? "");
+          const draft = await materializePromptDraft(this.#v2Queue, this.#v2TextPort, {
+            context,
+            provider: targetProvider,
+            ...(parsedLine?.mention?.model ? { model: parsedLine.mention.model } : {}),
+            ...(parsedLine?.mention?.effort ? { effort: parsedLine.mention.effort } : {}),
+            permissionMode: "plan",
+            destination: "background",
+            ...(context.resolvedCwd ? { cwd: context.resolvedCwd } : {}),
+            nowEpochMs: this.#requireClock().now(),
+          });
+          const customAcp = this.#v2Settings.settings.customAcpProviders.find(
+            (c) => c.id === targetProvider,
+          );
+          const outcome = await this.#acpDispatcher.dispatch({
+            provider: targetProvider,
+            ...(parsedLine?.mention?.model ? { model: parsedLine.mention.model } : {}),
+            ...(parsedLine?.mention?.effort ? { effort: parsedLine.mention.effort } : {}),
+            permissionMode: "plan",
+            destination: "background",
+            prompt: draft.content,
+            draftPath: draft.draftPath,
+            ...(context.resolvedCwd ? { cwd: context.resolvedCwd } : {}),
+            title: context.taskTitle,
+            sourcePath: taskPayload.path,
+            sourceAnchor: {
+              ...(taskPayload.blockId ? { blockId: taskPayload.blockId } : {}),
+              lineNumber: taskPayload.lineNumber,
+            },
+            ...(customAcp ? { customAcp } : {}),
+          });
+          if (!outcome.ok) new Notice(outcome.reason, 5_000);
+          this.#triPane?.notifyJournalMutated(taskPayload.path, taskPayload.lineNumber);
+          await this.#refreshV2Journal();
+        },
+      },
+    );
+  }
+
+  async #handleSessionDroppedOnLine(
+    path: string,
+    lineNumber: number,
+    session: SessionDragPayload,
+    altKey: boolean,
+  ): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await handleSessionDroppedOnEditorLine(
+      this.#v2Queue,
+      this.#v2TextPort,
+      path,
+      lineNumber,
+      session,
+      { altKey },
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    this.#triPane?.notifyJournalMutated(path, lineNumber);
+    await this.#refreshV2Journal();
+  }
+
+  async #openSquadWorkbenchModal(initialGoal?: string): Promise<void> {
+    if (!this.#squadOrchestrator) return;
+    const targetPath =
+      this.#primaryPath()
+      ?? this.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path
+      ?? "Today.md";
+    const readiness = (this.#agentDeckRuntime?.snapshot.installedProviders ?? []).map((p) =>
+      Object.freeze({ provider: p.catalog.id, installed: p.installed }),
+    );
+    const modal = new WorkbenchModal(this.app, {
+      initialTargetNotePath: targetPath,
+      ...(initialGoal ? { initialGoal } : {}),
+      readiness,
+      locale: this.#requireMessages().locale,
+      onCopilotPlan: (goal, presetId) => this.#runCopilotSquadPlan(goal, presetId),
+      onDispatchSquad: async (submission) => {
+        if (!this.#squadOrchestrator) return;
+        await this.#squadOrchestrator.runSquad({
+          projectName: submission.projectName,
+          ...(submission.cwd ? { cwd: submission.cwd } : {}),
+          targetNotePath: submission.targetNotePath,
+          goal: submission.goal,
+          subtasks: submission.subtasks,
+          permissionMode: submission.permissionMode,
+          stewardEnabled: submission.stewardEnabled,
+          stewardProvider: submission.stewardProvider,
+          autoFollowUp: submission.autoFollowUp,
+          readiness,
+        });
+        this.#triPane?.notifyJournalMutated(submission.targetNotePath);
+        await this.#refreshV2Journal();
+      },
+    });
+    modal.open();
+  }
+
+  async #submitInboxReply(
+    item: PendingReplyItem,
+    answerText: string,
+    mode: ReplyActionMode,
+  ): Promise<void> {
+    if (!this.#hostPort || !this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await sendReplyAndResume(
+      {
+        host: this.#hostPort,
+        queue: this.#v2Queue,
+        textPort: this.#v2TextPort,
+        ...(this.#guardrailEnforcer ? { guardrails: this.#guardrailEnforcer } : {}),
+        customAcpByProvider: (provider) =>
+          this.#v2Settings?.settings.customAcpProviders.find((c) => c.id === provider),
+        getTimeoutMs: () => this.#v2Settings?.settings.dispatchTimeoutMs ?? 900_000,
+      },
+      item,
+      answerText,
+      mode,
+    );
+    if (!outcome.ok && outcome.error) {
+      new Notice(outcome.error, 5_000);
+    }
+    if (item.sourcePath) {
+      this.#triPane?.notifyJournalMutated(item.sourcePath, item.lineNumber);
+    }
+    await this.#refreshV2Journal();
+  }
+
+  async #moveKanbanCardStatus(card: KanbanCardModel, nextStatus: V2TaskStatus): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = card.isMirror && card.mirrorCard
+      ? await syncMirrorCardStatus(this.#v2Queue, this.#v2TextPort, card.mirrorCard, nextStatus)
+      : await updateTaskStatus(
+          this.#v2Queue,
+          this.#v2TextPort,
+          card.sourcePath,
+          {
+            ...(card.blockId ? { blockId: card.blockId } : {}),
+            ...(card.lineNumber !== undefined ? { lineNumber: card.lineNumber } : {}),
+          },
+          nextStatus,
+        );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    this.#triPane?.notifyJournalMutated(card.sourcePath, card.lineNumber);
+    await this.#refreshV2Journal();
+  }
+
+  async #quickAddKanbanChild(
+    parentNode: JournalTaskNode,
+    title: string,
+    provider?: AgentProviderId,
+  ): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort) return;
+    const outcome = await appendKanbanChild(
+      this.#v2Queue,
+      this.#v2TextPort,
+      parentNode.path,
+      {
+        ...(parentNode.blockId ? { blockId: parentNode.blockId } : {}),
+        lineNumber: parentNode.lineNumber,
+      },
+      title,
+      provider,
+    );
+    if (!outcome.ok) {
+      new Notice(this.#requireMessages().t("planner", "v2.noticeWriteConflict"), 5_000);
+      return;
+    }
+    this.#triPane?.notifyJournalMutated(parentNode.path, parentNode.lineNumber);
+    await this.#refreshV2Journal();
+  }
+
+  async #bulkUpdateKanbanCards(
+    cards: readonly KanbanCardModel[],
+    nextStatus: V2TaskStatus,
+  ): Promise<void> {
+    for (const card of cards) {
+      await this.#moveKanbanCardStatus(card, nextStatus);
+    }
+  }
+
+  async #dispatchActiveCursorTaskCommand(): Promise<void> {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.file) return;
+    const lineNumber = view.editor.getCursor().line;
+    const lineText = view.editor.getLine(lineNumber);
+    const parsed = parseV2ListLine(lineText);
+    await this.#openDispatchModalForTask({
+      path: view.file.path,
+      lineNumber,
+      title: parsed?.title ?? lineText.trim(),
+      ...(parsed?.blockId ? { blockId: parsed.blockId } : {}),
+    });
+  }
+
+  async #toggleActiveBlockKanbanCommand(): Promise<void> {
+    if (!this.#kanbanStateStore) return;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view?.file) return;
+    const cursorLine = view.editor.getCursor().line;
+    const doc = parseJournalDocument(view.file.path, view.editor.getValue());
+    const parents = extractKanbanParentNodes(doc);
+    const match =
+      parents.find((p) => cursorLine >= p.lineNumber && cursorLine <= p.endLineNumber)
+      ?? parents[0];
+    if (!match) return;
+    const key = KanbanBoardStateStore.keyFor(view.file.path, match);
+    this.#kanbanStateStore.toggleExpanded(key);
+  }
+
+  async #loadStoredMemories(): Promise<readonly MemoryEntry[]> {
+    const folder = this.#v2Settings?.settings.memoryFolder ?? "记忆";
+    const lookup = this.#vaultNoteLookup();
+    if (!lookup.listNotesInFolder) return Object.freeze([]);
+    const files = await lookup.listNotesInFolder(folder);
+    const parsed = files
+      .filter((f) => !isPrivateNote(f.path, f.content))
+      .map((f) => parseMemoryNoteMarkdown(f.path, f.content))
+      .filter((m): m is MemoryEntry => m !== undefined);
+    return Object.freeze(parsed);
+  }
+
+  async #runDreamingReviewCommand(): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort || !this.#v2Settings || !this.#clock) return;
+    const folder = this.#v2Settings.settings.memoryFolder;
+    const existing = await this.#loadStoredMemories();
+    const todayPath = this.#primaryPath();
+    const sourceNotes: Array<{ path: string; date: string; content: string }> = [];
+    if (todayPath) {
+      const content = await this.#v2TextPort.read(todayPath);
+      if (content !== undefined) {
+        const today = this.#effectiveTodayDate();
+        const date = `${String(today.year).padStart(4, "0")}-${String(today.month).padStart(2, "0")}-${String(today.day).padStart(2, "0")}`;
+        sourceNotes.push({ path: todayPath, date, content });
+      }
+    }
+
+    const distilled = distillMemoriesFromNotes(sourceNotes, {
+      existingMemories: existing,
+      memoryFolder: folder,
+    });
+    for (const candidate of distilled.candidates) {
+      await saveMemoryNote(this.#v2Queue, this.#v2TextPort, candidate);
+    }
+    await ensureMemoryBaseFile(this.#v2Queue, this.#v2TextPort, folder);
+
+    const pending = [
+      ...existing.filter((m) => m.state === "待审阅"),
+      ...distilled.candidates,
+    ];
+    if (pending.length === 0) {
+      new Notice(this.#insightsMessages().t("insights", "dreaming.noticeEmpty"), 4_000);
+      return;
+    }
+
+    const modal = new MemoryReviewModal(this.app, {
+      items: pending,
+      locale: this.#requireMessages().locale,
+      onDecision: async (entry, decision) => {
+        if (!this.#v2Queue || !this.#v2TextPort) return;
+        await applyMemoryReviewDecision(this.#v2Queue, this.#v2TextPort, entry, decision, {
+          memoryFolder: folder,
+        });
+        this.#triPane?.notifyJournalMutated(entry.path);
+      },
+      onJumpToSource: async (sourceLink) => {
+        const stripped = sourceLink.replace(/^\[\[|\]\]$/g, "").split("|")[0] ?? "";
+        const [notePart, fragmentPart] = stripped.split("#");
+        const cleaned = (notePart ?? "").trim();
+        if (!cleaned) return;
+        const note = await this.#vaultNoteLookup().readNoteByLink(cleaned);
+        if (!note) return;
+        const blockId = fragmentPart?.startsWith("^") ? fragmentPart.slice(1).trim() : undefined;
+        await this.#jumpToNoteBlock(note.path, blockId);
+      },
+      onComplete: () => {
+        new Notice(this.#insightsMessages().t("insights", "dreaming.noticeCompleted"), 4_000);
+        void this.#refreshV2Journal();
+      },
+    });
+    modal.open();
+  }
+
+  async #runMemoryHealthCommand(): Promise<void> {
+    const memories = await this.#loadStoredMemories();
+    const existingPaths = new Set(this.app.vault.getMarkdownFiles().map((f) => f.path));
+    const report = runMemoryHealthCheck(memories, existingPaths);
+    const modal = new MemoryHealthModal(this.app, {
+      report,
+      locale: this.#requireMessages().locale,
+      onOpenMemory: async (path) => {
+        await this.#triPane?.navigateToJournalLine(path, 0);
+      },
+    });
+    modal.open();
+  }
+
+  async #copyTextToClipboard(text: string, successNotice: string): Promise<void> {
+    try {
+      const clip = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+      if (clip && typeof clip.writeText === "function") {
+        await clip.writeText(text);
+        new Notice(successNotice, 4_000);
+        return;
+      }
+    } catch {
+      // fallback notice below
+    }
+    new Notice(successNotice, 4_000);
+  }
+
+  async #copyCollaborationBriefCommand(): Promise<void> {
+    const sessions = this.#agentDeckRuntime?.snapshot.allSessions ?? [];
+    const settings = this.#v2Settings?.settings;
+    const cutoff = settings ? this.#resolveEffectiveScheduleConfig() : undefined;
+    const locale = this.#requireMessages().locale;
+    const report = buildCollaborationDashboard(sessions, {
+      preset: "30d",
+      nowEpochMs: this.#requireClock().now(),
+      ...(cutoff ? { dayCutoffHour: cutoff.cutoffHour } : {}),
+      locale,
+      ...(settings?.projectAttributionOverrides
+        ? { projectAttributionOverrides: settings.projectAttributionOverrides }
+        : {}),
+    });
+    const brief = formatCollaborationBrief(report, locale);
+    await this.#copyTextToClipboard(
+      brief,
+      this.#insightsMessages().t("insights", "dashboard.noticeCopied30dBrief"),
+    );
+  }
+
+  async #overrideProjectAttribution(
+    sessionOrWorkspaceKey: string,
+    newProjectName: string,
+  ): Promise<void> {
+    if (!this.#v2Settings) return;
+    const next = {
+      ...(this.#v2Settings.settings.projectAttributionOverrides ?? {}),
+      [sessionOrWorkspaceKey]: newProjectName,
+    };
+    await this.#v2Settings.update({ projectAttributionOverrides: next });
+    this.#emitV2();
+  }
+
+  async #runSecurityReplayCommand(windowDays: 7 | 30): Promise<void> {
+    if (!this.#v2Queue || !this.#v2TextPort || !this.#v2Settings) return;
+    const auditPath = this.#v2Settings.settings.securityAuditNotePath;
+    const existing = await this.#v2TextPort.read(auditPath);
+    const allowlist = existing ? parseAllowlistFromMarkdown(existing) : [];
+    const sessions = this.#agentDeckRuntime?.snapshot.allSessions ?? [];
+    const summary = replaySecurityAudit(sessions, {
+      windowDays,
+      nowEpochMs: this.#requireClock().now(),
+      allowlist,
+    });
+    const result = await writeSecurityAuditReport(this.#v2Queue, this.#v2TextPort, auditPath, summary);
+    await this.#guardrailEnforcer?.recomputeAllowlistCache();
+    const insightMsg = this.#insightsMessages();
+    new Notice(
+      result.ok
+        ? insightMsg.t("insights", "security.auditWritten", {
+            path: auditPath,
+            sessions: summary.scannedSessions,
+            calls: summary.replayedToolCalls,
+          })
+        : insightMsg.t("insights", "security.auditFailed", { path: auditPath }),
+      5_000,
+    );
+  }
+
+  async #recomputeGuardrailCacheCommand(): Promise<void> {
+    if (!this.#guardrailEnforcer) return;
+    const rules = await this.#guardrailEnforcer.recomputeAllowlistCache();
+    new Notice(
+      this.#insightsMessages().t("insights", "security.guardrailsReloaded", { count: rules.length }),
+      4_000,
+    );
+  }
+
+  #toggleStatusPopoverCommand(): void {
+    if (!this.#statusPopover) return;
+    if (this.#statusPopover.isOpen() && this.#statusPopover.isPinned()) {
+      this.#statusPopover.setPinned(false);
+      this.#statusPopover.setOpen(false);
+      return;
+    }
+    this.#statusPopover.setPinned(true);
+  }
+
   async #shutdown(): Promise<void> {
+    this.#clearPomodoroTimer();
+    this.#activeHighlightDispose?.();
+    this.#activeHighlightDispose = undefined;
+    for (const unsub of this.#triPaneUnsubs.splice(0)) unsub();
+    this.#triPane?.dispose();
+    this.#triPane = undefined;
+    this.#replyWatcher?.dispose();
+    this.#replyWatcher = undefined;
+    this.#lastActiveReplyPath = undefined;
+    this.#squadOrchestrator?.dispose();
+    this.#squadOrchestrator = undefined;
+    this.#acpDispatcher?.dispose();
+    this.#acpDispatcher = undefined;
+    this.#guardrailEnforcer?.clearCache();
+    this.#guardrailEnforcer = undefined;
+    this.#menubarBridge?.dispose();
+    this.#menubarBridge = undefined;
+    this.#statusPopoverLocaleUnsub?.();
+    this.#statusPopoverLocaleUnsub = undefined;
+    this.#statusPopover?.destroy();
+    this.#statusPopover = undefined;
+    this.#kanbanStateStore?.clear();
+    this.#kanbanStateStore = undefined;
+    this.#recordViewStateStore?.clear();
+    this.#recordViewStateStore = undefined;
+    this.#agentDeckUnsubscribe?.();
+    this.#agentDeckUnsubscribe = undefined;
+    this.#agentDeckRuntime?.dispose();
+    this.#agentDeckRuntime = undefined;
+    this.#hostPort = undefined;
+    this.#v2Commands?.stop();
+    this.#v2Commands = undefined;
+    this.#v2Listeners.clear();
+    this.#v2JournalDoc = undefined;
+    this.#v2SettingsUnsub?.();
+    this.#v2SettingsUnsub = undefined;
+    this.#resolvedMirrorsCache.clear();
+    this.#mirrorHydratingKeys.clear();
+    this.#v2HistoricalJournalCache.clear();
+    this.#v2HistoricalJournalLoading.clear();
+    this.#lastEditedCursorLine = undefined;
+    this.#v2Settings?.dispose();
+    this.#v2Settings = undefined;
+    this.#v2Queue = undefined;
+    this.#v2TextPort = undefined;
     const application = this.#execution ?? this.#suspendedExecution;
     this.#execution = undefined;
     this.#suspendedExecution = undefined;

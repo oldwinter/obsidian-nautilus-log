@@ -1,3 +1,6 @@
+import type { V2Settings } from "../core/v2-types";
+import { validateV2Settings } from "./v2-settings";
+
 export const PLUGIN_DATA_SCHEMA_VERSION = 1 as const;
 
 export type PluginLanguage = "en" | "zh";
@@ -41,6 +44,7 @@ export interface PluginDataDocument {
   readonly settings: PluginSettings;
   readonly taskPomoStartEpochMs: number | null;
   readonly standalonePomoStartEpochMs: number | null;
+  readonly v2?: V2Settings;
 }
 
 export type PluginDataDiagnosticCode = "field-repaired" | "field-ignored";
@@ -108,6 +112,7 @@ const DATA_FIELDS = new Set([
   "settings",
   "taskPomoStartEpochMs",
   "standalonePomoStartEpochMs",
+  "v2",
 ]);
 const SETTINGS_FIELDS = new Set(Object.keys(DEFAULT_PLUGIN_SETTINGS));
 
@@ -405,12 +410,14 @@ function freezeData(
   settings: PluginSettings,
   taskPomoStartEpochMs: number | null,
   standalonePomoStartEpochMs: number | null,
+  v2?: V2Settings,
 ): PluginDataDocument {
   return Object.freeze({
     schemaVersion: PLUGIN_DATA_SCHEMA_VERSION,
     settings,
     taskPomoStartEpochMs,
     standalonePomoStartEpochMs,
+    ...(v2 !== undefined ? { v2 } : {}),
   });
 }
 
@@ -492,8 +499,16 @@ export function validatePluginData(
     diagnostics,
     validEpochMilliseconds,
   );
+  let v2: V2Settings | undefined;
+  if (value.v2 !== undefined) {
+    const validatedV2 = validateV2Settings(value.v2);
+    v2 = validatedV2.settings;
+    if (validatedV2.repaired) {
+      diagnostics.push(diagnostic("field-repaired", "v2", "normalized"));
+    }
+  }
   return freezeValidation(
-    freezeData(settings, taskPomoStartEpochMs, standalonePomoStartEpochMs),
+    freezeData(settings, taskPomoStartEpochMs, standalonePomoStartEpochMs, v2),
     diagnostics,
   );
 }
@@ -504,6 +519,7 @@ function cloneData(data: PluginDataDocument): PluginDataDocument {
     settings: { ...data.settings },
     taskPomoStartEpochMs: data.taskPomoStartEpochMs,
     standalonePomoStartEpochMs: data.standalonePomoStartEpochMs,
+    ...(data.v2 !== undefined ? { v2: structuredClone(data.v2) } : {}),
   };
 }
 
@@ -516,6 +532,10 @@ function sameData(left: PluginDataDocument, right: PluginDataDocument): boolean 
   for (const key of SETTINGS_FIELDS) {
     const setting = key as keyof PluginSettings;
     if (left.settings[setting] !== right.settings[setting]) return false;
+  }
+  if (left.v2 !== undefined || right.v2 !== undefined) {
+    if (left.v2 === undefined || right.v2 === undefined) return false;
+    if (JSON.stringify(left.v2) !== JSON.stringify(right.v2)) return false;
   }
   return true;
 }
@@ -620,6 +640,10 @@ export class PluginDataStore {
       () => undefined,
     );
     return operation;
+  }
+
+  saveV2Settings(v2: V2Settings): Promise<PluginDataSnapshot> {
+    return this.update((current) => ({ ...current, v2 }));
   }
 
   persistSeededIfNeeded(): Promise<PluginDataSnapshot> {

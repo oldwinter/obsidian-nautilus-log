@@ -1,0 +1,670 @@
+import { StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
+import type { MarkdownPostProcessor } from "obsidian";
+import { parseStructuredRoundChild } from "../core/grammar-v2";
+import { formatMetricTokens } from "../core/metrics";
+import { detectLineEnding } from "../core/text-lines";
+import type { JournalDocument, JournalRoundRecord, JournalTaskNode, RecordViewMode } from "../core/v2-types";
+import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
+import {
+  createJournalDocField,
+  refreshJournalWidgetsEffect,
+  setJournalPathEffect,
+} from "./journal-doc-field";
+import { createMessages } from "../i18n/resolver";
+import type {
+  BlockMutationTransformResult,
+  BlockWriteOutcome,
+  BlockWriteQueue,
+  JournalTextPort,
+} from "../workspace/block-write-queue";
+import { parseJournalDocument } from "../workspace/journal-parser";
+
+export const refreshRecordViewsEffect = StateEffect.define<void>();
+
+export type RecordExportFormat = "markdown" | "html" | "json" | "csv" | "pdf-print-html";
+
+export interface RecordBlockViewState {
+  readonly mode: RecordViewMode;
+  readonly collapsed: boolean;
+}
+
+/**
+ * Pure ephemeral UI state store for per-block 4-View Record Display & Collapse (`M09`).
+ * Switching between `outline / table / cards / timeline` or collapsing NEVER mutates Markdown.
+ */
+export class RecordViewStateStore {
+  readonly #state = new Map<string, RecordBlockViewState>();
+  readonly #listeners = new Set<() => void>();
+  #defaultMode: RecordViewMode;
+
+  constructor(defaultMode: RecordViewMode = "outline") {
+    this.#defaultMode = defaultMode;
+  }
+
+  static keyFor(path: string, node: Pick<JournalTaskNode, "blockId" | "lineNumber">): string {
+    return `${path}::rec::${node.blockId ?? `L${node.lineNumber}`}`;
+  }
+
+  setDefaultMode(mode: RecordViewMode): void {
+    this.#defaultMode = mode;
+    this.#emit();
+  }
+
+  get(key: string): RecordBlockViewState {
+    return this.#state.get(key) ?? Object.freeze({ mode: this.#defaultMode, collapsed: false });
+  }
+
+  setMode(key: string, mode: RecordViewMode): RecordBlockViewState {
+    const next = Object.freeze({ ...this.get(key), mode });
+    this.#state.set(key, next);
+    this.#emit();
+    return next;
+  }
+
+  toggleCollapsed(key: string): RecordBlockViewState {
+    const current = this.get(key);
+    const next = Object.freeze({ ...current, collapsed: !current.collapsed });
+    this.#state.set(key, next);
+    this.#emit();
+    return next;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  clear(): void {
+    this.#state.clear();
+    this.#listeners.clear();
+  }
+
+  #emit(): void {
+    for (const fn of [...this.#listeners]) fn();
+  }
+}
+
+/**
+ * Returns the rounds visible under the current collapse toggle:
+ * - Expanded -> all rounds
+ * - Collapsed -> all `📌` pinned rounds PLUS the latest round (preserving chronological order)
+ */
+export function visibleRoundsForCollapsedState(
+  rounds: readonly JournalRoundRecord[],
+  collapsed: boolean,
+): readonly JournalRoundRecord[] {
+  if (!collapsed || rounds.length <= 1) return rounds;
+  const lastIndex = rounds.length - 1;
+  return Object.freeze(
+    rounds.filter((round, idx) => round.pinned || idx === lastIndex),
+  );
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function escapeCsvCell(raw: string): string {
+  const escaped = raw.replaceAll('"', '""');
+  return /[",\n\r]/.test(escaped) ? `"${escaped}"` : escaped;
+}
+
+function exportMessages(locale?: string): KanbanMessages {
+  return createMessages({
+    locale: locale ?? "zh-CN",
+    namespaces: { kanban: kanbanNamespace },
+  }) as unknown as KanbanMessages;
+}
+
+export function exportRoundsAsMarkdown(task: JournalTaskNode, locale?: string): string {
+  const m = exportMessages(locale);
+  const lines = [
+    `# ${task.title}`,
+    "",
+    `| ${m.t("kanban", "records.colRound")} | ${m.t("kanban", "records.colTask")} | ${m.t("kanban", "records.colConclusion")} | ${m.t("kanban", "records.colTokens")} | ${m.t("kanban", "records.colPinned")} |`,
+    "| --- | --- | --- | --- | --- |",
+    ...task.rounds.map((r) =>
+      `| #${r.roundNumber} | ${r.taskSummary.replaceAll("|", "\\|")} | ${r.conclusion.replaceAll("|", "\\|")} | ${r.tokens !== undefined ? formatMetricTokens(r.tokens) : "—"} | ${r.pinned ? "📌" : ""} |`,
+    ),
+    "",
+  ];
+  return lines.join("\n");
+}
+
+export function exportRoundsAsJson(task: JournalTaskNode): string {
+  return JSON.stringify(
+    {
+      taskTitle: task.title,
+      path: task.path,
+      blockId: task.blockId ?? null,
+      status: task.status,
+      rounds: task.rounds.map((r) => ({
+        roundNumber: r.roundNumber,
+        provider: r.provider ?? task.mention?.provider ?? null,
+        taskSummary: r.taskSummary,
+        conclusion: r.conclusion,
+        pinned: r.pinned,
+        tokens: r.tokens ?? null,
+      })),
+    },
+    null,
+    2,
+  );
+}
+
+export function exportRoundsAsCsv(task: JournalTaskNode): string {
+  const header = "round,provider,task,conclusion,tokens,pinned";
+  const rows = task.rounds.map((r) =>
+    [
+      String(r.roundNumber),
+      r.provider ?? task.mention?.provider ?? "",
+      r.taskSummary,
+      r.conclusion,
+      r.tokens !== undefined ? String(r.tokens) : "",
+      r.pinned ? "true" : "false",
+    ]
+      .map(escapeCsvCell)
+      .join(","),
+  );
+  return `${[header, ...rows].join("\n")}\n`;
+}
+
+export function exportRoundsAsHtml(task: JournalTaskNode, locale?: string): string {
+  const m = exportMessages(locale);
+  const lang = (locale ?? "zh-CN").toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+  const rows = task.rounds
+    .map(
+      (r) =>
+        `<tr><td>#${r.roundNumber}</td><td>${escapeHtml(r.taskSummary)}</td><td>${escapeHtml(r.conclusion)}</td><td>${r.tokens !== undefined ? escapeHtml(formatMetricTokens(r.tokens)) : "—"}</td><td>${r.pinned ? "📌" : ""}</td></tr>`,
+    )
+    .join("");
+  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${escapeHtml(task.title)}</title></head><body><h1>${escapeHtml(task.title)}</h1><table><thead><tr><th>${escapeHtml(m.t("kanban", "records.colRound"))}</th><th>${escapeHtml(m.t("kanban", "records.colTask"))}</th><th>${escapeHtml(m.t("kanban", "records.colConclusion"))}</th><th>${escapeHtml(m.t("kanban", "records.colTokens"))}</th><th>${escapeHtml(m.t("kanban", "records.colPinned"))}</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+}
+
+export function exportRoundsAsPrintablePdfHtml(task: JournalTaskNode, locale?: string): string {
+  const m = exportMessages(locale);
+  const lang = (locale ?? "zh-CN").toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+  const rows = task.rounds
+    .map(
+      (r) =>
+        `<tr><td>#${r.roundNumber}</td><td>${escapeHtml(r.taskSummary)}</td><td>${escapeHtml(r.conclusion)}</td><td>${r.tokens !== undefined ? escapeHtml(formatMetricTokens(r.tokens)) : "—"}</td><td>${r.pinned ? "📌" : ""}</td></tr>`,
+    )
+    .join("");
+  return [
+    `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${escapeHtml(task.title)}</title>`,
+    `<style>body{font-family:system-ui,sans-serif;padding:24px;color:#111}table{width:100%;border-collapse:collapse}th,td{border:1px solid #d4d4d8;padding:8px;text-align:left}@media print{body{padding:0}}</style>`,
+    `</head><body><h1>${escapeHtml(task.title)}</h1><table><thead><tr><th>${escapeHtml(m.t("kanban", "records.colRound"))}</th><th>${escapeHtml(m.t("kanban", "records.colTask"))}</th><th>${escapeHtml(m.t("kanban", "records.colConclusion"))}</th><th>${escapeHtml(m.t("kanban", "records.colTokens"))}</th><th>${escapeHtml(m.t("kanban", "records.colPinned"))}</th></tr></thead><tbody>${rows}</tbody></table></body></html>`,
+  ].join("");
+}
+
+export function exportRoundsByFormat(
+  task: JournalTaskNode,
+  format: RecordExportFormat,
+  locale?: string,
+): string {
+  if (format === "markdown") return exportRoundsAsMarkdown(task, locale);
+  if (format === "json") return exportRoundsAsJson(task);
+  if (format === "csv") return exportRoundsAsCsv(task);
+  if (format === "html") return exportRoundsAsHtml(task, locale);
+  return exportRoundsAsPrintablePdfHtml(task, locale);
+}
+
+/**
+ * Pure Markdown transform: toggles `📌` on a structured round record line (`① ...`).
+ */
+export function toggleRoundPinInMarkdown(
+  markdown: string,
+  roundLineNumber: number,
+): BlockMutationTransformResult<Readonly<{ readonly pinned: boolean }>> {
+  const eol = detectLineEnding(markdown);
+  const lines = markdown.split(/\r?\n/);
+  if (!Number.isInteger(roundLineNumber) || roundLineNumber < 0 || roundLineNumber >= lines.length) {
+    return Object.freeze({ ok: false, code: "line-out-of-range" });
+  }
+  const raw = lines[roundLineNumber]!;
+  const parsed = parseStructuredRoundChild(raw, roundLineNumber);
+  if (!parsed) return Object.freeze({ ok: false, code: "invalid-target" });
+
+  let nextLine: string;
+  let pinned: boolean;
+  if (parsed.pinned) {
+    nextLine = raw.replace(/\s*📌/g, "").trimEnd();
+    pinned = false;
+  } else {
+    nextLine = `${raw.trimEnd()} 📌`;
+    pinned = true;
+  }
+  lines[roundLineNumber] = nextLine;
+  return Object.freeze({
+    ok: true,
+    changed: nextLine !== raw,
+    markdown: lines.join(eol),
+    meta: Object.freeze({ pinned }),
+  });
+}
+
+export async function toggleRoundPin(
+  queue: BlockWriteQueue,
+  port: JournalTextPort,
+  path: string,
+  roundLineNumber: number,
+): Promise<BlockWriteOutcome<Readonly<{ readonly pinned: boolean }>>> {
+  return queue.mutate(port, path, (current) => toggleRoundPinInMarkdown(current, roundLineNumber));
+}
+
+export interface RenderRecordViewOptions {
+  readonly path: string;
+  readonly task: JournalTaskNode;
+  readonly stateStore: RecordViewStateStore;
+  readonly locale?: string;
+  readonly readOnly?: boolean;
+  readonly onTogglePin?: (round: JournalRoundRecord) => void | Promise<void>;
+  readonly onDelegateRound?: (task: JournalTaskNode, round: JournalRoundRecord) => void | Promise<void>;
+  readonly onOpenSession?: (task: JournalTaskNode) => void | Promise<void>;
+  readonly onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>;
+}
+
+const VIEW_MODES: readonly Readonly<{
+  readonly mode: RecordViewMode;
+  readonly key: "records.viewOutline" | "records.viewTable" | "records.viewCards" | "records.viewTimeline";
+}>[] = Object.freeze([
+  Object.freeze({ mode: "outline", key: "records.viewOutline" }),
+  Object.freeze({ mode: "table", key: "records.viewTable" }),
+  Object.freeze({ mode: "cards", key: "records.viewCards" }),
+  Object.freeze({ mode: "timeline", key: "records.viewTimeline" }),
+]);
+
+const EXPORT_FORMATS: readonly Readonly<{
+  readonly format: RecordExportFormat;
+  readonly label: string;
+}>[] = Object.freeze([
+  Object.freeze({ format: "markdown", label: "Markdown" }),
+  Object.freeze({ format: "html", label: "HTML" }),
+  Object.freeze({ format: "json", label: "JSON" }),
+  Object.freeze({ format: "csv", label: "CSV" }),
+  Object.freeze({ format: "pdf-print-html", label: "PDF" }),
+]);
+
+/**
+ * Pure DOM renderer for the 4-View Record Display (`outline / table / cards / timeline`),
+ * collapse bar preserving latest + `📌` pinned rounds, 5-format exporter, and round actions (`M09`).
+ */
+export function renderRecordViewWidget(
+  doc: Document,
+  options: RenderRecordViewOptions,
+): HTMLElement {
+  const messages = createMessages({
+    locale: options.locale ?? "zh-CN",
+    namespaces: { kanban: kanbanNamespace },
+  }) as unknown as KanbanMessages;
+  const key = RecordViewStateStore.keyFor(options.path, options.task);
+  const state = options.stateStore.get(key);
+  const visibleRounds = visibleRoundsForCollapsedState(options.task.rounds, state.collapsed);
+
+  const root = doc.createElement("div");
+  root.className = "spiral-day-records";
+  root.dataset.viewMode = state.mode;
+  root.dataset.collapsed = String(state.collapsed);
+
+  // Toolbar
+  const toolbar = doc.createElement("div");
+  toolbar.className = "spiral-day-records__toolbar";
+
+  const modeGroup = doc.createElement("div");
+  modeGroup.className = "spiral-day-records__modes";
+  for (const def of VIEW_MODES) {
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "spiral-day-records__mode-btn";
+    btn.dataset.recordMode = def.mode;
+    btn.dataset.active = String(state.mode === def.mode);
+    btn.textContent = messages.t("kanban", def.key);
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      options.stateStore.setMode(key, def.mode);
+    });
+    modeGroup.append(btn);
+  }
+  toolbar.append(modeGroup);
+
+  const collapseBtn = doc.createElement("button");
+  collapseBtn.type = "button";
+  collapseBtn.className = "spiral-day-records__collapse-btn";
+  collapseBtn.dataset.recordAction = "collapse-toggle";
+  collapseBtn.textContent = state.collapsed
+    ? messages.t("kanban", "records.expandCount", { count: options.task.rounds.length })
+    : messages.t("kanban", "records.collapseCount", { count: options.task.rounds.length });
+  collapseBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    options.stateStore.toggleCollapsed(key);
+  });
+  toolbar.append(collapseBtn);
+
+  if (options.onExport) {
+    const exportBar = doc.createElement("div");
+    exportBar.className = "spiral-day-records__exports";
+    for (const fmt of EXPORT_FORMATS) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "spiral-day-records__export-btn";
+      btn.dataset.exportFormat = fmt.format;
+      btn.textContent = fmt.label;
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const content = exportRoundsByFormat(options.task, fmt.format, options.locale);
+        void options.onExport?.(fmt.format, content, options.task);
+      });
+      exportBar.append(btn);
+    }
+    toolbar.append(exportBar);
+  }
+  root.append(toolbar);
+
+  const makeRoundActions = (round: JournalRoundRecord): HTMLElement => {
+    const actions = doc.createElement("span");
+    actions.className = "spiral-day-records__round-actions";
+
+    if (!options.readOnly && options.onTogglePin) {
+      const pinBtn = doc.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "spiral-day-records__action-btn";
+      pinBtn.dataset.roundAction = "pin";
+      pinBtn.dataset.pinned = String(round.pinned);
+      pinBtn.textContent = "📌";
+      pinBtn.title = messages.t("kanban", "records.actionPin");
+      pinBtn.addEventListener("click", () => void options.onTogglePin?.(round));
+      actions.append(pinBtn);
+    }
+    if (!options.readOnly && options.onDelegateRound) {
+      const delBtn = doc.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "spiral-day-records__action-btn";
+      delBtn.dataset.roundAction = "delegate";
+      delBtn.textContent = "✈️";
+      delBtn.title = messages.t("kanban", "records.actionDelegate");
+      delBtn.addEventListener("click", () => void options.onDelegateRound?.(options.task, round));
+      actions.append(delBtn);
+    }
+    if (options.onOpenSession) {
+      const openBtn = doc.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "spiral-day-records__action-btn";
+      openBtn.dataset.roundAction = "open-session";
+      openBtn.textContent = "↗";
+      openBtn.title = messages.t("kanban", "records.actionOpenSession");
+      openBtn.addEventListener("click", () => void options.onOpenSession?.(options.task));
+      actions.append(openBtn);
+    }
+    return actions;
+  };
+
+  // View body
+  if (state.mode === "table") {
+    const table = doc.createElement("table");
+    table.className = "spiral-day-records__table";
+    const thead = doc.createElement("thead");
+    const htr = doc.createElement("tr");
+    const headers = [
+      messages.t("kanban", "records.colIndex"),
+      messages.t("kanban", "records.colTask"),
+      messages.t("kanban", "records.colConclusion"),
+      messages.t("kanban", "records.colTokens"),
+      messages.t("kanban", "records.colActions"),
+    ];
+    for (const h of headers) {
+      const th = doc.createElement("th");
+      th.textContent = h;
+      htr.append(th);
+    }
+    thead.append(htr);
+    const tbody = doc.createElement("tbody");
+    for (const round of visibleRounds) {
+      const tr = doc.createElement("tr");
+      tr.dataset.roundNumber = String(round.roundNumber);
+      tr.dataset.pinned = String(round.pinned);
+      const tdNum = doc.createElement("td");
+      tdNum.textContent = `#${round.roundNumber}${round.pinned ? " 📌" : ""}`;
+      const tdTask = doc.createElement("td");
+      tdTask.textContent = round.taskSummary;
+      const tdConcl = doc.createElement("td");
+      tdConcl.textContent = round.conclusion || "—";
+      const tdTok = doc.createElement("td");
+      tdTok.textContent = round.tokens !== undefined ? formatMetricTokens(round.tokens) : "—";
+      const tdAct = doc.createElement("td");
+      tdAct.append(makeRoundActions(round));
+      tr.append(tdNum, tdTask, tdConcl, tdTok, tdAct);
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    root.append(table);
+  } else if (state.mode === "cards") {
+    const grid = doc.createElement("div");
+    grid.className = "spiral-day-records__cards";
+    for (const round of visibleRounds) {
+      const card = doc.createElement("article");
+      card.className = "spiral-day-records__card";
+      card.dataset.roundNumber = String(round.roundNumber);
+      card.dataset.pinned = String(round.pinned);
+      const head = doc.createElement("div");
+      head.className = "spiral-day-records__card-head";
+      const badge = doc.createElement("strong");
+      badge.textContent = `#${round.roundNumber}${round.pinned ? " 📌" : ""}`;
+      head.append(badge, makeRoundActions(round));
+      const taskP = doc.createElement("div");
+      taskP.className = "spiral-day-records__card-task";
+      taskP.textContent = round.taskSummary;
+      const conclP = doc.createElement("div");
+      conclP.className = "spiral-day-records__card-conclusion";
+      conclP.textContent = round.conclusion || "—";
+      card.append(head, taskP, conclP);
+      grid.append(card);
+    }
+    root.append(grid);
+  } else if (state.mode === "timeline") {
+    const list = doc.createElement("ol");
+    list.className = "spiral-day-records__timeline";
+    for (const round of visibleRounds) {
+      const li = doc.createElement("li");
+      li.className = "spiral-day-records__timeline-item";
+      li.dataset.roundNumber = String(round.roundNumber);
+      li.dataset.pinned = String(round.pinned);
+      const dot = doc.createElement("span");
+      dot.className = "spiral-day-records__timeline-dot";
+      const content = doc.createElement("div");
+      content.className = "spiral-day-records__timeline-body";
+      content.textContent = `#${round.roundNumber} ${round.taskSummary}${round.conclusion ? ` → ${round.conclusion}` : ""}`;
+      li.append(dot, content, makeRoundActions(round));
+      list.append(li);
+    }
+    root.append(list);
+  } else {
+    const ul = doc.createElement("ul");
+    ul.className = "spiral-day-records__outline";
+    for (const round of visibleRounds) {
+      const li = doc.createElement("li");
+      li.className = "spiral-day-records__outline-item";
+      li.dataset.roundNumber = String(round.roundNumber);
+      li.dataset.pinned = String(round.pinned);
+      const text = doc.createElement("span");
+      text.textContent = `#${round.roundNumber}${round.pinned ? " 📌" : ""} ${round.taskSummary}${round.conclusion ? ` — ${round.conclusion}` : ""}`;
+      li.append(text, makeRoundActions(round));
+      ul.append(li);
+    }
+    root.append(ul);
+  }
+
+  return root;
+}
+
+export interface RecordViewsExtensionDependencies {
+  readonly stateStore: RecordViewStateStore;
+  readonly getActiveFilePath: () => string | undefined;
+  readonly getLocale: () => string;
+  readonly onTogglePin: (path: string, round: JournalRoundRecord) => void | Promise<void>;
+  readonly onDelegateRound?: (task: JournalTaskNode, round: JournalRoundRecord) => void | Promise<void>;
+  readonly onOpenSession?: (task: JournalTaskNode) => void | Promise<void>;
+  readonly onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>;
+  readonly journalDocField?: StateField<JournalDocument>;
+}
+
+class RecordViewWidget extends WidgetType {
+  readonly #options: RenderRecordViewOptions;
+  readonly #signature: string;
+
+  constructor(options: RenderRecordViewOptions, signature: string) {
+    super();
+    this.#options = options;
+    this.#signature = signature;
+  }
+
+  override eq(other: RecordViewWidget): boolean {
+    return other.#signature === this.#signature;
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    return renderRecordViewWidget(view.dom.ownerDocument, this.#options);
+  }
+}
+
+function walkTasksWithRounds(
+  tasks: readonly JournalTaskNode[],
+  out: JournalTaskNode[],
+): void {
+  for (const task of tasks) {
+    if (task.rounds.length > 0) out.push(task);
+    if (task.children.length > 0) walkTasksWithRounds(task.children, out);
+  }
+}
+
+export function createRecordViewsExtension(deps: RecordViewsExtensionDependencies): Extension {
+  const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
+  const docField = deps.journalDocField ?? ownDocField!;
+
+  const buildDecorations = (state: EditorState): DecorationSet => {
+    const doc =
+      state.field(docField, false)
+      ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
+    const path = doc.path;
+    const tasksWithRounds: JournalTaskNode[] = [];
+    walkTasksWithRounds(doc.tasks, tasksWithRounds);
+
+    const widgets: Array<{ from: number; dec: Decoration }> = [];
+    for (const task of tasksWithRounds) {
+      const oneBased = task.lineNumber + 1;
+      if (oneBased < 1 || oneBased > state.doc.lines) continue;
+      const line = state.doc.line(oneBased);
+      const key = RecordViewStateStore.keyFor(path, task);
+      const st = deps.stateStore.get(key);
+      const sig = `${key}|${st.mode}|${st.collapsed}|${task.rounds.map((r) => `${r.roundNumber}:${r.pinned}:${r.conclusion}`).join("|")}`;
+      const renderOpts: RenderRecordViewOptions = {
+        path,
+        task,
+        stateStore: deps.stateStore,
+        locale: deps.getLocale(),
+        onTogglePin: (round) => deps.onTogglePin(path, round),
+        ...(deps.onDelegateRound ? { onDelegateRound: deps.onDelegateRound } : {}),
+        ...(deps.onOpenSession ? { onOpenSession: deps.onOpenSession } : {}),
+        ...(deps.onExport ? { onExport: deps.onExport } : {}),
+      };
+      widgets.push({
+        from: line.to,
+        dec: Decoration.widget({
+          widget: new RecordViewWidget(renderOpts, sig),
+          side: 4,
+          block: st.mode !== "outline" || st.collapsed,
+        }),
+      });
+    }
+
+    widgets.sort((a, b) => a.from - b.from);
+    return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
+  };
+
+  const decorationField = StateField.define<DecorationSet>({
+    create(state) {
+      return buildDecorations(state);
+    },
+    update(decorations, tr) {
+      const shouldRefresh =
+        tr.docChanged
+        || tr.effects.some(
+          (effect) =>
+            effect.is(refreshRecordViewsEffect)
+            || effect.is(refreshJournalWidgetsEffect)
+            || effect.is(setJournalPathEffect),
+        );
+      return shouldRefresh ? buildDecorations(tr.state) : decorations;
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
+
+  const storeBridge = ViewPlugin.fromClass(
+    class {
+      readonly #unsub: () => void;
+      #destroyed = false;
+      constructor(view: EditorView) {
+        this.#unsub = deps.stateStore.subscribe(() => {
+          if (this.#destroyed) return;
+          try {
+            view.dispatch({ effects: refreshRecordViewsEffect.of(undefined) });
+          } catch {
+            queueMicrotask(() => {
+              if (!this.#destroyed) {
+                view.dispatch({ effects: refreshRecordViewsEffect.of(undefined) });
+              }
+            });
+          }
+        });
+      }
+      destroy(): void {
+        this.#destroyed = true;
+        this.#unsub();
+      }
+    },
+  );
+
+  return [...(ownDocField ? [ownDocField] : []), decorationField, storeBridge];
+}
+
+/**
+ * Reading View MarkdownPostProcessor rendering read-only 4-View record widgets strictly
+ * for tasks whose source line lies within the rendered section `[lineStart, lineEnd]`.
+ */
+export function createRecordViewsPostProcessor(
+  stateStore: RecordViewStateStore,
+  getLocale: () => string,
+): MarkdownPostProcessor {
+  return (element, ctx) => {
+    const section = ctx.getSectionInfo(element);
+    if (!section) return;
+    const doc = parseJournalDocument(ctx.sourcePath, section.text);
+    const allTasksWithRounds: JournalTaskNode[] = [];
+    walkTasksWithRounds(doc.tasks, allTasksWithRounds);
+    const hasBounds = Number.isInteger(section.lineStart) && Number.isInteger(section.lineEnd);
+    const matchedTasks = allTasksWithRounds.filter(
+      (task) => !hasBounds || (task.lineNumber >= section.lineStart && task.lineNumber <= section.lineEnd),
+    );
+    if (matchedTasks.length === 0) return;
+    const locale = getLocale();
+    for (const task of matchedTasks) {
+      const widget = renderRecordViewWidget(element.ownerDocument, {
+        path: ctx.sourcePath,
+        task,
+        stateStore,
+        locale,
+        readOnly: true,
+      });
+      element.append(widget);
+    }
+  };
+}

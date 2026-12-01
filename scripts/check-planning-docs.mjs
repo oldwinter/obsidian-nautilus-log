@@ -137,7 +137,7 @@ function objectId(path, sha = targetSha) {
 }
 
 function listObjectFiles(sha = targetSha) {
-  const output = git("ls-tree", "-r", "--name-only", sha);
+  const output = git("-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", sha);
   return output === "" ? [] : output.split("\n");
 }
 
@@ -1284,7 +1284,7 @@ report("offline", "normative-contract-invariants", () => {
 report("offline", "prototype-object-isolation", () => {
   const prototypeCommit = "5a2db368df31f6ded948a983fbceae38c455b611";
   const forbiddenRootPaths = new Set([".gitignore", "esbuild.mjs", "package-lock.json", "package.json", "tsconfig.json"]);
-  const parseTree = (sha) => git("ls-tree", "-r", "--format=%(objectname) %(path)", sha)
+  const parseTree = (sha) => git("-c", "core.quotepath=false", "ls-tree", "-r", "--format=%(objectname) %(path)", sha)
     .split("\n")
     .filter(Boolean)
     .map((line) => {

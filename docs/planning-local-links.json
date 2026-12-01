@@ -82,6 +82,24 @@
     },
     {
       "source": "README.md",
+      "href": "scripts/context-layer-query.mjs",
+      "target": "scripts/context-layer-query.mjs",
+      "occurrence": 1
+    },
+    {
+      "source": "README.md",
+      "href": "companion/macos/README.md",
+      "target": "companion/macos/README.md",
+      "occurrence": 1
+    },
+    {
+      "source": "README.md",
+      "href": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "target": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "occurrence": 1
+    },
+    {
+      "source": "README.md",
       "href": "docs/implementation-dossier.md",
       "target": "docs/implementation-dossier.md",
       "occurrence": 1
@@ -331,6 +349,276 @@
       "href": "parity/ticket-boundaries.json",
       "target": "docs/parity/ticket-boundaries.json",
       "occurrence": 2
+    },
+    {
+      "source": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "href": "./PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "target": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "href": "./PRD-多Agent日志工作流完整拆解与产品需求文档.html",
+      "target": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.html",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "href": "../../CONTEXT.md",
+      "target": "CONTEXT.md",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "href": "../implementation-dossier.md",
+      "target": "docs/implementation-dossier.md",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "href": "../decisions/plugin-architecture-and-state-ownership.md",
+      "target": "docs/decisions/plugin-architecture-and-state-ownership.md",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "href": "../decisions/markdown-grammar-and-plan-item-identity.md",
+      "target": "docs/decisions/markdown-grammar-and-plan-item-identity.md",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/ARCHITECTURE-AND-GAP-ANALYSIS.md",
+      "href": "../decisions/timing-write-safety-conflict-handling-and-recovery.md",
+      "target": "docs/decisions/timing-write-safety-conflict-handling-and-recovery.md",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./PRD-多Agent日志工作流完整拆解与产品需求文档.html",
+      "target": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.html",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/00_intro_86_releases.jpg",
+      "target": "docs/prd/images/00_intro_86_releases.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/11_three_pane_unified.jpg",
+      "target": "docs/prd/images/11_three_pane_unified.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/01a_inline_at_picker.jpg",
+      "target": "docs/prd/images/01a_inline_at_picker.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/01b_dispatch_modal.jpg",
+      "target": "docs/prd/images/01b_dispatch_modal.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/01c_delegated_progress.jpg",
+      "target": "docs/prd/images/01c_delegated_progress.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/02_drag_to_agent.jpg",
+      "target": "docs/prd/images/02_drag_to_agent.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/03_external_auto_log.jpg",
+      "target": "docs/prd/images/03_external_auto_log.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/04_workbench_squad.jpg",
+      "target": "docs/prd/images/04_workbench_squad.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/05_cm6_fractal_board.jpg",
+      "target": "docs/prd/images/05_cm6_fractal_board.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/06a_spiral_auto_schedule.jpg",
+      "target": "docs/prd/images/06a_spiral_auto_schedule.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/06b_pomodoro_rail.jpg",
+      "target": "docs/prd/images/06b_pomodoro_rail.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/07_reply_inbox.jpg",
+      "target": "docs/prd/images/07_reply_inbox.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/08_ai_auto_record.jpg",
+      "target": "docs/prd/images/08_ai_auto_record.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/09a_view_table.jpg",
+      "target": "docs/prd/images/09a_view_table.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/09b_view_cards.jpg",
+      "target": "docs/prd/images/09b_view_cards.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/09c_view_timeline.jpg",
+      "target": "docs/prd/images/09c_view_timeline.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/09d_context_menu_pin.jpg",
+      "target": "docs/prd/images/09d_context_menu_pin.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/10a_sidebar_views.jpg",
+      "target": "docs/prd/images/10a_sidebar_views.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/10f_ecosystem_19_grid.jpg",
+      "target": "docs/prd/images/10f_ecosystem_19_grid.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/10b_ecosystem_01_intl.jpg",
+      "target": "docs/prd/images/10b_ecosystem_01_intl.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/10c_ecosystem_02_oss.jpg",
+      "target": "docs/prd/images/10c_ecosystem_02_oss.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/10d_ecosystem_03_cn.jpg",
+      "target": "docs/prd/images/10d_ecosystem_03_cn.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/10e_ecosystem_04_acp.jpg",
+      "target": "docs/prd/images/10e_ecosystem_04_acp.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/12_spiral_color_jump.jpg",
+      "target": "docs/prd/images/12_spiral_color_jump.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/13_confirm_archive.jpg",
+      "target": "docs/prd/images/13_confirm_archive.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/14a_dreaming_base.jpg",
+      "target": "docs/prd/images/14a_dreaming_base.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/14b_dreaming_approve.jpg",
+      "target": "docs/prd/images/14b_dreaming_approve.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/15a_dashboard_heatmap.jpg",
+      "target": "docs/prd/images/15a_dashboard_heatmap.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/15b_dashboard_rhythm.jpg",
+      "target": "docs/prd/images/15b_dashboard_rhythm.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/15c_dashboard_projects.jpg",
+      "target": "docs/prd/images/15c_dashboard_projects.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/16_security_replay.jpg",
+      "target": "docs/prd/images/16_security_replay.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/17_menubar_pinned.jpg",
+      "target": "docs/prd/images/17_menubar_pinned.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/18_day_playback.jpg",
+      "target": "docs/prd/images/18_day_playback.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/19a_simple_mode_3steps.jpg",
+      "target": "docs/prd/images/19a_simple_mode_3steps.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/19b_simple_mode_journal.jpg",
+      "target": "docs/prd/images/19b_simple_mode_journal.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/19c_simple_mode_7days.jpg",
+      "target": "docs/prd/images/19c_simple_mode_7days.jpg",
+      "occurrence": 1
+    },
+    {
+      "source": "docs/prd/PRD-多Agent日志工作流完整拆解与产品需求文档.md",
+      "href": "./images/20_outro_plugins.jpg",
+      "target": "docs/prd/images/20_outro_plugins.jpg",
+      "occurrence": 1
     },
     {
       "source": "docs/reference/markdown-grammar-v1.md",
