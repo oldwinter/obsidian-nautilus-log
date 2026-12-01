@@ -1,9 +1,22 @@
 import type { LocalHostPort } from "../../host/host-port";
-import type { AgentCollector, ProviderCatalogEntry } from "../collector-types";
+import type {
+  AgentCollector,
+  CollectedSession,
+  CollectorScanOptions,
+  CollectorScanResult,
+  ProviderCatalogEntry,
+} from "../collector-types";
 import {
+  asEpochMs,
+  asRecord,
+  asString,
+  buildSessionFromJsonDocument,
   createDirectorySessionCollector,
   createSqliteSessionCollector,
   DEFAULT_SQLITE_SESSION_QUERIES,
+  normalizeLocalWorkspacePath,
+  summarizeText,
+  yieldToEventLoop,
 } from "./provider-helpers";
 
 export const OSS_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freeze([
@@ -49,6 +62,13 @@ export const OSS_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.free
   }),
 ]);
 
+const OPENCODE_SQLITE_QUERIES = Object.freeze([
+  Object.freeze({
+    sql: "SELECT id AS session_id, parent_id AS parent_session_id, title, directory AS cwd, model, tokens_input AS input_tokens, tokens_output AS output_tokens, tokens_cache_read AS cache_read_tokens, tokens_cache_write AS cache_write_tokens, CASE WHEN (time_updated - time_created) > 14400000 THEN time_updated - 900000 ELSE time_created END AS started_at, time_updated AS updated_at, CASE WHEN time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle) THEN 'running' ELSE 'completed' END AS status FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 300",
+  }),
+  ...DEFAULT_SQLITE_SESSION_QUERIES,
+]);
+
 /**
  * 6. OpenCode collector (`~/.local/share/opencode/opencode.db` + fallback storage JSON)
  */
@@ -58,37 +78,153 @@ export const opencodeCollector: AgentCollector = createSqliteSessionCollector({
     const primary = host.joinPath(host.homedir(), ".local", "share", "opencode", "opencode.db");
     return (await host.pathExists(primary)) ? [primary] : [];
   },
-  queries: DEFAULT_SQLITE_SESSION_QUERIES,
+  queries: OPENCODE_SQLITE_QUERIES,
   fallbackJsonRoots: (host) => [
     host.joinPath(host.homedir(), ".local", "share", "opencode", "storage", "session"),
   ],
 });
 
+const HERMES_SQLITE_QUERIES = Object.freeze([
+  Object.freeze({
+    sql: "SELECT id AS session_id, COALESCE(NULLIF(title, ''), NULLIF(display_name, ''), id) AS title, model, parent_session_id, CASE WHEN (COALESCE(last_activity_at, ended_at, started_at) - started_at) > 14400 THEN COALESCE(last_activity_at, ended_at, started_at) - (MAX(1, MIN(60, COALESCE(message_count, 2) * 2)) * 60) ELSE started_at END AS started_at, COALESCE(last_activity_at, ended_at, started_at) AS updated_at, CASE WHEN (COALESCE(last_activity_at, ended_at, started_at) - started_at) > 14400 THEN MAX(1, MIN(60, COALESCE(message_count, 2) * 2)) ELSE NULL END AS active_minutes, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, COALESCE(NULLIF(cwd, ''), git_repo_root) AS cwd, CASE WHEN ended_at IS NULL AND end_reason IS NULL THEN 'running' ELSE 'completed' END AS status FROM sessions WHERE COALESCE(hidden, 0) = 0 ORDER BY COALESCE(last_activity_at, ended_at, started_at) DESC LIMIT 300",
+  }),
+  ...DEFAULT_SQLITE_SESSION_QUERIES,
+]);
+
+function resolveHermesHome(host: LocalHostPort): string {
+  const customHome = host.getEnv("HERMES_HOME");
+  return customHome && customHome.trim().length > 0
+    ? customHome.trim()
+    : host.joinPath(host.homedir(), ".hermes");
+}
+
 /**
- * 7. Hermes collector (`$HERMES_HOME` fallback `~/.hermes`)
+ * 7. Hermes collector (`$HERMES_HOME/state.db` SQLite + `$HERMES_HOME/sessions/*.jsonl`)
+ * Deliberately excludes root `$HERMES_HOME/*.json` config/auth/stamp files to prevent false positives.
  */
-export const hermesCollector: AgentCollector = createDirectorySessionCollector({
+export const hermesCollector: AgentCollector = createSqliteSessionCollector({
   catalog: OSS_PROVIDER_CATALOG[1]!,
-  resolveRoots: (host) => {
-    const customHome = host.getEnv("HERMES_HOME");
-    const base = customHome && customHome.trim().length > 0
-      ? customHome.trim()
-      : host.joinPath(host.homedir(), ".hermes");
-    return [host.joinPath(base, "sessions"), base];
+  resolveDbPaths: async (host: LocalHostPort) => {
+    const dbPath = host.joinPath(resolveHermesHome(host), "state.db");
+    return (await host.pathExists(dbPath)) ? [dbPath] : [];
   },
-  extensions: [".jsonl", ".json"],
+  queries: HERMES_SQLITE_QUERIES,
+  fallbackJsonRoots: (host) => [host.joinPath(resolveHermesHome(host), "sessions")],
+  fallbackExtensions: [".jsonl"],
 });
 
 /**
  * 8. Grok Bot collector (`~/Library/Application Support/Grok Bot/sand-client-persistence`)
+ * Supports both legacy `.json`/`.jsonl` fixtures and real macOS `.blob` persistence files.
  */
-export const grokBotCollector: AgentCollector = createDirectorySessionCollector({
+export const grokBotCollector: AgentCollector = Object.freeze({
   catalog: OSS_PROVIDER_CATALOG[2]!,
-  resolveRoots: (host) => [
-    host.joinPath(host.homedir(), "Library", "Application Support", "Grok Bot", "sand-client-persistence"),
-    host.joinPath(host.homedir(), ".config", "grok-bot", "sand-client-persistence"),
-  ],
-  extensions: [".json", ".jsonl"],
+
+  async detect(host: LocalHostPort): Promise<boolean> {
+    const roots = [
+      host.joinPath(host.homedir(), "Library", "Application Support", "Grok Bot", "sand-client-persistence"),
+      host.joinPath(host.homedir(), ".config", "grok-bot", "sand-client-persistence"),
+    ];
+    for (const root of roots) {
+      if (await host.pathExists(root)) return true;
+    }
+    return false;
+  },
+
+  async scan(host: LocalHostPort, options: CollectorScanOptions): Promise<CollectorScanResult> {
+    const t0 = Date.now();
+    const roots = [
+      host.joinPath(host.homedir(), "Library", "Application Support", "Grok Bot", "sand-client-persistence"),
+      host.joinPath(host.homedir(), ".config", "grok-bot", "sand-client-persistence"),
+    ];
+    const existingRoots: string[] = [];
+    for (const r of roots) {
+      if (await host.pathExists(r)) existingRoots.push(r);
+    }
+    if (existingRoots.length === 0) {
+      return Object.freeze({
+        provider: "grok-bot",
+        installed: false,
+        sessions: Object.freeze([]),
+        scannedFiles: 0,
+        durationMs: Date.now() - t0,
+      });
+    }
+
+    const legacyDelegate = createDirectorySessionCollector({
+      catalog: OSS_PROVIDER_CATALOG[2]!,
+      resolveRoots: () => existingRoots,
+      extensions: [".json", ".jsonl"],
+    });
+    const legacyRes = await legacyDelegate.scan(host, options);
+    const sessions: CollectedSession[] = [...legacyRes.sessions];
+    let scannedFiles = legacyRes.scannedFiles;
+
+    for (const root of existingRoots) {
+      const blobs = await host.listFilesRecursive(root, {
+        extensions: [".blob"],
+        maxDepth: 2,
+        ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
+      });
+      for (const blobPath of blobs) {
+        const stat = await host.stat(blobPath);
+        if (!stat || !stat.isFile || stat.sizeBytes === 0 || stat.sizeBytes > 1_000_000) continue;
+        if (options.sinceEpochMs !== undefined && stat.mtimeMs < options.sinceEpochMs) continue;
+        scannedFiles += 1;
+        if (scannedFiles % 16 === 0) await yieldToEventLoop();
+        const rawText = await host.readText(blobPath);
+        if (!rawText || !rawText.includes('"rows"')) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText) as unknown;
+        } catch {
+          continue;
+        }
+        const rootObj = asRecord(parsed);
+        const valueObj = asRecord(rootObj?.value);
+        const rows = Array.isArray(valueObj?.rows) ? valueObj.rows : undefined;
+        if (!rows || rows.length === 0) continue;
+        for (const rawRow of rows) {
+          const row = asRecord(rawRow);
+          if (!row) continue;
+          const id = asString(row.id);
+          if (!id) continue;
+          const title = asString(row.title) ?? asString(row.name);
+          const workspacePath = normalizeLocalWorkspacePath(asString(row.path));
+          const createdMs = asEpochMs(row.createdAt) ?? stat.mtimeMs;
+          const updatedMs = asEpochMs(row.updatedAt) ?? createdMs;
+          const safeStartedMs = updatedMs - createdMs > 4 * 3_600_000
+            ? Math.max(createdMs, updatedMs - 10 * 60_000)
+            : createdMs;
+          const built = buildSessionFromJsonDocument(
+            "grok-bot",
+            blobPath,
+            id,
+            JSON.stringify({
+              sessionId: id,
+              title: title ? summarizeText(title, 64) : id,
+              createdAt: safeStartedMs,
+              updatedAt: updatedMs,
+              ...(workspacePath ? { workspacePath } : {}),
+            }),
+            stat.mtimeMs,
+            options.nowEpochMs,
+          );
+          if (built && (options.sinceEpochMs === undefined || built.lastActiveAtEpochMs >= options.sinceEpochMs)) {
+            sessions.push(built);
+          }
+        }
+      }
+    }
+
+    return Object.freeze({
+      provider: "grok-bot",
+      installed: true,
+      sessions: Object.freeze(sessions),
+      scannedFiles,
+      durationMs: Date.now() - t0,
+    });
+  },
 });
 
 /**

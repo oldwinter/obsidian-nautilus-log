@@ -39,6 +39,7 @@ export interface HostSpawnOptions {
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
   readonly maxOutputBytes?: number;
+  readonly abortOnOverflow?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -49,6 +50,7 @@ export interface HostSpawnResult {
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly aborted?: boolean;
+  readonly truncated?: boolean;
   readonly errorCode?: string;
 }
 
@@ -75,6 +77,7 @@ export interface LocalHostPort {
   pathExists(targetPath: string): Promise<boolean>;
   stat(targetPath: string): Promise<HostFileStat | undefined>;
   readText(targetPath: string): Promise<string | undefined>;
+  readZstdText?(targetPath: string, maxBytes?: number): Promise<string | undefined>;
   readSlice(
     targetPath: string,
     offsetBytes: number,

@@ -94,17 +94,17 @@ body.theme-dark,
 /* Concentric inner-ring AI collaboration tracks */
 .spiral-day-v2__inner-track {
   fill: none;
-  stroke-width: 3;
+  stroke-width: 2.2;
   stroke-linecap: round;
   cursor: pointer;
-  opacity: 0.85;
+  opacity: 0.86;
   transition: stroke-width 120ms ease, opacity 120ms ease;
 }
 
 .spiral-day-v2__inner-track:hover,
 .spiral-day-v2__inner-track.is-hovered,
 .spiral-day-v2__inner-track:focus-visible {
-  stroke-width: 4.5;
+  stroke-width: 3.6;
   opacity: 1;
   outline: none;
 }
@@ -137,13 +137,25 @@ body.theme-dark,
 }
 
 .spiral-day-v2__mainline-next {
-  background: transparent;
-  border: none;
+  height: auto;
+  box-shadow: none;
+  background: var(--background-primary, transparent);
+  border: 1px solid var(--background-modifier-border, rgba(127, 127, 127, 0.25));
+  border-radius: 999px;
   color: var(--text-accent, #2563eb);
   cursor: pointer;
-  padding: 0 4px;
+  padding: 2px 8px;
   font: inherit;
-  text-decoration: underline;
+  font-size: 0.92em;
+  text-decoration: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spiral-day-v2__mainline-next:hover {
+  background: var(--background-modifier-hover, rgba(127, 127, 127, 0.12));
 }
 
 .spiral-day-v2__mainline-warn,
@@ -176,6 +188,9 @@ body.theme-dark,
 .spiral-day-v2__pomo-btn,
 .spiral-day-v2__track-detail-btn,
 .spiral-day-v2__playback-btn {
+  height: auto;
+  line-height: 1.3;
+  box-shadow: none;
   border: 1px solid var(--background-modifier-border, rgba(127, 127, 127, 0.3));
   background: var(--background-primary, transparent);
   color: inherit;

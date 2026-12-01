@@ -29,6 +29,7 @@ export function createMobileNoopHostPort(): LocalHostPort {
     pathExists: async () => false,
     stat: async (): Promise<HostFileStat | undefined> => undefined,
     readText: async () => undefined,
+    readZstdText: async () => undefined,
     readSlice: async (): Promise<HostReadSliceResult | undefined> => undefined,
     writeTextAtomic: async () => false,
     readdir: async (): Promise<readonly HostDirEntry[]> => Object.freeze([]),

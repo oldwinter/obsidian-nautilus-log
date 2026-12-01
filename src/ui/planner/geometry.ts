@@ -221,7 +221,7 @@ export function pomodoroEndDotPoint(
 
 /**
  * Computes a negative radial offset placing concentric inner AI track lanes cleanly
- * inside the main spiral band without collapsing into the center clock text.
+ * inside the main spiral band while keeping strict radial clearance around the center clock text.
  */
 export function innerTrackRadialOffset(
   lane: number,
@@ -230,9 +230,13 @@ export function innerTrackRadialOffset(
 ): number {
   const safeLane = Math.max(0, Math.floor(lane));
   const safeCount = Math.max(1, Math.floor(laneCount));
-  const maxInnerInset = Math.max(6, geometry.innerRadius * 0.42);
-  const step = Math.min(4.5, maxInnerInset / safeCount);
-  return -(geometry.bandWidth / 2 + 3.5 + safeLane * step);
+  const firstGap = geometry.bandWidth / 2 + (geometry.innerRadius >= 45 ? 2.8 : 2.2);
+  // Reserve a safe center disc around the date/clock text so dense concurrent tracks never collide with it.
+  const centerSafeRadius = geometry.innerRadius >= 45 ? 32 : 22;
+  const maxSpan = Math.max(0, geometry.innerRadius - firstGap - centerSafeRadius);
+  const effectiveLane = Math.min(safeLane, Math.max(0, safeCount - 1));
+  const step = safeCount <= 1 ? 0 : Math.min(2.8, maxSpan / (safeCount - 1));
+  return -Math.min(geometry.innerRadius - centerSafeRadius, firstGap + effectiveLane * step);
 }
 
 export function formatHourLabel(minute: number): string {

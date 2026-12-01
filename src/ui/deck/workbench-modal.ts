@@ -49,6 +49,31 @@ export interface WorkbenchModalMountOptions {
  * - Conflict warning banner + one-click `一键错开批次` (`Batch 1/2/3`)
  * - `写入并并发派发 (N)`
  */
+const EN_SQUAD_PRESET_LABELS: Readonly<Record<SquadPresetId, Readonly<{ name: string; description: string }>>> = Object.freeze({
+  fullstack: Object.freeze({ name: "Fullstack Squad", description: "Parallel architecture/backend, UI/UX, and QA regression" }),
+  "debug-refactor": Object.freeze({ name: "Debug & Refactor Squad", description: "Root-cause diagnosis, minimal refactor, and regression tests" }),
+  "research-docs": Object.freeze({ name: "Research & Docs Squad", description: "Primary-source technical research and structured documentation" }),
+  "deep-report": Object.freeze({ name: "Deep Report Squad", description: "Quantitative analysis, adversarial review, and final synthesis" }),
+  "deep-writing": Object.freeze({ name: "Deep Writing Squad", description: "Structural outlining, drafting, and editorial polish" }),
+});
+
+const EN_ROLE_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  backend: "Core & Backend",
+  frontend: "Frontend & UI",
+  qa: "Testing & QA",
+  diagnose: "Root-Cause Diagnosis",
+  refactor: "Code Refactor",
+  regression: "Regression Suite",
+  researcher: "Research",
+  writer: "Technical Writing",
+  analyst: "Data Analysis",
+  critic: "Adversarial Review",
+  editor: "Final Synthesis",
+  outline: "Structure & Outline",
+  draft: "Drafting",
+  polish: "Editorial Polish",
+});
+
 export function mountWorkbenchModalContent(
   container: HTMLElement,
   options: WorkbenchModalMountOptions,
@@ -127,14 +152,16 @@ export function mountWorkbenchModalContent(
     presetLabel.textContent = messages.t("kanban", "workbench.presetsLabel");
     const presetRow = doc.createElement("div");
     presetRow.className = "spiral-day-workbench-modal__preset-row";
+    const isEn = messages.locale.toLowerCase().startsWith("en");
     for (const p of SQUAD_PRESETS) {
       const pill = doc.createElement("button");
       pill.type = "button";
       pill.className = "spiral-day-workbench-modal__preset-pill";
       pill.dataset.presetId = p.id;
       pill.dataset.active = String(presetId === p.id);
-      pill.textContent = p.name;
-      pill.title = p.description;
+      const enPreset = isEn ? EN_SQUAD_PRESET_LABELS[p.id] : undefined;
+      pill.textContent = enPreset?.name ?? p.name;
+      pill.title = enPreset?.description ?? p.description;
       pill.addEventListener("click", () => {
         presetId = p.id;
         subtasks = [...splitGoalBySquadTemplate(goal || projectName, presetId, options.readiness)];
@@ -171,7 +198,7 @@ export function mountWorkbenchModalContent(
 
       const roleLabel = doc.createElement("span");
       roleLabel.className = "spiral-day-workbench-modal__role-name";
-      roleLabel.textContent = `${role.roleName} →`;
+      roleLabel.textContent = `${(isEn ? EN_ROLE_LABELS[role.roleId] : undefined) ?? role.roleName} →`;
 
       const roleSel = doc.createElement("select");
       roleSel.className = "spiral-day-workbench-modal__role-select";

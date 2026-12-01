@@ -1,6 +1,7 @@
 import { deduplicateCollectedSessions, type DeduplicatedSession } from "../../core/dedup";
 import {
   computeAgentDeckDayMetrics,
+  extractSessionIntervals,
   type AgentDeckDayMetrics,
 } from "../../core/metrics";
 import {
@@ -347,46 +348,79 @@ export class AgentDeckRuntime {
 
     const spans: InnerTrackSpan[] = [];
     for (const session of sessions) {
-      const clippedStart = Math.max(dayStartEpochMs, session.startedAtEpochMs);
-      const clippedEnd = Math.min(dayEndEpochMs, Math.max(clippedStart + 60_000, session.lastActiveAtEpochMs));
-      const rawStartMin = this.#minutesOfDay(clippedStart);
-      const rawEndMin = this.#minutesOfDay(clippedEnd);
-      const startMinutes =
-        cutoffConfig.endHour > 24
-          ? mapToExtendedDayMinute(rawStartMin, cutoffConfig)
-          : rawStartMin;
-      let endMinutes =
-        clippedEnd >= dayEndEpochMs
-          ? maxDayMinute
-          : cutoffConfig.endHour > 24
-            ? mapToExtendedDayMinute(rawEndMin, cutoffConfig)
-            : rawEndMin;
-      if (endMinutes <= startMinutes) {
-        endMinutes = Math.min(maxDayMinute, startMinutes + Math.max(1, session.activeMinutes));
+      const rawIntervals = extractSessionIntervals(session);
+      const totalSessionMs = rawIntervals.reduce((sum, iv) => sum + Math.max(0, iv.endMs - iv.startMs), 0);
+      const clippedIntervals: Array<{ startMs: number; endMs: number }> = [];
+      for (const iv of rawIntervals) {
+        const startMs = Math.max(dayStartEpochMs, iv.startMs);
+        const endMs = Math.min(dayEndEpochMs, iv.endMs);
+        if (endMs > startMs) clippedIntervals.push({ startMs, endMs });
       }
-      if (endMinutes <= startMinutes) continue;
+      if (rawIntervals.length === 0) {
+        const clippedStart = Math.max(dayStartEpochMs, session.startedAtEpochMs);
+        const clippedEnd = Math.min(
+          dayEndEpochMs,
+          Math.max(clippedStart + 60_000, session.lastActiveAtEpochMs),
+        );
+        if (clippedEnd > clippedStart) clippedIntervals.push({ startMs: clippedStart, endMs: clippedEnd });
+      }
+      if (clippedIntervals.length === 0) continue;
 
-      spans.push(
-        Object.freeze({
-          id: `deck-${session.provider}-${session.sessionId}`,
-          sessionId: session.sessionId,
-          provider: session.provider,
-          title: session.title,
-          startMinutes,
-          endMinutes,
-          status:
-            session.status === "waiting-reply"
-              ? "NEEDOK?"
-              : session.status === "completed"
-                ? "DONE"
-                : session.status === "error"
-                  ? "PAUSED"
-                  : "DOING",
-          ...(session.usage.totalTokens !== undefined ? { tokens: session.usage.totalTokens } : {}),
-          ...(session.boundBlockId ? { blockId: session.boundBlockId } : {}),
-          ...(session.boundNotePath ? { sourcePath: session.boundNotePath } : {}),
-        }),
-      );
+      const sessionTotalTokens = session.usage.totalTokens;
+      const status =
+        session.status === "waiting-reply"
+          ? ("NEEDOK?" as const)
+          : session.status === "completed"
+            ? ("DONE" as const)
+            : session.status === "error"
+              ? ("PAUSED" as const)
+              : ("DOING" as const);
+
+      for (let idx = 0; idx < clippedIntervals.length; idx += 1) {
+        const iv = clippedIntervals[idx]!;
+        const rawStartMin = this.#minutesOfDay(iv.startMs);
+        const rawEndMin = this.#minutesOfDay(iv.endMs);
+        const startMinutes =
+          cutoffConfig.endHour > 24
+            ? mapToExtendedDayMinute(rawStartMin, cutoffConfig)
+            : rawStartMin;
+        let endMinutes =
+          iv.endMs >= dayEndEpochMs
+            ? maxDayMinute
+            : cutoffConfig.endHour > 24
+              ? mapToExtendedDayMinute(rawEndMin, cutoffConfig)
+              : rawEndMin;
+        if (endMinutes <= startMinutes) {
+          endMinutes = Math.min(maxDayMinute, startMinutes + Math.max(1, Math.round((iv.endMs - iv.startMs) / 60_000)));
+        }
+        if (endMinutes <= startMinutes) continue;
+
+        const fraction = totalSessionMs > 0
+          ? Math.max(0, Math.min(1, (iv.endMs - iv.startMs) / totalSessionMs))
+          : 1 / clippedIntervals.length;
+        const allocatedTokens =
+          sessionTotalTokens !== undefined && Number.isFinite(sessionTotalTokens)
+            ? Math.round(sessionTotalTokens * fraction)
+            : undefined;
+
+        spans.push(
+          Object.freeze({
+            id:
+              clippedIntervals.length === 1
+                ? `deck-${session.provider}-${session.sessionId}`
+                : `deck-${session.provider}-${session.sessionId}-${idx}`,
+            sessionId: session.sessionId,
+            provider: session.provider,
+            title: session.title,
+            startMinutes,
+            endMinutes,
+            status,
+            ...(allocatedTokens !== undefined ? { tokens: allocatedTokens } : {}),
+            ...(session.boundBlockId ? { blockId: session.boundBlockId } : {}),
+            ...(session.boundNotePath ? { sourcePath: session.boundNotePath } : {}),
+          }),
+        );
+      }
     }
     return Object.freeze(spans);
   }

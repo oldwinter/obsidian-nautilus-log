@@ -49,17 +49,20 @@
 .spiral-day-deck__search {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 5px 8px;
+  height: 28px;
+  padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid var(--background-modifier-border, rgba(127, 127, 127, 0.3));
   background: var(--background-primary, transparent);
   color: inherit;
   font: inherit;
+  font-size: 0.86em;
 }
 
 .spiral-day-deck__top-actions {
   display: inline-flex;
-  gap: 4px;
+  gap: 3px;
+  flex-shrink: 0;
 }
 
 .spiral-day-deck__icon-btn,
@@ -69,6 +72,10 @@
 .spiral-day-deck__history-pill,
 .spiral-day-deck__folder-btn,
 .spiral-day-deck__star-btn {
+  height: auto;
+  min-height: 24px;
+  line-height: 1.25;
+  box-shadow: none;
   border: 1px solid var(--background-modifier-border, rgba(127, 127, 127, 0.28));
   background: var(--background-primary, transparent);
   color: inherit;
@@ -76,13 +83,29 @@
   padding: 3px 7px;
   cursor: pointer;
   font: inherit;
-  font-size: 0.86em;
+  font-size: 0.8em;
+}
+
+.spiral-day-deck__icon-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .spiral-day-deck__pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
+}
+
+.spiral-day-deck__pill {
+  padding: 3px 8px;
+  font-size: 0.78em;
+  border-radius: 999px;
+  background: var(--background-secondary, rgba(127, 127, 127, 0.08));
 }
 
 .spiral-day-deck__pill:hover,
@@ -124,8 +147,11 @@
 }
 
 .spiral-day-deck__kpi-sub {
-  font-size: 0.76em;
+  font-size: 0.72em;
   opacity: 0.78;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .spiral-day-deck__concurrency-wrap {

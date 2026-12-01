@@ -196,6 +196,10 @@ export class MemoryHostPort implements LocalHostPort {
     return this.#files.get(normalizePath(targetPath))?.content;
   }
 
+  async readZstdText(targetPath: string): Promise<string | undefined> {
+    return this.#files.get(normalizePath(targetPath))?.content;
+  }
+
   async readSlice(
     targetPath: string,
     offsetBytes: number,

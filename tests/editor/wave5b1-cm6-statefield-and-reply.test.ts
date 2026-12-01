@@ -141,7 +141,7 @@ test("P0-1 & P2-1: all CM6 block widgets live in StateField (never ViewPlugin) a
 
   recordStore.setMode(recordKey, "outline");
   state = state.update({ effects: refreshRecordViewsEffect.of(undefined) }).state;
-  assert.equal(collectDecorations(state).filter((d) => d.block).length, 1);
+  assert.equal(collectDecorations(state).filter((d) => d.block).length, 2);
 
   state = state.update({ effects: refreshInlineWidgetsEffect.of(undefined) }).state;
   assert.equal(parseCount, 1);

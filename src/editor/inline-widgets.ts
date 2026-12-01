@@ -463,6 +463,102 @@ class ProgressStripWidget extends WidgetType {
   }
 }
 
+const CM_STATUS_TOKEN_RE =
+  /^([ \t]*[-+*][ \t]+)((?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+\[#[ABCabc]\])?)(?=[ \t]|$)/;
+
+const READING_STATUS_TOKEN_RE =
+  /^(\s*)((?:TODO|DOING|DELEGATED|NEEDOK\?|TOREVIEW|PAUSED|WAITING|DONE|SUSPENDED|CANCELLED)(?:[ \t]+\[#[ABCabc]\])?)(?=\s|$)/;
+
+function isObsidianListChrome(el: HTMLElement): boolean {
+  return el.classList.contains("list-bullet") || el.classList.contains("list-collapse-indicator");
+}
+
+function findLeadingListTextNode(li: HTMLElement): Text | undefined {
+  const scanContainer = (container: Node, allowParagraphDescent: boolean): Text | undefined => {
+    for (const child of Array.from(container.childNodes)) {
+      if (child.nodeType === 3) {
+        if ((child.textContent ?? "").trim().length > 0) return child as Text;
+        continue;
+      }
+      if (child.nodeType === 1) {
+        const el = child as HTMLElement;
+        if (isObsidianListChrome(el)) continue;
+        const tag = el.tagName.toUpperCase();
+        if (allowParagraphDescent && tag === "P") {
+          return scanContainer(el, false);
+        }
+        // Stop immediately on any inline/block element (e.g. <strong>, <a>, <code>, <ul>)
+        // so user formatting like `- **TODO** DOING ...` never strips later user text.
+        break;
+      }
+    }
+    return undefined;
+  };
+  return scanContainer(li, true);
+}
+
+function extractLeadingInlineLineText(li: HTMLElement): string {
+  const parts: string[] = [];
+  const collect = (container: Node): void => {
+    for (const child of Array.from(container.childNodes)) {
+      if (child.nodeType === 3) {
+        parts.push(child.textContent ?? "");
+        continue;
+      }
+      if (child.nodeType === 1) {
+        const el = child as HTMLElement;
+        // Real Obsidian Reading View renders .list-bullet and .list-collapse-indicator as <div>;
+        // skip list chrome BEFORE breaking on block-level <ul>/<ol>/<div>.
+        if (isObsidianListChrome(el)) {
+          continue;
+        }
+        const tag = el.tagName.toUpperCase();
+        if (tag === "UL" || tag === "OL" || tag === "DIV") break;
+        if (tag === "P") {
+          collect(el);
+          break;
+        }
+        parts.push(el.textContent ?? "");
+      }
+    }
+  };
+  collect(li);
+  return parts.join("").split(/\r?\n/)[0]?.trim() ?? "";
+}
+
+/**
+ * Strips an Obsidian Reading View tagified `[#A]` priority triplet (`Text("[")` + `<a class="tag">#A</a>` + `Text("]")`)
+ * immediately following the stripped status keyword so priority badges never duplicate raw `[#A]`.
+ */
+function stripTagifiedPriorityNodes(leadingTextNode: Text, priority: TaskPriority): void {
+  const afterStatus = leadingTextNode.textContent ?? "";
+  if (!/^\s*\[\s*$/.test(afterStatus)) return;
+  const nextEl = leadingTextNode.nextSibling;
+  if (!nextEl || nextEl.nodeType !== 1) return;
+  const tagEl = nextEl as HTMLElement;
+  if (tagEl.tagName.toUpperCase() !== "A" || (tagEl.textContent ?? "").trim().toUpperCase() !== `#${priority}`) return;
+  const afterTag = tagEl.nextSibling;
+  if (!afterTag || afterTag.nodeType !== 3) return;
+  const afterTagText = afterTag.textContent ?? "";
+  if (!afterTagText.startsWith("]")) return;
+  leadingTextNode.textContent = "";
+  tagEl.remove();
+  afterTag.textContent = afterTagText.slice(1);
+}
+
+function selectionOverlapsRange(state: EditorState, from: number, to: number): boolean {
+  for (const range of state.selection.ranges) {
+    if (range.from <= to && range.to >= from) return true;
+  }
+  return false;
+}
+
+function selectionLineSignature(state: EditorState): string {
+  return state.selection.ranges
+    .map((range) => `${state.doc.lineAt(range.from).number}:${state.doc.lineAt(range.to).number}`)
+    .join(",");
+}
+
 /**
  * Creates the CodeMirror 6 Live Preview extension for inline status/priority badges,
  * draggable `➤` dispatch handles, live ASCII progress strips, and Deck-to-Editor session drops.
@@ -491,20 +587,39 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       ...(parsedDoc ? { parsedDoc } : {}),
     });
 
-    const widgets: Array<{ from: number; dec: Decoration }> = [];
+    const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
     for (const item of models) {
       const oneBased = item.lineNumber + 1;
       if (oneBased < 1 || oneBased > state.doc.lines) continue;
       const line = state.doc.line(oneBased);
 
       if (item.status && item.statusTone && item.statusIcon) {
-        widgets.push({
-          from: line.from,
-          dec: Decoration.widget({
-            widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
-            side: -1,
-          }),
-        });
+        const lineTouched = selectionOverlapsRange(state, line.from, line.to);
+        const tokenMatch = CM_STATUS_TOKEN_RE.exec(line.text);
+        if (tokenMatch?.[1] && tokenMatch[2]) {
+          // Replace the raw `STATUS [#A]` token in-place after `- ` when no cursor/selection overlaps this line,
+          // matching Obsidian Live Preview so raw keywords are never duplicated next to the pill badge.
+          if (!lineTouched) {
+            const tokenFrom = line.from + tokenMatch[1].length;
+            const tokenTo = tokenFrom + tokenMatch[2].length;
+            widgets.push({
+              from: tokenFrom,
+              to: tokenTo,
+              dec: Decoration.replace({
+                widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
+              }),
+            });
+          }
+        } else if (!lineTouched) {
+          widgets.push({
+            from: line.from,
+            to: line.from,
+            dec: Decoration.widget({
+              widget: new StatusBadgeWidget(item.status, item.statusTone, item.statusIcon, item.priority),
+              side: -1,
+            }),
+          });
+        }
       }
 
       if (item.showDispatchHandle) {
@@ -516,6 +631,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
         });
         widgets.push({
           from: line.to,
+          to: line.to,
           dec: Decoration.widget({
             widget: new DispatchHandleWidget(payload, deps.onDispatchLine, delegateTitle, delegateAria),
             side: 1,
@@ -526,6 +642,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       if (item.progressStrip) {
         widgets.push({
           from: line.to,
+          to: line.to,
           dec: Decoration.widget({
             widget: new ProgressStripWidget(item.progressStrip, cancelLabel, retryLabel, deps.onCancelJob, deps.onRetryJob),
             side: 2,
@@ -535,8 +652,8 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
       }
     }
 
-    widgets.sort((a, b) => a.from - b.from);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
+    widgets.sort((a, b) => a.from - b.from || a.to - b.to);
+    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
   };
 
   const decorationField = StateField.define<DecorationSet>({
@@ -554,9 +671,7 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
         return buildDecorations(tr.state);
       }
       if (tr.selection) {
-        const prevLine = tr.startState.doc.lineAt(tr.startState.selection.main.head).number;
-        const nextLine = tr.state.doc.lineAt(tr.state.selection.main.head).number;
-        if (prevLine !== nextLine) {
+        if (selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
           return buildDecorations(tr.state);
         }
       }
@@ -621,17 +736,31 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
 }
 
 /**
- * Reading View MarkdownPostProcessor rendering status badges & priority squares read-only.
+ * Reading View MarkdownPostProcessor rendering status badges & priority squares read-only
+ * by replacing the leading raw `STATUS [#A]` token in-place (preventing keyword duplication
+ * and supporting parent `<li>` items that contain nested `<ul>`/`<ol>` children).
  */
 export function createInlineWidgetsPostProcessor(): MarkdownPostProcessor {
   return (element) => {
     const doc = element.ownerDocument;
     const listItems = element.querySelectorAll("li");
     for (const li of Array.from(listItems)) {
-      const text = li.textContent ?? "";
-      const parsed = parseV2ListLine(`- ${text.trim()}`);
+      const alreadyDecorated = Array.from(li.children).some(
+        (c) =>
+          c.classList.contains("spiral-day-cm-badges")
+          || (c.tagName.toUpperCase() === "P"
+            && Array.from(c.children).some((p) => p.classList.contains("spiral-day-cm-badges"))),
+      );
+      if (alreadyDecorated) continue;
+      const leadingTextNode = findLeadingListTextNode(li);
+      if (!leadingTextNode || !leadingTextNode.parentNode) continue;
+      const currentText = leadingTextNode.textContent ?? "";
+      const match = READING_STATUS_TOKEN_RE.exec(currentText);
+      if (!match) continue;
+      const rawLine = extractLeadingInlineLineText(li);
+      const parsed = parseV2ListLine(`- ${rawLine}`);
       if (!parsed?.status) continue;
-      if (li.querySelector(".spiral-day-cm-badges")) continue;
+
       const meta = V2_STATUS_META[parsed.status];
       const wrap = doc.createElement("span");
       wrap.className = "spiral-day-cm-badges";
@@ -647,7 +776,12 @@ export function createInlineWidgetsPostProcessor(): MarkdownPostProcessor {
         prio.textContent = parsed.priority;
         wrap.append(prio);
       }
-      li.prepend(wrap);
+
+      leadingTextNode.textContent = currentText.slice(match[0].length);
+      if (parsed.priority) {
+        stripTagifiedPriorityNodes(leadingTextNode, parsed.priority);
+      }
+      leadingTextNode.parentNode.insertBefore(wrap, leadingTextNode);
     }
   };
 }

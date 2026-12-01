@@ -29,6 +29,21 @@ const PROVIDER_META: Readonly<Record<string, ProviderVisualMeta>> = Object.freez
   "gemini-cli": Object.freeze({ label: "Gemini", colorVar: "--spiral-day-agent-gemini", fallbackColor: "#1a73e8" }),
   opencode: Object.freeze({ label: "OpenCode", colorVar: "--spiral-day-agent-opencode", fallbackColor: "#0ea5e9" }),
   hermes: Object.freeze({ label: "Hermes", colorVar: "--spiral-day-agent-hermes", fallbackColor: "#f59e0b" }),
+  openclaw: Object.freeze({ label: "OpenClaw", colorVar: "--spiral-day-agent-default", fallbackColor: "#06b6d4" }),
+  goose: Object.freeze({ label: "Goose", colorVar: "--spiral-day-agent-default", fallbackColor: "#6366f1" }),
+  "grok-bot": Object.freeze({ label: "Grok Bot", colorVar: "--spiral-day-agent-default", fallbackColor: "#ec4899" }),
+  "t3-code": Object.freeze({ label: "T3 Code", colorVar: "--spiral-day-agent-default", fallbackColor: "#14b8a6" }),
+  "deepseek-harness": Object.freeze({ label: "DeepSeek", colorVar: "--spiral-day-agent-default", fallbackColor: "#3b82f6" }),
+  "minimax-code": Object.freeze({ label: "MiniMax", colorVar: "--spiral-day-agent-default", fallbackColor: "#f97316" }),
+  qwenwork: Object.freeze({ label: "QwenWork", colorVar: "--spiral-day-agent-default", fallbackColor: "#8b5cf6" }),
+  qoder: Object.freeze({ label: "Qoder", colorVar: "--spiral-day-agent-default", fallbackColor: "#22c55e" }),
+  workbuddy: Object.freeze({ label: "WorkBuddy", colorVar: "--spiral-day-agent-default", fallbackColor: "#eab308" }),
+  "kimi-code": Object.freeze({ label: "Kimi Code", colorVar: "--spiral-day-agent-default", fallbackColor: "#0ea5e9" }),
+  "doubao-work": Object.freeze({ label: "Doubao", colorVar: "--spiral-day-agent-default", fallbackColor: "#06b6d4" }),
+  teleagent: Object.freeze({ label: "TeleAgent", colorVar: "--spiral-day-agent-default", fallbackColor: "#a855f7" }),
+  cindy: Object.freeze({ label: "Cindy", colorVar: "--spiral-day-agent-default", fallbackColor: "#f43f5e" }),
+  orca: Object.freeze({ label: "Orca", colorVar: "--spiral-day-agent-default", fallbackColor: "#64748b" }),
+  trae: Object.freeze({ label: "Trae", colorVar: "--spiral-day-agent-default", fallbackColor: "#10b981" }),
 });
 
 export function providerVisualMeta(provider: AgentProviderId): ProviderVisualMeta {

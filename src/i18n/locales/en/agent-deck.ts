@@ -2,7 +2,7 @@ import type { MessageFunction } from "../../types";
 
 export const enAgentDeck = Object.freeze({
   "view.title": "Agent Deck",
-  "search.placeholder": "Search sessions: title, project, first step…",
+  "search.placeholder": "Search sessions…",
   "action.refresh": "Refresh sessions",
   "action.workbench": "Open Workbench",
   "action.dashboard": "Open Dashboard",
@@ -14,7 +14,7 @@ export const enAgentDeck = Object.freeze({
   "kpi.sevenDayDelta": (({ sign, percent }: { readonly sign: string; readonly percent: number }) =>
     `${sign}${percent}% vs 7d avg`) as MessageFunction<{ sign: string; percent: number }>,
   "kpi.sevenDayBaselineNone": "Building 7d baseline",
-  "kpi.tokens": "Output Tokens",
+  "kpi.tokens": "Total Tokens",
   "kpi.tokensUnavailable": "Usage unavailable",
   "kpi.sessions": "Sessions",
   "kpi.concurrencyTrack": "24h Concurrency Track",

@@ -265,6 +265,7 @@ export interface RenderRecordViewOptions {
   readonly stateStore: RecordViewStateStore;
   readonly locale?: string;
   readonly readOnly?: boolean;
+  readonly toolbarOnly?: boolean;
   readonly onTogglePin?: (round: JournalRoundRecord) => void | Promise<void>;
   readonly onDelegateRound?: (task: JournalTaskNode, round: JournalRoundRecord) => void | Promise<void>;
   readonly onOpenSession?: (task: JournalTaskNode) => void | Promise<void>;
@@ -369,6 +370,11 @@ export function renderRecordViewWidget(
     toolbar.append(exportBar);
   }
   root.append(toolbar);
+
+  if (options.toolbarOnly) {
+    root.dataset.toolbarOnly = "true";
+    return root;
+  }
 
   const makeRoundActions = (round: JournalRoundRecord): HTMLElement => {
     const actions = doc.createElement("span");
@@ -546,6 +552,36 @@ function walkTasksWithRounds(
   }
 }
 
+function selectionOverlapsRange(state: EditorState, from: number, to: number): boolean {
+  for (const range of state.selection.ranges) {
+    if (range.from <= to && range.to >= from) return true;
+  }
+  return false;
+}
+
+function selectionLineSignature(state: EditorState): string {
+  return state.selection.ranges
+    .map((range) => `${state.doc.lineAt(range.from).number}:${state.doc.lineAt(range.to).number}`)
+    .join(",");
+}
+
+function computeContiguousRoundsReplaceRange(
+  state: EditorState,
+  task: JournalTaskNode,
+): Readonly<{ readonly from: number; readonly to: number }> | undefined {
+  if (task.rounds.length === 0) return undefined;
+  const uniqueLines = [...new Set(task.rounds.map((r) => r.lineNumber))].sort((a, b) => a - b);
+  const firstLine = uniqueLines[0]!;
+  const lastLine = uniqueLines[uniqueLines.length - 1]!;
+  if (firstLine <= task.lineNumber) return undefined;
+  if (lastLine - firstLine + 1 !== uniqueLines.length) return undefined;
+  if (firstLine + 1 > state.doc.lines || lastLine + 1 > state.doc.lines) return undefined;
+  return Object.freeze({
+    from: state.doc.line(firstLine + 1).from,
+    to: state.doc.line(lastLine + 1).to,
+  });
+}
+
 export function createRecordViewsExtension(deps: RecordViewsExtensionDependencies): Extension {
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
@@ -558,36 +594,54 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
     const tasksWithRounds: JournalTaskNode[] = [];
     walkTasksWithRounds(doc.tasks, tasksWithRounds);
 
-    const widgets: Array<{ from: number; dec: Decoration }> = [];
+    const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
     for (const task of tasksWithRounds) {
       const oneBased = task.lineNumber + 1;
       if (oneBased < 1 || oneBased > state.doc.lines) continue;
       const line = state.doc.line(oneBased);
       const key = RecordViewStateStore.keyFor(path, task);
       const st = deps.stateStore.get(key);
-      const sig = `${key}|${st.mode}|${st.collapsed}|${task.rounds.map((r) => `${r.roundNumber}:${r.pinned}:${r.conclusion}`).join("|")}`;
+      // In expanded Outline mode, show only the compact toolbar and let Obsidian's native ①/②/③ lines be the outline.
+      // In Table/Cards/Timeline or Collapsed mode, replace the raw ①/②/③ round lines in-place when cursor is away.
+      const toolbarOnly = !st.collapsed && st.mode === "outline";
+      const sig = `${key}|${st.mode}|${st.collapsed}|${toolbarOnly}|${task.rounds.map((r) => `${r.roundNumber}:${r.pinned}:${r.conclusion}`).join("|")}`;
       const renderOpts: RenderRecordViewOptions = {
         path,
         task,
         stateStore: deps.stateStore,
         locale: deps.getLocale(),
+        ...(toolbarOnly ? { toolbarOnly: true } : {}),
         onTogglePin: (round) => deps.onTogglePin(path, round),
         ...(deps.onDelegateRound ? { onDelegateRound: deps.onDelegateRound } : {}),
         ...(deps.onOpenSession ? { onOpenSession: deps.onOpenSession } : {}),
         ...(deps.onExport ? { onExport: deps.onExport } : {}),
       };
-      widgets.push({
-        from: line.to,
-        dec: Decoration.widget({
-          widget: new RecordViewWidget(renderOpts, sig),
-          side: 4,
-          block: st.mode !== "outline" || st.collapsed,
-        }),
-      });
+
+      const replaceRange = !toolbarOnly ? computeContiguousRoundsReplaceRange(state, task) : undefined;
+      if (!toolbarOnly && replaceRange && !selectionOverlapsRange(state, replaceRange.from, replaceRange.to)) {
+        widgets.push({
+          from: replaceRange.from,
+          to: replaceRange.to,
+          dec: Decoration.replace({
+            widget: new RecordViewWidget(renderOpts, sig),
+            block: true,
+          }),
+        });
+      } else {
+        widgets.push({
+          from: line.to,
+          to: line.to,
+          dec: Decoration.widget({
+            widget: new RecordViewWidget(renderOpts, sig),
+            side: 4,
+            block: true,
+          }),
+        });
+      }
     }
 
-    widgets.sort((a, b) => a.from - b.from);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from)), true);
+    widgets.sort((a, b) => a.from - b.from || a.to - b.to);
+    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
   };
 
   const decorationField = StateField.define<DecorationSet>({
@@ -603,7 +657,11 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
             || effect.is(refreshJournalWidgetsEffect)
             || effect.is(setJournalPathEffect),
         );
-      return shouldRefresh ? buildDecorations(tr.state) : decorations;
+      if (shouldRefresh) return buildDecorations(tr.state);
+      if (tr.selection && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
+        return buildDecorations(tr.state);
+      }
+      return decorations;
     },
     provide: (field) => EditorView.decorations.from(field),
   });

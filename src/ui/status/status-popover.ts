@@ -12,6 +12,7 @@ export interface StatusPopoverOptions {
   readonly popoverHostEl: HTMLElement;
   readonly runtime: AgentDeckRuntime;
   readonly locale?: string;
+  readonly getPendingReplyCount?: () => number;
   readonly onOpenDeck: () => void | Promise<void>;
   readonly onRescan: () => void | Promise<void>;
   readonly onSelectSession: (session: DeduplicatedSession) => void | Promise<void>;
@@ -113,6 +114,12 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
     }
   };
 
+  const effectiveWaitingCount = (): number =>
+    Math.max(
+      options.runtime.snapshot.dayMetrics.waitingCount,
+      options.getPendingReplyCount?.() ?? 0,
+    );
+
   const renderIndicator = (): void => {
     if (destroyed) return;
     const m = options.runtime.snapshot.dayMetrics;
@@ -122,7 +129,7 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
       duration: dur,
       tokens: tok,
       running: m.runningCount,
-      waiting: m.waitingCount,
+      waiting: effectiveWaitingCount(),
     });
   };
 
@@ -172,7 +179,7 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
     doingChip.textContent = `${messages.t("insights", "popover.doing")} ${m.runningCount}`;
     const waitChip = el(doc, "span", "spiral-day-status-popover__counter");
     waitChip.dataset.counter = "waiting";
-    waitChip.textContent = `${messages.t("insights", "popover.waiting")} ${m.waitingCount}`;
+    waitChip.textContent = `${messages.t("insights", "popover.waiting")} ${effectiveWaitingCount()}`;
     counters.append(doingChip, waitChip);
 
     for (const p of m.providers.slice(0, 5)) {
