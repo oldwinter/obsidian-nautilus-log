@@ -4,7 +4,13 @@ import type { MarkdownPostProcessor, MarkdownRenderChild } from "obsidian";
 import { parseStructuredRoundChild } from "../core/grammar-v2";
 import { formatMetricTokens } from "../core/metrics";
 import { detectLineEnding } from "../core/text-lines";
-import type { JournalDocument, JournalRoundRecord, JournalTaskNode, RecordViewMode } from "../core/v2-types";
+import type {
+  JournalConclusionRecord,
+  JournalDocument,
+  JournalRoundRecord,
+  JournalTaskNode,
+  RecordViewMode,
+} from "../core/v2-types";
 import { kanbanNamespace, type KanbanMessages, type ReadingViewRenderChildFactory } from "./fractal-kanban";
 import {
   createJournalDocField,
@@ -29,6 +35,15 @@ export interface RecordBlockViewState {
   readonly collapsed: boolean;
 }
 
+export interface RecordViewStateStoreOptions {
+  readonly defaultMode?: RecordViewMode;
+  /**
+   * When `true`, tasks with more than one round start collapsed to the latest conclusion plus
+   * pinned rounds (v1.7.1). Defaults to `false` so existing callers keep the expanded view.
+   */
+  readonly defaultCollapsed?: boolean;
+}
+
 const MAX_RECORD_VIEW_STATE_ENTRIES = 500;
 
 /**
@@ -39,13 +54,24 @@ export class RecordViewStateStore {
   readonly #state = new Map<string, RecordBlockViewState>();
   readonly #listeners = new Set<() => void>();
   #defaultMode: RecordViewMode;
+  #defaultCollapsed: boolean;
 
-  constructor(defaultMode: RecordViewMode = "outline") {
-    this.#defaultMode = defaultMode;
+  constructor(init: RecordViewMode | RecordViewStateStoreOptions = "outline") {
+    if (typeof init === "string") {
+      this.#defaultMode = init;
+      this.#defaultCollapsed = false;
+    } else {
+      this.#defaultMode = init.defaultMode ?? "outline";
+      this.#defaultCollapsed = init.defaultCollapsed ?? false;
+    }
   }
 
   static keyFor(path: string, node: Pick<JournalTaskNode, "blockId" | "lineNumber">): string {
     return `${path}::rec::${node.blockId ?? `L${node.lineNumber}`}`;
+  }
+
+  get defaultCollapsed(): boolean {
+    return this.#defaultCollapsed;
   }
 
   setDefaultMode(mode: RecordViewMode): void {
@@ -53,8 +79,27 @@ export class RecordViewStateStore {
     this.#emit();
   }
 
+  setDefaultCollapsed(collapsed: boolean): void {
+    this.#defaultCollapsed = collapsed;
+    this.#emit();
+  }
+
   get(key: string): RecordBlockViewState {
     return this.#state.get(key) ?? Object.freeze({ mode: this.#defaultMode, collapsed: false });
+  }
+
+  /**
+   * Resolves view state with the default-collapsed policy applied for tasks with multiple rounds.
+   */
+  getForTask(key: string, task: Pick<JournalTaskNode, "rounds">): RecordBlockViewState {
+    const existing = this.#state.get(key);
+    if (existing) return existing;
+    const initial: RecordBlockViewState = Object.freeze({
+      mode: this.#defaultMode,
+      collapsed: this.#defaultCollapsed && task.rounds.length > 1,
+    });
+    this.#setBounded(key, initial);
+    return initial;
   }
 
   #setBounded(key: string, value: RecordBlockViewState): void {
@@ -112,6 +157,45 @@ export function visibleRoundsForCollapsedState(
   return Object.freeze(
     rounds.filter((round, idx) => round.pinned || idx === lastIndex),
   );
+}
+
+/**
+ * Collapsed view keeps latest `- 💬` conclusion plus pinned ones, mirroring round visibility.
+ */
+export function visibleConclusionsForCollapsedState(
+  conclusions: readonly JournalConclusionRecord[],
+  collapsed: boolean,
+): readonly JournalConclusionRecord[] {
+  if (!collapsed || conclusions.length <= 1) return conclusions;
+  const lastIndex = conclusions.length - 1;
+  return Object.freeze(
+    conclusions.filter((conclusion, idx) => conclusion.pinned || idx === lastIndex),
+  );
+}
+
+export interface TaskSessionChip {
+  readonly sessionId: string;
+  readonly provider: string;
+  readonly label: string;
+}
+
+/**
+ * Deduplicated, user-facing session chips for tasks bound to two or more sessions.
+ */
+export function taskSessionChips(task: Pick<JournalTaskNode, "sessionLinks">): readonly TaskSessionChip[] {
+  const seen = new Set<string>();
+  const chips: TaskSessionChip[] = [];
+  for (const link of task.sessionLinks) {
+    const key = link.sessionId ?? link.uri;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    chips.push(Object.freeze({
+      sessionId: link.sessionId ?? link.uri,
+      provider: link.provider,
+      label: link.label || link.provider,
+    }));
+  }
+  return Object.freeze(chips);
 }
 
 function escapeHtml(raw: string): string {
@@ -306,6 +390,7 @@ export interface RenderRecordViewOptions {
   readonly onTogglePin?: (round: JournalRoundRecord) => void | Promise<void>;
   readonly onDelegateRound?: (task: JournalTaskNode, round: JournalRoundRecord) => void | Promise<void>;
   readonly onOpenSession?: (task: JournalTaskNode) => void | Promise<void>;
+  readonly onFocusSession?: (sessionId: string) => void;
   readonly onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>;
 }
 
@@ -343,8 +428,13 @@ export function renderRecordViewWidget(
     namespaces: { kanban: kanbanNamespace },
   }) as unknown as KanbanMessages;
   const key = RecordViewStateStore.keyFor(options.path, options.task);
-  const state = options.stateStore.get(key);
+  const state = options.stateStore.getForTask(key, options.task);
   const visibleRounds = visibleRoundsForCollapsedState(options.task.rounds, state.collapsed);
+  const visibleConclusions = visibleConclusionsForCollapsedState(
+    options.task.conclusions ?? [],
+    state.collapsed,
+  );
+  const sessionChips = taskSessionChips(options.task);
 
   const root = doc.createElement("div");
   root.className = "spiral-day-records";
@@ -372,6 +462,27 @@ export function renderRecordViewWidget(
     modeGroup.append(btn);
   }
   toolbar.append(modeGroup);
+
+  if (sessionChips.length >= 2) {
+    const chipGroup = doc.createElement("div");
+    chipGroup.className = "spiral-day-records__session-chips";
+    for (const chip of sessionChips) {
+      const chipEl = doc.createElement("button");
+      chipEl.type = "button";
+      chipEl.className = "spiral-day-records__session-chip";
+      chipEl.dataset.sessionChip = chip.sessionId;
+      chipEl.dataset.provider = chip.provider;
+      chipEl.textContent = chip.label;
+      chipEl.title = chip.label;
+      chipEl.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        options.onFocusSession?.(chip.sessionId);
+      });
+      chipGroup.append(chipEl);
+    }
+    toolbar.append(chipGroup);
+  }
 
   const collapseBtn = doc.createElement("button");
   collapseBtn.type = "button";
@@ -534,6 +645,25 @@ function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: str
       }
       tbody.append(tr);
     }
+    for (const conclusion of visibleConclusions) {
+      const tr = doc.createElement("tr");
+      tr.dataset.conclusion = "true";
+      tr.dataset.pinned = String(conclusion.pinned);
+      const tdNum = doc.createElement("td");
+      tdNum.textContent = `💬${conclusion.pinned ? " 📌" : ""}`;
+      const tdTask = doc.createElement("td");
+      tdTask.textContent = conclusion.provider ? `@${conclusion.provider}` : "—";
+      const tdConcl = doc.createElement("td");
+      appendInlineFormattedText(doc, tdConcl, conclusion.summary || "—");
+      const tdTok = doc.createElement("td");
+      tdTok.textContent = conclusion.tokens !== undefined ? formatMetricTokens(conclusion.tokens) : "—";
+      if (hasRowActions) {
+        tr.append(tdNum, tdTask, tdConcl, tdTok, doc.createElement("td"));
+      } else {
+        tr.append(tdNum, tdTask, tdConcl, tdTok);
+      }
+      tbody.append(tr);
+    }
     table.append(thead, tbody);
     root.append(table);
   } else if (state.mode === "cards") {
@@ -565,6 +695,37 @@ function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: str
       conclP.className = "spiral-day-records__card-conclusion";
       appendInlineFormattedText(doc, conclP, round.conclusion || "—");
       card.append(head, taskP, conclP);
+      grid.append(card);
+    }
+    for (const conclusion of visibleConclusions) {
+      const card = doc.createElement("article");
+      card.className = "spiral-day-records__card spiral-day-records__card--conclusion";
+      card.dataset.conclusion = "true";
+      card.dataset.pinned = String(conclusion.pinned);
+      const head = doc.createElement("div");
+      head.className = "spiral-day-records__card-head";
+      const headMeta = doc.createElement("span");
+      headMeta.className = "spiral-day-records__card-meta";
+      const badge = doc.createElement("strong");
+      badge.textContent = `💬${conclusion.pinned ? " 📌" : ""}`;
+      headMeta.append(badge);
+      if (conclusion.provider) {
+        const provPill = doc.createElement("span");
+        provPill.className = "spiral-day-records__token-pill";
+        provPill.textContent = `@${conclusion.provider}`;
+        headMeta.append(provPill);
+      }
+      if (conclusion.tokens !== undefined) {
+        const tokPill = doc.createElement("span");
+        tokPill.className = "spiral-day-records__token-pill";
+        tokPill.textContent = formatMetricTokens(conclusion.tokens);
+        headMeta.append(tokPill);
+      }
+      head.append(headMeta);
+      const summary = doc.createElement("div");
+      summary.className = "spiral-day-records__card-conclusion";
+      appendInlineFormattedText(doc, summary, conclusion.summary || "—");
+      card.append(head, summary);
       grid.append(card);
     }
     root.append(grid);
@@ -599,6 +760,33 @@ function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: str
       li.append(dot, content, makeRoundActions(round));
       list.append(li);
     }
+    for (const conclusion of visibleConclusions) {
+      const li = doc.createElement("li");
+      li.className = "spiral-day-records__timeline-item spiral-day-records__timeline-item--conclusion";
+      li.dataset.conclusion = "true";
+      li.dataset.pinned = String(conclusion.pinned);
+      const dot = doc.createElement("span");
+      dot.className = "spiral-day-records__timeline-dot";
+      const content = doc.createElement("div");
+      content.className = "spiral-day-records__timeline-body";
+      const prefix = doc.createElement("strong");
+      prefix.className = "spiral-day-records__timeline-num";
+      prefix.textContent = `💬${conclusion.pinned ? " 📌" : ""} `;
+      content.append(prefix);
+      if (conclusion.provider) {
+        appendPlainTextNode(doc, content, `@${conclusion.provider} `);
+      }
+      appendInlineFormattedText(doc, content, conclusion.summary || "—");
+      if (conclusion.tokens !== undefined) {
+        const tokPill = doc.createElement("span");
+        tokPill.className = "spiral-day-records__token-pill";
+        tokPill.textContent = formatMetricTokens(conclusion.tokens);
+        appendPlainTextNode(doc, content, " ");
+        content.append(tokPill);
+      }
+      li.append(dot, content);
+      list.append(li);
+    }
     root.append(list);
   } else {
     const ul = doc.createElement("ul");
@@ -625,6 +813,27 @@ function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: str
       li.append(text, makeRoundActions(round));
       ul.append(li);
     }
+    for (const conclusion of visibleConclusions) {
+      const li = doc.createElement("li");
+      li.className = "spiral-day-records__outline-item spiral-day-records__outline-item--conclusion";
+      li.dataset.conclusion = "true";
+      li.dataset.pinned = String(conclusion.pinned);
+      const text = doc.createElement("span");
+      appendPlainTextNode(doc, text, `💬${conclusion.pinned ? " 📌" : ""} `);
+      if (conclusion.provider) {
+        appendPlainTextNode(doc, text, `@${conclusion.provider} `);
+      }
+      appendInlineFormattedText(doc, text, conclusion.summary || "—");
+      if (conclusion.tokens !== undefined) {
+        const tokPill = doc.createElement("span");
+        tokPill.className = "spiral-day-records__token-pill";
+        tokPill.textContent = formatMetricTokens(conclusion.tokens);
+        appendPlainTextNode(doc, text, " ");
+        text.append(tokPill);
+      }
+      li.append(text);
+      ul.append(li);
+    }
     root.append(ul);
   }
 
@@ -638,6 +847,7 @@ export interface RecordViewsExtensionDependencies {
   readonly onTogglePin: (path: string, round: JournalRoundRecord) => void | Promise<void>;
   readonly onDelegateRound?: (task: JournalTaskNode, round: JournalRoundRecord) => void | Promise<void>;
   readonly onOpenSession?: (task: JournalTaskNode) => void | Promise<void>;
+  readonly onFocusSession?: (sessionId: string) => void;
   readonly onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>;
   readonly journalDocField?: StateField<JournalDocument>;
   readonly livePreviewField?: StateField<boolean>;
@@ -734,13 +944,13 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
       if (oneBased < 1 || oneBased > state.doc.lines) continue;
       const line = state.doc.line(oneBased);
       const key = RecordViewStateStore.keyFor(path, task);
-      const st = deps.stateStore.get(key);
+      const st = deps.stateStore.getForTask(key, task);
       // In expanded Outline mode, show only the compact toolbar directly above the first round line
       // so the toolbar stays anchored in one spot (below ⏱/🔗) across all mode switches.
       // In Table/Cards/Timeline or Collapsed mode, replace the raw ①/②/③ round lines in-place when cursor is away.
       const locale = deps.getLocale();
       const toolbarOnly = !st.collapsed && st.mode === "outline";
-      const sig = `${key}|L${task.lineNumber}|${locale}|${st.mode}|${st.collapsed}|${toolbarOnly}|${task.rounds.map((r) => `L${r.lineNumber}:${r.roundNumber}:${r.pinned}:${r.tokens ?? ""}:${r.taskSummary}:${r.conclusion}`).join("|")}`;
+      const sig = `${key}|L${task.lineNumber}|${locale}|${st.mode}|${st.collapsed}|${toolbarOnly}|${task.rounds.map((r) => `L${r.lineNumber}:${r.roundNumber}:${r.pinned}:${r.tokens ?? ""}:${r.taskSummary}:${r.conclusion}`).join("|")}|${(task.conclusions ?? []).map((c) => `C${c.lineNumber}:${c.pinned}:${c.tokens ?? ""}:${c.summary}`).join("|")}|${task.sessionLinks.map((link) => `${link.provider}:${link.sessionId ?? link.uri}`).join("|")}`;
       const renderOpts: RenderRecordViewOptions = {
         path,
         task,
@@ -750,6 +960,7 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
         onTogglePin: (round) => deps.onTogglePin(path, round),
         ...(deps.onDelegateRound ? { onDelegateRound: deps.onDelegateRound } : {}),
         ...(deps.onOpenSession ? { onOpenSession: deps.onOpenSession } : {}),
+        ...(deps.onFocusSession ? { onFocusSession: deps.onFocusSession } : {}),
         ...(deps.onExport ? { onExport: deps.onExport } : {}),
       };
 
@@ -1003,7 +1214,7 @@ export function createRecordViewsPostProcessor(
 
       const key = RecordViewStateStore.keyFor(ctx.sourcePath, task);
       const renderIntoHost = (): void => {
-        const st = stateStore.get(key);
+        const st = stateStore.getForTask(key, task);
         const hasRawRoundLis = roundLis.length > 0;
         const toolbarOnly = hasRawRoundLis && !st.collapsed && st.mode === "outline";
         const widget = renderRecordViewWidget(element.ownerDocument, {
