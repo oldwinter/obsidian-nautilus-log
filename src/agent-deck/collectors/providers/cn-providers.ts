@@ -116,6 +116,199 @@ export const CN_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.freez
   }),
 ]);
 
+const USER_RECORD_TYPES = new Set(["user", "user_message", "user/message", "human", "prompt"]);
+const ASSISTANT_RECORD_TYPES = new Set([
+  "assistant",
+  "assistant_message",
+  "assistant/message",
+  "response",
+  "model",
+  "agent_message",
+]);
+const TOOL_CALL_RECORD_TYPES = new Set(["tool_call", "tool/call", "function_call", "custom_tool_call"]);
+const TOOL_RESULT_RECORD_TYPES = new Set([
+  "tool_result",
+  "tool/result",
+  "function_call_output",
+  "function_result",
+  "exec_command_output",
+]);
+const PLAN_RECORD_TYPES = new Set(["plan", "plan/update", "plan_update", "todo", "todo/update", "update_plan"]);
+const APPROVAL_RECORD_TYPES = new Set([
+  "permission_request",
+  "permission/request",
+  "approval_request",
+  "approval_requested",
+  "approval/request",
+  "exec_approval_request",
+  "apply_patch_approval_request",
+  "tool_approval_request",
+]);
+const ERROR_RECORD_TYPES = new Set([
+  "error",
+  "error/message",
+  "turn_error",
+  "turn/error",
+  "session_error",
+  "session/error",
+  "rate_limit",
+  "rate_limit_error",
+]);
+
+function recordTypeToken(rec: Readonly<Record<string, unknown>>, data?: Readonly<Record<string, unknown>>): string {
+  return (asString(rec.type) ?? asString(data?.type) ?? "").toLowerCase();
+}
+
+function recordTimestamp(rec: Readonly<Record<string, unknown>>): unknown {
+  return rec.timestamp ?? rec.createdAt ?? rec.created_at ?? rec.time ?? rec.ts;
+}
+
+function withTimestamp(
+  ts: unknown,
+  record: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  return ts !== undefined ? { ...record, timestamp: ts } : record;
+}
+
+/**
+ * Shared JSONL normalizer for CLI harness logs (Qoder, WorkBuddy, and similar local Agent tools):
+ * unwraps `data` / `payload`, maps event types to user/assistant/tool/approval/plan/error records,
+ * and preserves session/parent/token metadata so `foldTranscriptRecords` extracts counts,
+ * step progress, pending approvals, and rate limits uniformly.
+ */
+function normalizeHarnessRecords(
+  records: readonly Readonly<Record<string, unknown>>[],
+): readonly Readonly<Record<string, unknown>>[] {
+  const out: Readonly<Record<string, unknown>>[] = [];
+  for (const rec of records) {
+    const data = asRecord(rec.data) ?? asRecord(rec.payload);
+    const type = recordTypeToken(rec, data);
+    const ts = recordTimestamp(rec);
+    const meta = {
+      ...(rec.sessionId ?? rec.session_id ?? data?.sessionId ?? data?.session_id
+        ? { sessionId: rec.sessionId ?? rec.session_id ?? data?.sessionId ?? data?.session_id }
+        : {}),
+      ...(rec.parentSessionId ?? rec.parent_session_id ?? data?.parentSessionId ?? data?.parent_session_id
+        ? { parentSessionId: rec.parentSessionId ?? rec.parent_session_id ?? data?.parentSessionId ?? data?.parent_session_id }
+        : {}),
+      ...(rec.title ?? data?.title ? { title: rec.title ?? data?.title } : {}),
+      ...(rec.cwd ?? data?.cwd ?? data?.workspacePath ? { cwd: rec.cwd ?? data?.cwd ?? data?.workspacePath } : {}),
+      ...(rec.model ?? data?.model ? { model: rec.model ?? data?.model } : {}),
+      ...(rec.usage ?? data?.usage ? { usage: rec.usage ?? data?.usage } : {}),
+      ...(rec.status ?? data?.status ? { status: rec.status ?? data?.status } : {}),
+    };
+
+    if (USER_RECORD_TYPES.has(type)) {
+      const content =
+        data?.content ?? data?.text ?? data?.message ?? rec.content ?? rec.text ?? rec.prompt;
+      out.push(withTimestamp(ts, Object.freeze({ ...meta, role: "user", content })));
+      continue;
+    }
+    if (ASSISTANT_RECORD_TYPES.has(type)) {
+      const message = data?.message ?? rec.message;
+      const content =
+        data?.content
+        ?? data?.text
+        ?? (typeof message === "string" ? message : undefined)
+        ?? rec.content
+        ?? rec.text;
+      out.push(
+        withTimestamp(
+          ts,
+          Object.freeze({
+            ...meta,
+            role: "assistant",
+            ...(message !== undefined ? { message } : {}),
+            ...(content !== undefined ? { content } : {}),
+          }),
+        ),
+      );
+      continue;
+    }
+    if (TOOL_CALL_RECORD_TYPES.has(type)) {
+      const toolName = asString(data?.name) ?? asString(data?.toolName) ?? asString(rec.name) ?? asString(rec.toolName);
+      if (!toolName) continue;
+      const rawToolInput = data?.arguments ?? data?.input ?? rec.arguments ?? rec.input;
+      out.push(
+        withTimestamp(
+          ts,
+          Object.freeze({
+            ...meta,
+            toolName,
+            ...(rawToolInput !== undefined ? { toolInput: rawToolInput } : {}),
+            ...(summarizeToolInput(rawToolInput) ? { toolSummary: summarizeToolInput(rawToolInput) } : {}),
+          }),
+        ),
+      );
+      continue;
+    }
+    if (TOOL_RESULT_RECORD_TYPES.has(type)) {
+      out.push(withTimestamp(ts, Object.freeze({ ...meta, type: "tool_result" })));
+      continue;
+    }
+    if (APPROVAL_RECORD_TYPES.has(type)) {
+      const toolName =
+        asString(data?.toolName)
+        ?? asString(data?.tool_name)
+        ?? asString(data?.name)
+        ?? asString(rec.toolName)
+        ?? "Approval";
+      const rawToolInput =
+        data?.arguments ?? data?.input ?? data?.command ?? data?.target ?? data?.path ?? rec.input ?? rec.path;
+      out.push(
+        withTimestamp(
+          ts,
+          Object.freeze({
+            ...meta,
+            type: "permission_request",
+            toolName,
+            ...(rawToolInput !== undefined ? { toolInput: rawToolInput } : {}),
+          }),
+        ),
+      );
+      continue;
+    }
+    if (PLAN_RECORD_TYPES.has(type)) {
+      const steps = data?.plan ?? data?.steps ?? data?.todos ?? rec.plan ?? rec.steps;
+      if (Array.isArray(steps)) {
+        out.push(
+          withTimestamp(ts, Object.freeze({ ...meta, toolName: "update_plan", toolInput: { plan: steps } })),
+        );
+      }
+      continue;
+    }
+    if (ERROR_RECORD_TYPES.has(type)) {
+      out.push(
+        withTimestamp(
+          ts,
+          Object.freeze({
+            ...meta,
+            type: "error",
+            ...((data?.message ?? rec.message) !== undefined ? { message: data?.message ?? rec.message } : {}),
+            ...((data?.error ?? rec.error) !== undefined ? { error: data?.error ?? rec.error } : {}),
+            ...((data?.status ?? rec.status) !== undefined ? { status: data?.status ?? rec.status } : {}),
+          }),
+        ),
+      );
+      continue;
+    }
+    out.push(rec);
+  }
+  return Object.freeze(out);
+}
+
+function normalizeQoderRecords(
+  records: readonly Readonly<Record<string, unknown>>[],
+): readonly Readonly<Record<string, unknown>>[] {
+  return normalizeHarnessRecords(records);
+}
+
+function normalizeWorkBuddyRecords(
+  records: readonly Readonly<Record<string, unknown>>[],
+): readonly Readonly<Record<string, unknown>>[] {
+  return normalizeHarnessRecords(records);
+}
+
 function normalizeDeepSeekHarnessRecords(
   records: readonly Readonly<Record<string, unknown>>[],
 ): readonly Readonly<Record<string, unknown>>[] {
@@ -166,16 +359,78 @@ function normalizeDeepSeekHarnessRecords(
       continue;
     }
     if (type === "tool/call" && data) {
-      const toolName = asString(data.name);
-      const toolSummary = summarizeToolInput(data.arguments ?? data.input);
+      const toolName = asString(data.name) ?? asString(data.toolName);
+      const rawToolInput = data.arguments ?? data.input;
+      const toolSummary = summarizeToolInput(rawToolInput);
       if (toolName) {
         out.push(
           Object.freeze({
             toolName,
+            ...(rawToolInput !== undefined ? { toolInput: rawToolInput } : {}),
             ...(toolSummary ? { toolSummary } : {}),
             ...(ts !== undefined ? { timestamp: ts } : {}),
           }),
         );
+      }
+      continue;
+    }
+    if (type === "tool/result" || type === "tool_result" || type === "function_call_output") {
+      out.push(Object.freeze({ type: "tool_result", ...(ts !== undefined ? { timestamp: ts } : {}) }));
+      continue;
+    }
+    if (type === "plan/update" || type === "plan" || type === "todo/update" || type === "update_plan") {
+      const steps = data?.plan ?? data?.steps ?? data?.todos ?? rec.plan ?? rec.steps;
+      if (Array.isArray(steps)) {
+        out.push(
+          Object.freeze({
+            toolName: "update_plan",
+            toolInput: { plan: steps },
+            ...(ts !== undefined ? { timestamp: ts } : {}),
+          }),
+        );
+      } else if (ts !== undefined) {
+        out.push(Object.freeze({ timestamp: ts }));
+      }
+      continue;
+    }
+    if (
+      type === "permission/request"
+      || type === "approval/request"
+      || type === "approval_requested"
+      || type === "exec_approval_request"
+      || type === "apply_patch_approval_request"
+    ) {
+      const toolName =
+        asString(data?.toolName)
+        ?? asString(data?.tool_name)
+        ?? asString(data?.name)
+        ?? "Approval";
+      const rawToolInput = data?.arguments ?? data?.input ?? data?.command ?? data?.target;
+      out.push(
+        Object.freeze({
+          type: "permission_request",
+          toolName,
+          ...(rawToolInput !== undefined ? { toolInput: rawToolInput } : {}),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        }),
+      );
+      continue;
+    }
+    if (type === "error" || type === "turn/error" || type === "session/error" || type === "rate_limit_error") {
+      const message = asString(data?.message) ?? asString(rec.message) ?? asString(data?.error) ?? asString(rec.error);
+      out.push(
+        Object.freeze({
+          type: "error",
+          ...(message !== undefined ? { error: message } : {}),
+          ...(data?.status !== undefined ? { status: data.status } : {}),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        }),
+      );
+      continue;
+    }
+    if (type === "session/status" && data) {
+      if (data.status !== undefined) {
+        out.push(Object.freeze({ status: data.status, ...(ts !== undefined ? { timestamp: ts } : {}) }));
       }
       continue;
     }
@@ -212,6 +467,7 @@ export const deepseekHarnessCollector: AgentCollector = Object.freeze({
       catalog: CN_PROVIDER_CATALOG[0]!,
       resolveRoots: () => [root],
       extensions: [".jsonl", ".json"],
+      normalizeRecords: normalizeDeepSeekHarnessRecords,
     });
     const legacyRes = await legacyDelegate.scan(host, options);
     const sessions: CollectedSession[] = [...legacyRes.sessions];
@@ -308,14 +564,44 @@ export const qwenworkCollector: AgentCollector = createDirectorySessionCollector
   resolveRoots: (host) => [host.joinPath(host.homedir(), ".qwenworkcn", "projects")],
 });
 
+function resolveVendorDataRoots(
+  host: LocalHostPort,
+  envName: string,
+  dotDir: string,
+  appSupportName: string,
+): readonly string[] {
+  const home = host.homedir();
+  const roots: string[] = [];
+  const customDir = host.getEnv(envName)?.trim();
+  if (customDir) {
+    roots.push(customDir, host.joinPath(customDir, "projects"), host.joinPath(customDir, "sessions"));
+  }
+  roots.push(
+    host.joinPath(home, dotDir, "projects"),
+    host.joinPath(home, dotDir, "sessions"),
+  );
+  roots.push(host.joinPath(home, "Library", "Application Support", appSupportName));
+  const appData = host.getEnv("APPDATA");
+  if (appData && appData.trim().length > 0) {
+    roots.push(host.joinPath(appData.trim(), appSupportName));
+  }
+  const localAppData = host.getEnv("LOCALAPPDATA");
+  if (localAppData && localAppData.trim().length > 0) {
+    roots.push(host.joinPath(localAppData.trim(), appSupportName));
+  }
+  return Object.freeze([...new Set(roots)]);
+}
+
 export const qoderCollector: AgentCollector = createDirectorySessionCollector({
   catalog: CN_PROVIDER_CATALOG[3]!,
-  resolveRoots: (host) => [host.joinPath(host.homedir(), ".qoder", "projects")],
+  resolveRoots: (host) => resolveVendorDataRoots(host, "QODER_DATA_DIR", ".qoder", "Qoder"),
+  normalizeRecords: normalizeQoderRecords,
 });
 
 export const workbuddyCollector: AgentCollector = createDirectorySessionCollector({
   catalog: CN_PROVIDER_CATALOG[4]!,
-  resolveRoots: (host) => [host.joinPath(host.homedir(), ".workbuddy", "projects")],
+  resolveRoots: (host) => resolveVendorDataRoots(host, "WORKBUDDY_DATA_DIR", ".workbuddy", "WorkBuddy"),
+  normalizeRecords: normalizeWorkBuddyRecords,
 });
 
 export const kimiCodeCollector: AgentCollector = createDirectorySessionCollector({

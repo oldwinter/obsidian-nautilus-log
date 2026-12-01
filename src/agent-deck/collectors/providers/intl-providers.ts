@@ -149,11 +149,13 @@ function normalizeCodexRecords(
       }
       if (payload.type === "function_call" || payload.type === "custom_tool_call") {
         const toolName = asString(payload.name) ?? asString(payload.tool_name);
-        const toolSummary = summarizeToolInput(payload.arguments ?? payload.input);
+        const rawToolInput = payload.arguments ?? payload.input;
+        const toolSummary = summarizeToolInput(rawToolInput);
         out.push(
           Object.freeze({
             ...payload,
             ...(toolName ? { toolName } : {}),
+            ...(rawToolInput !== undefined ? { toolInput: rawToolInput } : {}),
             ...(toolSummary ? { toolSummary } : {}),
             ...(rec.timestamp !== undefined ? { timestamp: rec.timestamp } : {}),
           }),

@@ -64,26 +64,57 @@ export const OSS_PROVIDER_CATALOG: readonly ProviderCatalogEntry[] = Object.free
   }),
 ]);
 
+const OPENCODE_MESSAGE_COUNTS_SQL =
+  "(SELECT COUNT(*) FROM part p JOIN message m ON p.message_id = m.id WHERE m.session_id = s.id) AS tool_call_count, (SELECT COUNT(*) FROM message m2 WHERE m2.session_id = s.id AND LOWER(COALESCE(json_extract(m2.data, '$.role'), '')) = 'user') AS user_prompt_count";
+
 const OPENCODE_SQLITE_QUERIES = Object.freeze([
   Object.freeze({
+    sql: `SELECT s.id AS session_id, s.parent_id AS parent_session_id, s.title, s.directory AS cwd, s.model, s.tokens_input AS input_tokens, s.tokens_output AS output_tokens, s.tokens_cache_read AS cache_read_tokens, s.tokens_cache_write AS cache_write_tokens, ${OPENCODE_MESSAGE_COUNTS_SQL}, CASE WHEN (s.time_updated - s.time_created) > 14400000 THEN s.time_updated - 900000 ELSE s.time_created END AS started_at, s.time_updated AS updated_at, CASE WHEN s.time_busy IS NOT NULL AND (s.time_idle IS NULL OR s.time_busy > s.time_idle) THEN 'running' ELSE 'completed' END AS status FROM session_v2 s WHERE s.time_archived IS NULL ORDER BY s.time_updated DESC LIMIT 300`,
+  }),
+  Object.freeze({
     sql: "SELECT id AS session_id, parent_id AS parent_session_id, title, directory AS cwd, model, tokens_input AS input_tokens, tokens_output AS output_tokens, tokens_cache_read AS cache_read_tokens, tokens_cache_write AS cache_write_tokens, CASE WHEN (time_updated - time_created) > 14400000 THEN time_updated - 900000 ELSE time_created END AS started_at, time_updated AS updated_at, CASE WHEN time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle) THEN 'running' ELSE 'completed' END AS status FROM session_v2 WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 300",
+  }),
+  Object.freeze({
+    sql: "SELECT s.id AS session_id, s.parent_id AS parent_session_id, s.title, s.directory AS cwd, s.model, s.time_created AS started_at, s.time_updated AS updated_at, (SELECT COUNT(*) FROM part p JOIN message m ON p.message_id = m.id WHERE m.session_id = s.id) AS tool_call_count, (SELECT COUNT(*) FROM message m2 WHERE m2.session_id = s.id) AS user_prompt_count FROM session s ORDER BY s.time_updated DESC LIMIT 200",
   }),
   ...DEFAULT_SQLITE_SESSION_QUERIES,
 ]);
 
+function opencodeDataDirs(host: LocalHostPort): readonly string[] {
+  const home = host.homedir();
+  const dirs: string[] = [];
+  const xdgDataHome = host.getEnv("XDG_DATA_HOME");
+  if (xdgDataHome && xdgDataHome.trim().length > 0) {
+    dirs.push(host.joinPath(xdgDataHome.trim(), "opencode"));
+  }
+  dirs.push(host.joinPath(home, ".local", "share", "opencode"));
+  dirs.push(host.joinPath(home, "Library", "Application Support", "opencode"));
+  const appData = host.getEnv("APPDATA");
+  if (appData && appData.trim().length > 0) dirs.push(host.joinPath(appData.trim(), "opencode"));
+  const localAppData = host.getEnv("LOCALAPPDATA");
+  if (localAppData && localAppData.trim().length > 0) {
+    dirs.push(host.joinPath(localAppData.trim(), "opencode"));
+  }
+  return Object.freeze([...new Set(dirs)]);
+}
+
 /**
- * 6. OpenCode collector (`~/.local/share/opencode/opencode.db` + fallback storage JSON)
+ * 6. OpenCode collector (`$XDG_DATA_HOME/opencode/opencode.db`,
+ * `~/.local/share/opencode/opencode.db`, macOS Application Support, Windows AppData + storage JSON fallback)
  */
 export const opencodeCollector: AgentCollector = createSqliteSessionCollector({
   catalog: OSS_PROVIDER_CATALOG[0]!,
   resolveDbPaths: async (host: LocalHostPort) => {
-    const primary = host.joinPath(host.homedir(), ".local", "share", "opencode", "opencode.db");
-    return (await host.pathExists(primary)) ? [primary] : [];
+    const found: string[] = [];
+    for (const dir of opencodeDataDirs(host)) {
+      const candidate = host.joinPath(dir, "opencode.db");
+      if (await host.pathExists(candidate)) found.push(candidate);
+    }
+    return found;
   },
   queries: OPENCODE_SQLITE_QUERIES,
-  fallbackJsonRoots: (host) => [
-    host.joinPath(host.homedir(), ".local", "share", "opencode", "storage", "session"),
-  ],
+  fallbackJsonRoots: (host) =>
+    opencodeDataDirs(host).map((dir) => host.joinPath(dir, "storage", "session")),
 });
 
 const HERMES_SQLITE_QUERIES = Object.freeze([

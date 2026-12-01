@@ -8,6 +8,7 @@ import type {
   JournalTaskNode,
 } from "../../core/v2-types";
 import type { DeduplicatedSession } from "../../core/dedup";
+import { resolveTaskSessions } from "../../core/metrics";
 import {
   locateAnchoredLine,
   type BlockAnchor,
@@ -187,8 +188,8 @@ export function collectPendingReplies(
   if (journalDoc) {
     walkTasks(journalDoc.tasks, (task) => {
       if (task.status !== "NEEDOK?" && task.questions.length === 0) return;
-      const linkedSessionId = task.sessionLinks[0]?.sessionId;
-      if (linkedSessionId && seenSessions.has(linkedSessionId)) return;
+      const resolved = resolveTaskSessions(task, sessions);
+      if (resolved.matchedSessions.some((s) => seenSessions.has(s.sessionId))) return;
 
       const unansweredQuestions = task.questions.filter((q, qi) => {
         const nextQLine = task.questions[qi + 1]?.lineNumber ?? Number.POSITIVE_INFINITY;
@@ -196,8 +197,16 @@ export function collectPendingReplies(
       });
       if (unansweredQuestions.length === 0) return;
 
-      const provider = task.mention?.provider ?? task.sessionLinks[0]?.provider ?? "claude";
-      const sessionId = linkedSessionId ?? task.blockId ?? task.id;
+      const provider =
+        resolved.primarySession?.provider
+        ?? task.mention?.provider
+        ?? task.sessionLinks[0]?.provider
+        ?? "claude";
+      const sessionId =
+        resolved.primarySession?.sessionId
+        ?? task.sessionLinks[0]?.sessionId
+        ?? task.blockId
+        ?? task.id;
       for (const question of unansweredQuestions) {
         items.push(
           Object.freeze({
@@ -367,6 +376,7 @@ export function buildAgentResumeInvocation(
   answerText: string,
   cwd?: string,
   customAcp?: CustomAcpProviderEntry,
+  commandOverride?: string,
 ): DispatchInvocationSpec {
   if (provider.startsWith("acp:") && customAcp?.command) {
     const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", answerText];
@@ -387,33 +397,61 @@ export function buildAgentResumeInvocation(
 
   if (provider === "claude") {
     return Object.freeze({
-      command: "claude",
+      command: commandOverride ?? "claude",
       args: Object.freeze(["--resume", sessionId, "-p", answerText]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "codex") {
     return Object.freeze({
-      command: "codex",
+      command: commandOverride ?? "codex",
       args: Object.freeze(["exec", "resume", sessionId, answerText]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "antigravity") {
     return Object.freeze({
-      command: "agy",
+      command: commandOverride ?? "agy",
       args: Object.freeze(["--resume", sessionId, "-p", answerText]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "gemini-cli") {
     return Object.freeze({
-      command: "gemini",
+      command: commandOverride ?? "gemini",
       args: Object.freeze(["--resume", sessionId, "-p", answerText]),
       ...(cwd ? { cwd } : {}),
     });
   }
-  const cmd = provider.startsWith("acp:") ? provider.slice(4) : provider;
+  if (provider === "opencode") {
+    return Object.freeze({
+      command: commandOverride ?? "opencode",
+      args: Object.freeze(["run", "--session", sessionId, answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "qoder") {
+    return Object.freeze({
+      command: commandOverride ?? "qoder",
+      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "workbuddy") {
+    return Object.freeze({
+      command: commandOverride ?? "workbuddy",
+      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "deepseek-harness") {
+    return Object.freeze({
+      command: commandOverride ?? "dsh",
+      args: Object.freeze(["run", "--resume", sessionId, "--prompt", answerText]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  const cmd = commandOverride ?? (provider.startsWith("acp:") ? provider.slice(4) : provider);
   return Object.freeze({
     command: cmd,
     args: Object.freeze(["--resume", sessionId, answerText]),
