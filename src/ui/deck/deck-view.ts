@@ -45,6 +45,7 @@ export interface AgentDeckSurfaceOptions {
   readonly runtime: AgentDeckRuntime;
   readonly getSettings: () => V2Settings;
   readonly locale?: string;
+  readonly renderIcon?: (button: HTMLElement, iconName: string) => void;
   readonly onOrganizeLayout?: () => void | Promise<void>;
   readonly onArchiveCompleted?: () => void | Promise<void>;
   readonly onJumpToDoing?: () => void | Promise<void>;
@@ -106,31 +107,78 @@ function statusLabelKey(status: SessionStatus): keyof AgentDeckCatalog {
   return "status.completed";
 }
 
-function buildSessionTree(
+function sessionTreeKey(session: Readonly<{ readonly provider: string; readonly sessionId: string }>): string {
+  return `${session.provider}::${session.sessionId}`;
+}
+
+export function buildSessionTree(
   sessions: readonly DeduplicatedSession[],
 ): readonly Readonly<{ readonly session: DeduplicatedSession; readonly depth: number }>[] {
-  const byId = new Map(sessions.map((s) => [s.sessionId, s]));
+  const byKey = new Map<string, DeduplicatedSession>();
+  const keysBySessionId = new Map<string, string[]>();
+  for (const s of sessions) {
+    const key = sessionTreeKey(s);
+    if (!byKey.has(key)) {
+      byKey.set(key, s);
+      const list = keysBySessionId.get(s.sessionId) ?? [];
+      list.push(key);
+      keysBySessionId.set(s.sessionId, list);
+    }
+  }
+
+  const resolveParentKey = (session: DeduplicatedSession): string | undefined => {
+    const pid = session.parentSessionId;
+    if (!pid || pid === session.sessionId) return undefined;
+    const selfKey = sessionTreeKey(session);
+    const sameProviderKey = `${session.provider}::${pid}`;
+    if (sameProviderKey !== selfKey && byKey.has(sameProviderKey)) {
+      return sameProviderKey;
+    }
+    const candidates = (keysBySessionId.get(pid) ?? []).filter((k) => k !== selfKey);
+    return candidates.length === 1 ? candidates[0] : undefined;
+  };
+
   const childrenMap = new Map<string, DeduplicatedSession[]>();
   const roots: DeduplicatedSession[] = [];
+  const uniqueSessions = [...byKey.values()];
 
-  for (const session of sessions) {
-    if (session.parentSessionId && byId.has(session.parentSessionId)) {
-      const list = childrenMap.get(session.parentSessionId) ?? [];
+  for (const session of uniqueSessions) {
+    const parentKey = resolveParentKey(session);
+    if (parentKey) {
+      const list = childrenMap.get(parentKey) ?? [];
       list.push(session);
-      childrenMap.set(session.parentSessionId, list);
+      childrenMap.set(parentKey, list);
     } else {
       roots.push(session);
     }
   }
 
   const ordered: Array<{ readonly session: DeduplicatedSession; readonly depth: number }> = [];
-  const visit = (node: DeduplicatedSession, depth: number): void => {
+  const visited = new Set<string>();
+  const visit = (node: DeduplicatedSession, depth: number, stack: Set<string>): void => {
+    const key = sessionTreeKey(node);
+    if (visited.has(key) || stack.has(key)) return;
+    visited.add(key);
+    stack.add(key);
     ordered.push(Object.freeze({ session: node, depth }));
-    for (const child of childrenMap.get(node.sessionId) ?? []) {
-      visit(child, Math.min(3, depth + 1));
+    for (const child of childrenMap.get(key) ?? []) {
+      visit(child, Math.min(3, depth + 1), stack);
     }
+    stack.delete(key);
   };
-  for (const root of roots) visit(root, 0);
+
+  for (const root of roots) {
+    visit(root, 0, new Set<string>());
+  }
+
+  // Promote any unvisited cyclic components (e.g. A <-> B) so no sessions are silently dropped (`P1-18`)
+  for (const session of uniqueSessions) {
+    const key = sessionTreeKey(session);
+    if (!visited.has(key)) {
+      visit(session, 0, new Set<string>());
+    }
+  }
+
   return Object.freeze(ordered);
 }
 
@@ -155,6 +203,7 @@ export function mountAgentDeckSurface(
   let selectedDateKey: string | undefined;
   let highlightedSessionId: string | undefined;
   let showAcpForm = false;
+  let justOpenedAcpForm = false;
   let acpDraft = {
     slug: "",
     name: "",
@@ -164,6 +213,7 @@ export function mountAgentDeckSurface(
     error: "",
   };
   const replyDrafts = new Map<string, string>();
+  let passiveToggleInFlight = false;
   let destroyed = false;
 
   const permanentCleanups: Array<() => void> = [];
@@ -194,31 +244,48 @@ export function mountAgentDeckSurface(
 
   // Persistent Top Bar (`searchInput` never torn down across keystrokes or background scans!)
   const topBar = el(doc, "div", "spiral-day-deck__topbar");
+  const searchWrap = el(doc, "div", "spiral-day-deck__search-wrap");
   const searchInput = el(doc, "input", "spiral-day-deck__search");
   searchInput.type = "search";
   searchInput.value = searchQuery;
-  topBar.append(searchInput);
+  const searchClearBtn = el(doc, "button", "spiral-day-deck__search-clear");
+  searchClearBtn.type = "button";
+  searchClearBtn.dataset.deckAction = "clear-search";
+  searchClearBtn.textContent = "×";
+  searchClearBtn.hidden = searchQuery.length === 0;
+  searchWrap.append(searchInput, searchClearBtn);
+  topBar.append(searchWrap);
 
   const iconActions = el(doc, "div", "spiral-day-deck__top-actions");
   const topButtons: Array<{ btn: HTMLButtonElement; titleKey: keyof AgentDeckCatalog }> = [];
-  const addTopBtn = (actionId: string, glyph: string, titleKey: keyof AgentDeckCatalog, cb: () => void): void => {
-    const btn = el(doc, "button", "spiral-day-deck__icon-btn");
+  const addTopBtn = (
+    actionId: string,
+    iconName: string,
+    fallbackGlyph: string,
+    titleKey: keyof AgentDeckCatalog,
+    cb: () => void,
+  ): void => {
+    const btn = el(doc, "button", "clickable-icon spiral-day-deck__icon-btn");
     btn.type = "button";
     btn.dataset.deckAction = actionId;
-    btn.textContent = glyph;
+    if (options.renderIcon) {
+      options.renderIcon(btn, iconName);
+    } else {
+      btn.textContent = fallbackGlyph;
+    }
     bindPermanent(btn, "click", cb);
     topButtons.push({ btn, titleKey });
     iconActions.append(btn);
   };
-  addTopBtn("refresh", "↻", "action.refresh", () => void options.runtime.scanNow());
+  addTopBtn("refresh", "refresh-cw", "↻", "action.refresh", () => void options.runtime.scanNow());
   if (options.onOpenWorkbench) {
-    addTopBtn("workbench", "⌘", "action.workbench", () => void options.onOpenWorkbench?.());
+    addTopBtn("workbench", "users", "⌘", "action.workbench", () => void options.onOpenWorkbench?.());
   }
   if (options.onOpenDashboard) {
-    addTopBtn("dashboard", "▤", "action.dashboard", () => void options.onOpenDashboard?.());
+    addTopBtn("dashboard", "bar-chart-2", "▤", "action.dashboard", () => void options.onOpenDashboard?.());
   }
   if (options.onOpenSettings) {
-    addTopBtn("settings", "⚙", "action.settings", () => void options.onOpenSettings?.());
+    addTopBtn("settings", "settings", "⚙", "action.settings", () => void options.onOpenSettings?.());
   }
   topBar.append(iconActions);
 
@@ -229,6 +296,10 @@ export function mountAgentDeckSurface(
     const placeholder = messages.t("agentDeck", "search.placeholder");
     searchInput.placeholder = placeholder;
     searchInput.setAttribute("aria-label", placeholder);
+    const clearLabel = messages.t("agentDeck", "search.clear");
+    searchClearBtn.title = clearLabel;
+    searchClearBtn.setAttribute("aria-label", clearLabel);
+    searchClearBtn.hidden = searchQuery.length === 0;
     for (const item of topButtons) {
       const label = messages.t("agentDeck", item.titleKey as "action.refresh");
       item.btn.title = label;
@@ -236,16 +307,35 @@ export function mountAgentDeckSurface(
     }
   };
 
+  bindPermanent(searchClearBtn, "click", () => {
+    searchQuery = "";
+    searchInput.value = "";
+    searchClearBtn.hidden = true;
+    searchInput.focus?.();
+    render();
+  });
+  bindPermanent(searchInput, "keydown", (rawEvent) => {
+    const keyEvt = rawEvent as KeyboardEvent;
+    if (keyEvt.key === "Escape" && searchQuery.length > 0) {
+      keyEvt.preventDefault();
+      searchQuery = "";
+      searchInput.value = "";
+      searchClearBtn.hidden = true;
+      render();
+    }
+  });
   bindPermanent(searchInput, "compositionstart", () => {
     isComposingSearch = true;
   });
   bindPermanent(searchInput, "compositionend", () => {
     isComposingSearch = false;
     searchQuery = searchInput.value;
+    searchClearBtn.hidden = searchQuery.length === 0;
     render();
   });
   bindPermanent(searchInput, "input", () => {
     searchQuery = searchInput.value;
+    searchClearBtn.hidden = searchQuery.length === 0;
     if (!isComposingSearch) render();
   });
 
@@ -378,12 +468,16 @@ export function mountAgentDeckSurface(
     const durDelta = el(doc, "span", "spiral-day-deck__kpi-sub");
     if (snap.dayMetrics.sevenDayDeltaPercent !== null) {
       const sign = snap.dayMetrics.sevenDayDeltaPercent >= 0 ? "+" : "-";
-      durDelta.textContent = messages.t("agentDeck", "kpi.sevenDayDelta", {
+      const deltaText = messages.t("agentDeck", "kpi.sevenDayDelta", {
         sign,
         percent: Math.abs(snap.dayMetrics.sevenDayDeltaPercent),
       });
+      durDelta.textContent = deltaText;
+      durDelta.title = deltaText;
     } else {
-      durDelta.textContent = messages.t("agentDeck", "kpi.sevenDayBaselineNone");
+      const baselineText = messages.t("agentDeck", "kpi.sevenDayBaselineNone");
+      durDelta.textContent = baselineText;
+      durDelta.title = baselineText;
     }
     durCard.append(durLabel, durVal, durDelta);
 
@@ -491,13 +585,19 @@ export function mountAgentDeckSurface(
     activeHeader.append(tabs);
     activeSection.append(activeHeader);
 
-    const displayPool = activeWithSubagents.length > 0 || searchQuery.trim().length > 0
-      ? (activeWithSubagents.length > 0 ? activeWithSubagents : filteredSessions)
-      : snap.todaySessions;
+    const hasSearchQuery = searchQuery.trim().length > 0;
+    const displayPool = hasSearchQuery
+      ? filteredSessions
+      : activeWithSubagents.length > 0
+        ? activeWithSubagents
+        : snap.todaySessions;
 
     if (displayPool.length === 0) {
       const empty = el(doc, "p", "spiral-day-deck__empty");
-      empty.textContent = messages.t("agentDeck", "active.empty");
+      empty.textContent = messages.t(
+        "agentDeck",
+        hasSearchQuery ? "search.noMatches" : "active.empty",
+      );
       activeSection.append(empty);
     } else if (activeTab === "project") {
       const byProject = new Map<string, DeduplicatedSession[]>();
@@ -631,6 +731,7 @@ export function mountAgentDeckSurface(
     addAcpBtn.textContent = messages.t("agentDeck", "matrix.addCustomAcp");
     bind(addAcpBtn, "click", () => {
       showAcpForm = !showAcpForm;
+      justOpenedAcpForm = showAcpForm;
       render();
     });
     matrixHeader.append(matrixTitle, addAcpBtn);
@@ -705,11 +806,7 @@ export function mountAgentDeckSurface(
       errorEl.textContent = acpDraft.error;
       errorEl.style.display = acpDraft.error ? "block" : "none";
 
-      const saveBtn = el(doc, "button", "spiral-day-deck__mini-btn");
-      saveBtn.type = "button";
-      saveBtn.dataset.acpAction = "save";
-      saveBtn.textContent = messages.t("agentDeck", "matrix.acpSave");
-      bind(saveBtn, "click", () => {
+      const submitAcp = (): void => {
         const rawTarget = cmdIn.value.trim();
         const isDir = acpDraft.mode === "sessionDir";
         const valid = validateCustomAcpConfig({
@@ -729,17 +826,46 @@ export function mountAgentDeckSurface(
         showAcpForm = false;
         void options.onAddCustomAcp?.(valid);
         render();
-      });
-      const cancelBtn = el(doc, "button", "spiral-day-deck__mini-btn");
-      cancelBtn.type = "button";
-      cancelBtn.textContent = messages.t("agentDeck", "matrix.acpCancel");
-      bind(cancelBtn, "click", () => {
+      };
+      const cancelAcp = (): void => {
         acpDraft.error = "";
         showAcpForm = false;
         render();
-      });
-      form.append(slugIn, nameIn, modeSelect, cmdIn, sshIn, errorEl, saveBtn, cancelBtn);
+      };
+      const onAcpKeyDown = (rawEvent: Event): void => {
+        const keyEvt = rawEvent as KeyboardEvent;
+        if (keyEvt.key === "Enter") {
+          keyEvt.preventDefault();
+          submitAcp();
+        } else if (keyEvt.key === "Escape") {
+          keyEvt.preventDefault();
+          cancelAcp();
+        }
+      };
+      for (const fieldEl of [slugIn, nameIn, cmdIn, sshIn]) {
+        bind(fieldEl, "keydown", onAcpKeyDown);
+      }
+
+      const saveBtn = el(doc, "button", "spiral-day-deck__mini-btn spiral-day-deck__mini-btn--primary mod-cta");
+      saveBtn.type = "button";
+      saveBtn.dataset.acpAction = "save";
+      saveBtn.textContent = messages.t("agentDeck", "matrix.acpSave");
+      bind(saveBtn, "click", submitAcp);
+      const cancelBtn = el(doc, "button", "spiral-day-deck__mini-btn");
+      cancelBtn.type = "button";
+      cancelBtn.textContent = messages.t("agentDeck", "matrix.acpCancel");
+      bind(cancelBtn, "click", cancelAcp);
+      const btnRow = el(doc, "div", "spiral-day-deck__acp-actions");
+      btnRow.append(saveBtn, cancelBtn);
+      form.append(slugIn, nameIn, modeSelect, cmdIn, sshIn, errorEl, btnRow);
       matrixSection.append(form);
+      if (justOpenedAcpForm) {
+        justOpenedAcpForm = false;
+        (form as HTMLElement & { scrollIntoView?(opts?: { block?: string }): void }).scrollIntoView?.({
+          block: "nearest",
+        });
+        slugIn.focus?.();
+      }
     }
 
     const metricsByProvider = new Map(snap.dayMetrics.providers.map((p) => [p.provider, p]));
@@ -815,14 +941,26 @@ export function mountAgentDeckSurface(
     passiveTitle.textContent = messages.t("agentDeck", "passive.title");
     const passiveToggle = el(doc, "button", "spiral-day-deck__mini-btn");
     passiveToggle.type = "button";
+    passiveToggle.disabled = passiveToggleInFlight;
     passiveToggle.dataset.passiveToggle = String(settings.passiveAutoLogEnabled);
     passiveToggle.textContent = messages.t(
       "agentDeck",
       settings.passiveAutoLogEnabled ? "passive.toggleOn" : "passive.toggleOff",
     );
-    bind(passiveToggle, "click", () =>
-      void options.onTogglePassiveAutoLog?.(!settings.passiveAutoLogEnabled),
-    );
+    bind(passiveToggle, "click", () => {
+      if (passiveToggleInFlight) return;
+      passiveToggleInFlight = true;
+      passiveToggle.disabled = true;
+      void Promise.resolve(options.onTogglePassiveAutoLog?.(!settings.passiveAutoLogEnabled))
+        .catch(() => undefined)
+        .finally(() => {
+          passiveToggleInFlight = false;
+          if (!destroyed) {
+            passiveToggle.disabled = false;
+            render();
+          }
+        });
+    });
     passiveHeader.append(passiveTitle, passiveToggle);
     passiveSection.append(passiveHeader);
 

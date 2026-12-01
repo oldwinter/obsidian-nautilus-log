@@ -3,6 +3,7 @@ import test from "node:test";
 
 import type { CollectedSession } from "../../../src/agent-deck/collectors/collector-types.ts";
 import { syncSessionToJournal } from "../../../src/agent-deck/runtime/auto-logger.ts";
+import { normalizeProviderId } from "../../../src/core/grammar-v2.ts";
 import {
   BlockWriteQueue,
   MemoryJournalTextPort,
@@ -170,4 +171,83 @@ test("concurrent multi-session auto-logging through BlockWriteQueue preserves al
     assert.ok(finalDoc.includes(`Concurrent Session ${i}`), `Missing Concurrent Session ${i}`);
   }
   assert.equal(queue.pendingPaths, 0);
+});
+
+test("Wave 5C (5A P1-3): sibling provider preserves prior unbadged rounds and multi-word provider labels (T3 Code, Grok Bot) never self-duplicate", async () => {
+  assert.equal(normalizeProviderId("T3 Code"), "t3-code");
+  assert.equal(normalizeProviderId("Grok Bot"), "grok-bot");
+  assert.equal(normalizeProviderId("Doubao"), "doubao-work");
+
+  const dayStart = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const at = (h: number, m: number) => dayStart + (h * 60 + m) * 60_000;
+  const toMin = makeMinutesMapper(dayStart);
+  const dailyPath = "2026-12-01.md";
+  const port = new MemoryJournalTextPort({
+    [dailyPath]: "# 2026-12-01\n- DOING Build feature ^t1\n",
+  });
+  const queue = new BlockWriteQueue();
+
+  const claudeSess: CollectedSession = {
+    sessionId: "sess-claude-1",
+    provider: "claude",
+    title: "Claude work",
+    status: "completed",
+    boundBlockId: "t1",
+    startedAtEpochMs: at(17, 55),
+    lastActiveAtEpochMs: at(17, 59),
+    activeMinutes: 4,
+    usage: { totalTokens: 12_000 },
+    rounds: [{ roundNumber: 1, userPrompt: "build", taskSummary: "Implement API", conclusion: "Implemented API", toolCalls: [] }],
+    toolCalls: [],
+  };
+  const codexSess: CollectedSession = {
+    sessionId: "sess-codex-1",
+    provider: "codex",
+    title: "Codex review",
+    status: "completed",
+    boundBlockId: "t1",
+    startedAtEpochMs: at(17, 58),
+    lastActiveAtEpochMs: at(18, 0),
+    activeMinutes: 2,
+    usage: { totalTokens: 8_000 },
+    rounds: [{ roundNumber: 1, userPrompt: "review", taskSummary: "Review API", conclusion: "Reviewed API", toolCalls: [] }],
+    toolCalls: [],
+  };
+
+  // 1. Claude syncs solo (standard -> unbadged round)
+  await syncSessionToJournal(queue, port, dailyPath, claudeSess, { verbosity: "standard", minutesOfDayFromEpoch: toMin });
+  assert.match(port.snapshot(dailyPath)!, /Implement API/);
+
+  // 2. Codex joins same task -> MUST preserve Claude's unbadged round (backfilling [Claude]) and keep both across re-syncs
+  await syncSessionToJournal(queue, port, dailyPath, codexSess, { verbosity: "standard", minutesOfDayFromEpoch: toMin });
+  await syncSessionToJournal(queue, port, dailyPath, codexSess, { verbosity: "standard", minutesOfDayFromEpoch: toMin });
+  await syncSessionToJournal(queue, port, dailyPath, claudeSess, { verbosity: "standard", minutesOfDayFromEpoch: toMin });
+  const afterBoth = port.snapshot(dailyPath)!;
+  assert.equal((afterBoth.match(/Implement API/g) ?? []).length, 1, "Claude round must be preserved exactly once");
+  assert.equal((afterBoth.match(/Review API/g) ?? []).length, 1, "Codex round must be preserved exactly once");
+
+  // 3. t3-code & grok-bot under detailed verbosity (3 repeated syncs) -> ZERO self-duplication
+  for (const prov of ["t3-code", "grok-bot"] as const) {
+    const pPort = new MemoryJournalTextPort({
+      [dailyPath]: `# 2026-12-01\n- DOING Task for ${prov} ^blk-${prov}\n`,
+    });
+    const sess: CollectedSession = {
+      sessionId: `sess-${prov}`,
+      provider: prov,
+      title: `${prov} work`,
+      status: "completed",
+      boundBlockId: `blk-${prov}`,
+      startedAtEpochMs: at(10, 0),
+      lastActiveAtEpochMs: at(10, 10),
+      activeMinutes: 10,
+      usage: { totalTokens: 5_000 },
+      rounds: [{ roundNumber: 1, userPrompt: "go", taskSummary: "Implement API", conclusion: "Done", toolCalls: [] }],
+      toolCalls: [],
+    };
+    for (let i = 0; i < 3; i += 1) {
+      await syncSessionToJournal(queue, pPort, dailyPath, sess, { verbosity: "detailed", minutesOfDayFromEpoch: toMin });
+    }
+    const md = pPort.snapshot(dailyPath)!;
+    assert.equal((md.match(/Implement API/g) ?? []).length, 1, `${prov} must not self-duplicate rounds`);
+  }
 });

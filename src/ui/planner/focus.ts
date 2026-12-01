@@ -77,6 +77,7 @@ export function createPlannerFocusManager(root: HTMLElement): PlannerFocusManage
 
 export interface PlannerLiveAnnouncer {
   announce(message: string, priority?: "assertive" | "polite"): void;
+  clear(): void;
   destroy(): void;
 }
 
@@ -103,6 +104,11 @@ export function createPlannerLiveAnnouncer(root: HTMLElement): PlannerLiveAnnoun
       queueMicrotask(() => {
         if (!destroyed) region.textContent = message;
       });
+    },
+    clear() {
+      if (destroyed) return;
+      polite.textContent = "";
+      assertive.textContent = "";
     },
     destroy() {
       if (destroyed) return;

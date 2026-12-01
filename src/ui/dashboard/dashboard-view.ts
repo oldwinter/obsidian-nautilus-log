@@ -72,6 +72,8 @@ export function mountDashboardSurface(
   let filterModel: string | undefined;
   let sortField: ProjectSortField = "duration";
   let sortDirection: SortDirection = "desc";
+  let projectSearch = "";
+  let showAllProjects = false;
   const expandedProjects = new Set<string>();
   let destroyed = false;
 
@@ -122,7 +124,15 @@ export function mountDashboardSurface(
     topBar.append(title);
 
     const rangeRow = el(doc, "div", "spiral-day-dashboard__ranges");
-    const presets: readonly [DashboardRangePreset, "dashboard.range7d" | "dashboard.range30d" | "dashboard.range90d" | "dashboard.range365d"][] = [
+    const presets: readonly [
+      DashboardRangePreset,
+      | "dashboard.rangeToday"
+      | "dashboard.range7d"
+      | "dashboard.range30d"
+      | "dashboard.range90d"
+      | "dashboard.range365d",
+    ][] = [
+      ["today", "dashboard.rangeToday"],
       ["7d", "dashboard.range7d"],
       ["30d", "dashboard.range30d"],
       ["90d", "dashboard.range90d"],
@@ -136,6 +146,8 @@ export function mountDashboardSurface(
       btn.textContent = messages.t("insights", key);
       bind(btn, "click", () => {
         preset = id;
+        customStartDate = "";
+        customEndDate = "";
         render();
       });
       rangeRow.append(btn);
@@ -178,7 +190,7 @@ export function mountDashboardSurface(
     bind(refreshBtn, "click", () => void options.runtime.scanNow());
     actionRow.append(refreshBtn);
 
-    const briefBtn = el(doc, "button", "spiral-day-dashboard__btn spiral-day-dashboard__btn--primary");
+    const briefBtn = el(doc, "button", "spiral-day-dashboard__btn spiral-day-dashboard__btn--primary mod-cta");
     briefBtn.type = "button";
     briefBtn.dataset.dashboardAction = "copy-brief";
     briefBtn.textContent = messages.t("insights", "dashboard.copyBrief");
@@ -254,13 +266,25 @@ export function mountDashboardSurface(
     const rhythmHead = el(doc, "div", "spiral-day-dashboard__section-head");
     const rhythmTitle = el(doc, "h3", "spiral-day-dashboard__section-title");
     rhythmTitle.textContent = messages.t("insights", "dashboard.rhythmTitle");
+    const rhythmMetaWrap = el(doc, "div", "spiral-day-dashboard__rhythm-meta-wrap");
+    const rhythmLegend = el(doc, "span", "spiral-day-dashboard__rhythm-legend");
+    const activeSwatch = el(doc, "span", "spiral-day-dashboard__legend-item");
+    const activeDot = el(doc, "span", "spiral-day-dashboard__legend-swatch spiral-day-dashboard__legend-swatch--active");
+    activeDot.setAttribute?.("aria-hidden", "true");
+    activeSwatch.append(activeDot, doc.createTextNode ? doc.createTextNode(messages.t("insights", "dashboard.legendActive")) : (() => { const s = el(doc, "span"); s.textContent = messages.t("insights", "dashboard.legendActive"); return s; })());
+    const parallelSwatch = el(doc, "span", "spiral-day-dashboard__legend-item");
+    const parallelDot = el(doc, "span", "spiral-day-dashboard__legend-swatch spiral-day-dashboard__legend-swatch--parallel");
+    parallelDot.setAttribute?.("aria-hidden", "true");
+    parallelSwatch.append(parallelDot, doc.createTextNode ? doc.createTextNode(messages.t("insights", "dashboard.legendParallel")) : (() => { const s = el(doc, "span"); s.textContent = messages.t("insights", "dashboard.legendParallel"); return s; })());
+    rhythmLegend.append(activeSwatch, parallelSwatch);
     const rhythmMeta = el(doc, "span", "spiral-day-dashboard__meta");
     rhythmMeta.textContent = messages.t("insights", "dashboard.rhythmMeta", {
       peakHour: report.rhythm.peakHourLabel,
       parallel: formatDurationCompact(report.rhythm.totalParallelMinutes),
       peak: report.rhythm.peakConcurrency,
     });
-    rhythmHead.append(rhythmTitle, rhythmMeta);
+    rhythmMetaWrap.append(rhythmLegend, rhythmMeta);
+    rhythmHead.append(rhythmTitle, rhythmMetaWrap);
 
     const chart = el(doc, "div", "spiral-day-dashboard__rhythm-chart");
     const maxHourMins = Math.max(1, ...report.rhythm.hourlyBuckets.map((b) => b.activeMinutes));
@@ -292,6 +316,10 @@ export function mountDashboardSurface(
     const agentTitle = el(doc, "h3", "spiral-day-dashboard__section-title");
     agentTitle.textContent = messages.t("insights", "dashboard.agentsTitle");
     const agentList = el(doc, "ul", "spiral-day-dashboard__dist-list");
+    const maxAgentVal = Math.max(
+      1,
+      ...report.agents.map((a) => (a.tokenDataAvailable && a.totalTokens ? a.totalTokens : a.dedupActiveMinutes)),
+    );
     for (const row of report.agents) {
       const li = el(doc, "li", "spiral-day-dashboard__dist-row");
       li.dataset.filterProvider = row.provider;
@@ -300,7 +328,16 @@ export function mountDashboardSurface(
       const tokText = row.tokenDataAvailable
         ? `${formatMetricTokens(row.totalTokens)}${row.sharePercent !== null ? ` (${row.sharePercent}%)` : ""}`
         : messages.t("insights", "dashboard.tokensUnavailable");
-      li.textContent = `${visual.label} · ${formatDurationCompact(row.dedupActiveMinutes)} · ${tokText} · ${row.sessionCount}`;
+      const ratio = row.sharePercent !== null
+        ? Math.max(4, Math.min(100, Math.round(row.sharePercent)))
+        : Math.max(4, Math.min(100, Math.round(((row.totalTokens ?? row.dedupActiveMinutes) / maxAgentVal) * 100)));
+      const fill = el(doc, "span", "spiral-day-dashboard__dist-fill");
+      fill.style.width = `${ratio}%`;
+      fill.style.backgroundColor = `var(${visual.colorVar}, ${visual.fallbackColor})`;
+      fill.setAttribute?.("aria-hidden", "true");
+      const label = el(doc, "span", "spiral-day-dashboard__dist-label");
+      label.textContent = `${visual.label} · ${formatDurationCompact(row.dedupActiveMinutes)} · ${tokText} · ${row.sessionCount}`;
+      li.append(fill, label);
       bind(li, "click", () => {
         filterProvider = filterProvider === row.provider ? undefined : row.provider;
         render();
@@ -313,6 +350,10 @@ export function mountDashboardSurface(
     const modelTitle = el(doc, "h3", "spiral-day-dashboard__section-title");
     modelTitle.textContent = messages.t("insights", "dashboard.modelsTitle");
     const modelList = el(doc, "ul", "spiral-day-dashboard__dist-list");
+    const maxModelVal = Math.max(
+      1,
+      ...report.models.map((m) => (m.tokenDataAvailable && m.totalTokens ? m.totalTokens : m.dedupActiveMinutes)),
+    );
     for (const row of report.models) {
       const li = el(doc, "li", "spiral-day-dashboard__dist-row");
       li.dataset.filterModel = row.model;
@@ -323,13 +364,20 @@ export function mountDashboardSurface(
       const cachePart = row.cacheHitRatePercent !== null
         ? messages.t("insights", "dashboard.cacheHitPart", { percent: row.cacheHitRatePercent })
         : "";
-      li.textContent = messages.t("insights", "dashboard.modelRow", {
+      const metricVal = row.tokenDataAvailable && row.totalTokens ? row.totalTokens : row.dedupActiveMinutes;
+      const ratio = Math.max(4, Math.min(100, Math.round((metricVal / maxModelVal) * 100)));
+      const fill = el(doc, "span", "spiral-day-dashboard__dist-fill spiral-day-dashboard__dist-fill--model");
+      fill.style.width = `${ratio}%`;
+      fill.setAttribute?.("aria-hidden", "true");
+      const label = el(doc, "span", "spiral-day-dashboard__dist-label");
+      label.textContent = messages.t("insights", "dashboard.modelRow", {
         model: row.model,
         tokens: tokText,
         cachePart,
         rounds: row.roundCount,
         duration: formatDurationCompact(row.dedupActiveMinutes),
       });
+      li.append(fill, label);
       bind(li, "click", () => {
         filterModel = filterModel === row.model ? undefined : row.model;
         render();
@@ -348,6 +396,24 @@ export function mountDashboardSurface(
     projTitle.textContent = messages.t("insights", "dashboard.projectsTitle");
 
     const sortBtns = el(doc, "div", "spiral-day-dashboard__sort-bar");
+    const projSearchInput = el(doc, "input", "spiral-day-dashboard__project-search");
+    projSearchInput.type = "search";
+    projSearchInput.dataset.dashboardField = "project-search";
+    projSearchInput.placeholder = messages.t("insights", "dashboard.searchProjects");
+    projSearchInput.value = projectSearch;
+    bind(projSearchInput, "input", () => {
+      projectSearch = projSearchInput.value;
+      render();
+      const refocused = root.querySelector?.('[data-dashboard-field="project-search"]') as
+        | (HTMLInputElement & { setSelectionRange?(s: number, e: number): void })
+        | null;
+      if (refocused) {
+        refocused.focus?.();
+        refocused.setSelectionRange?.(projectSearch.length, projectSearch.length);
+      }
+    });
+    sortBtns.append(projSearchInput);
+
     const sortDefs: readonly [ProjectSortField, "dashboard.sortDuration" | "dashboard.sortTokens" | "dashboard.sortSessions" | "dashboard.sortName"][] = [
       ["duration", "dashboard.sortDuration"],
       ["tokens", "dashboard.sortTokens"],
@@ -364,7 +430,7 @@ export function mountDashboardSurface(
         if (sortField === field) sortDirection = sortDirection === "desc" ? "asc" : "desc";
         else {
           sortField = field;
-          sortDirection = "desc";
+          sortDirection = field === "name" ? "asc" : "desc";
         }
         render();
       });
@@ -374,8 +440,18 @@ export function mountDashboardSurface(
     projSec.append(projHead);
 
     const projectNames = [...new Set(report.projects.map((p) => p.projectName))];
+    const normalizedSearch = projectSearch.trim().toLowerCase();
+    const filteredProjects = normalizedSearch
+      ? report.projects.filter((p) => p.projectName.toLowerCase().includes(normalizedSearch))
+      : report.projects;
+    const TOP_PROJECTS_LIMIT = 10;
+    const visibleProjects =
+      showAllProjects || normalizedSearch.length > 0
+        ? filteredProjects
+        : filteredProjects.slice(0, TOP_PROJECTS_LIMIT);
+
     const projList = el(doc, "div", "spiral-day-dashboard__projects");
-    for (const proj of report.projects) {
+    for (const proj of visibleProjects) {
       const card = el(doc, "div", "spiral-day-dashboard__project-row");
       card.dataset.projectName = proj.projectName;
       const isExpanded = expandedProjects.has(proj.projectName);
@@ -457,6 +533,19 @@ export function mountDashboardSurface(
       projList.append(card);
     }
     projSec.append(projList);
+    if (normalizedSearch.length === 0 && filteredProjects.length > TOP_PROJECTS_LIMIT) {
+      const moreBtn = el(doc, "button", "spiral-day-dashboard__btn spiral-day-dashboard__show-all-btn");
+      moreBtn.type = "button";
+      moreBtn.dataset.dashboardAction = "toggle-all-projects";
+      moreBtn.textContent = showAllProjects
+        ? messages.t("insights", "dashboard.collapseProjects")
+        : messages.t("insights", "dashboard.showAllProjects", { count: filteredProjects.length });
+      bind(moreBtn, "click", () => {
+        showAllProjects = !showAllProjects;
+        render();
+      });
+      projSec.append(moreBtn);
+    }
     root.append(projSec);
   };
 

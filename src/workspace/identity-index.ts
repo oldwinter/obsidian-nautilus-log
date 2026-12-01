@@ -558,10 +558,24 @@ async function defaultStructuredClockReader(
   return Object.freeze(clocks);
 }
 
+export interface WorkspaceIndexRebuildOptions {
+  /**
+   * Optional single-rebuild cache shared by `HistoryIndex` so a combined History + Identity
+   * rebuild reads each Markdown file from disk once instead of three times.
+   */
+  readonly prefetchedPaths?: readonly string[];
+  readonly prefetchedTexts?: ReadonlyMap<string, string>;
+  readonly prefetchedBytes?: ReadonlyMap<string, number>;
+  readonly prefetchedVersions?: ReadonlyMap<string, SourceVersion>;
+}
+
+const PLAN_OPENING_MARKER_SUBSTRING = "<!-- nautilus-log:plan/v";
+
 export class WorkspaceIndex {
   readonly #access: WorkspaceIndexTextAccess;
   readonly #limits: WorkspaceIndexLimits;
   readonly #readStructuredClocks: StructuredClockReader;
+  readonly #usesCustomStructuredClockReader: boolean;
   readonly #unsubscribe: () => void;
   #clockParsing: ParseClockOptions;
   #revision = 0;
@@ -577,6 +591,7 @@ export class WorkspaceIndex {
     this.#access = access;
     this.#limits = normalizeLimits(options.limits);
     this.#clockParsing = Object.freeze({ ...(options.clockParsing ?? {}) });
+    this.#usesCustomStructuredClockReader = options.readStructuredClocks !== undefined;
     this.#readStructuredClocks = options.readStructuredClocks
       ?? ((path, text, identities, version, maximumClockRecords, context) =>
         defaultStructuredClockReader(
@@ -654,34 +669,47 @@ export class WorkspaceIndex {
     return identityLookup(this.#safetyLocations, id);
   }
 
-  async rebuild(signal?: AbortSignal): Promise<WorkspaceIndexSnapshot> {
+  async rebuild(
+    signal?: AbortSignal,
+    options?: WorkspaceIndexRebuildOptions,
+  ): Promise<WorkspaceIndexSnapshot> {
     const attempt = ++this.#rebuildAttempt;
     const revision = this.#revision;
     const generation = this.#generation + 1;
     if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled");
+    const prefetchedTexts = options?.prefetchedTexts;
+    const prefetchedBytes = options?.prefetchedBytes;
+    const prefetchedVersions = options?.prefetchedVersions;
     let listed: readonly string[];
-    try {
-      listed = await this.#access.listMarkdownPaths(signal);
-    } catch (error) {
-      return this.#publishIncomplete(
-        attempt,
-        generation,
-        signal?.aborted || (error instanceof DOMException && error.name === "AbortError")
-          ? "cancelled"
-          : "source-read-failed",
-      );
+    if (options?.prefetchedPaths) {
+      listed = options.prefetchedPaths;
+    } else {
+      try {
+        listed = await this.#access.listMarkdownPaths(signal);
+      } catch (error) {
+        return this.#publishIncomplete(
+          attempt,
+          generation,
+          signal?.aborted || (error instanceof DOMException && error.name === "AbortError")
+            ? "cancelled"
+            : "source-read-failed",
+        );
+      }
     }
     if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled");
     if (this.#revision !== revision || attempt !== this.#rebuildAttempt) {
       return this.#publishIncomplete(attempt, generation, "source-changed");
     }
-    const paths = [...new Set(listed.filter((path) => path.toLowerCase().endsWith(".md")))].sort();
+    const paths = options?.prefetchedPaths
+      ? options.prefetchedPaths
+      : [...new Set(listed.filter((path) => path.toLowerCase().endsWith(".md")))].sort();
     if (paths.length > this.#limits.maxMarkdownFiles) {
       return this.#publishIncomplete(attempt, generation, "markdown-file-limit", { markdownFiles: paths.length });
     }
 
     const versions = new Map<string, SourceVersion>();
     const byteLengths = new Map<string, number>();
+    const pass3Paths: string[] = [];
     const mutableLocations = new Map<string, BlockIdLocation[]>();
     const clocks = new Map<string, IndexedClockSource>();
     const safetyClocks = new Map<string, IndexedClockSource>();
@@ -715,17 +743,21 @@ export class WorkspaceIndex {
         });
       }
       let text: string | undefined;
-      try {
-        text = await this.#access.readText(path, signal);
-      } catch (error) {
-        return this.#publishIncomplete(attempt, generation,
-          signal?.aborted || (error instanceof DOMException && error.name === "AbortError")
-            ? "cancelled"
-            : "source-read-failed", {
-          markdownFiles: paths.length,
-          markdownBytes,
-          blockIds,
-        });
+      if (prefetchedTexts?.has(path)) {
+        text = prefetchedTexts.get(path);
+      } else {
+        try {
+          text = await this.#access.readText(path, signal);
+        } catch (error) {
+          return this.#publishIncomplete(attempt, generation,
+            signal?.aborted || (error instanceof DOMException && error.name === "AbortError")
+              ? "cancelled"
+              : "source-read-failed", {
+            markdownFiles: paths.length,
+            markdownBytes,
+            blockIds,
+          });
+        }
       }
       if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled", {
         markdownFiles: paths.length, markdownBytes, blockIds,
@@ -743,15 +775,20 @@ export class WorkspaceIndex {
         });
       }
       let fileBytes: number;
-      try {
-        fileBytes = await utf8ByteLengthCooperative(text, checkpoint);
-      } catch (error) {
-        return this.#publishIncomplete(
-          attempt,
-          generation,
-          interruptionReason(error) ?? "source-read-failed",
-          { markdownFiles: paths.length, markdownBytes, blockIds },
-        );
+      const preBytes = prefetchedBytes?.get(path);
+      if (preBytes !== undefined) {
+        fileBytes = preBytes;
+      } else {
+        try {
+          fileBytes = await utf8ByteLengthCooperative(text, checkpoint);
+        } catch (error) {
+          return this.#publishIncomplete(
+            attempt,
+            generation,
+            interruptionReason(error) ?? "source-read-failed",
+            { markdownFiles: paths.length, markdownBytes, blockIds },
+          );
+        }
       }
       byteLengths.set(path, fileBytes);
       markdownBytes += fileBytes;
@@ -799,14 +836,24 @@ export class WorkspaceIndex {
           { markdownFiles: paths.length, markdownBytes, blockIds },
         );
       }
-      try {
-        versions.set(path, await createSourceVersion(path, text, checkpoint));
-      } catch (error) {
-        return this.#publishIncomplete(attempt, generation, interruptionReason(error) ?? "source-read-failed", {
-          markdownFiles: paths.length,
-          markdownBytes,
-          blockIds,
-        });
+      // Only files that can yield structured plan clocks (or use a custom reader) need a Pass 3 scan
+      // and source-version digest. Ordinary Markdown notes without a plan marker skip Pass 3 entirely.
+      if (this.#usesCustomStructuredClockReader || text.includes(PLAN_OPENING_MARKER_SUBSTRING)) {
+        pass3Paths.push(path);
+        const preVersion = prefetchedVersions?.get(path);
+        if (preVersion) {
+          versions.set(path, preVersion);
+        } else {
+          try {
+            versions.set(path, await createSourceVersion(path, text, checkpoint));
+          } catch (error) {
+            return this.#publishIncomplete(attempt, generation, interruptionReason(error) ?? "source-read-failed", {
+              markdownFiles: paths.length,
+              markdownBytes,
+              blockIds,
+            });
+          }
+        }
       }
       if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled", {
         markdownFiles: paths.length, markdownBytes, blockIds,
@@ -831,53 +878,7 @@ export class WorkspaceIndex {
     const lookup: IdentityLookupIndex = Object.freeze({
       lookup: (id: string) => identityLookup(locations, id),
     });
-    for (const path of paths) {
-      if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled", {
-        markdownFiles: paths.length, markdownBytes, blockIds,
-      });
-      if (this.#revision !== revision || attempt !== this.#rebuildAttempt) {
-        return this.#publishIncomplete(attempt, generation, "source-changed", {
-          markdownFiles: paths.length, markdownBytes, blockIds,
-        });
-      }
-      let text: string | undefined;
-      try {
-        text = await this.#access.readText(path, signal);
-      } catch (error) {
-        return this.#publishIncomplete(attempt, generation,
-          signal?.aborted || (error instanceof DOMException && error.name === "AbortError")
-            ? "cancelled"
-            : "source-read-failed", {
-          markdownFiles: paths.length,
-          markdownBytes,
-          blockIds,
-        });
-      }
-      if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled", {
-        markdownFiles: paths.length, markdownBytes, blockIds,
-      });
-      if (this.#revision !== revision || attempt !== this.#rebuildAttempt) {
-        return this.#publishIncomplete(attempt, generation, "source-changed", {
-          markdownFiles: paths.length, markdownBytes, blockIds,
-        });
-      }
-      if (text === undefined) {
-        return this.#publishIncomplete(attempt, generation, "source-changed", {
-          markdownFiles: paths.length,
-          markdownBytes,
-          blockIds,
-        });
-      }
-      let version: SourceVersion;
-      try {
-        version = await createSourceVersion(path, text, checkpoint);
-      } catch (error) {
-        return this.#publishIncomplete(attempt, generation, interruptionReason(error) ?? "source-read-failed", {
-          markdownFiles: paths.length,
-          markdownBytes,
-          blockIds,
-        });
-      }
+    for (const path of pass3Paths) {
       if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled", {
         markdownFiles: paths.length, markdownBytes, blockIds,
       });
@@ -887,10 +888,68 @@ export class WorkspaceIndex {
         });
       }
       const firstVersion = versions.get(path)!;
-      if (
-        version.contentDigest !== firstVersion.contentDigest
-        || version.contentLength !== firstVersion.contentLength
-      ) {
+      let text: string | undefined;
+      let version: SourceVersion;
+      if (prefetchedTexts?.has(path)) {
+        text = prefetchedTexts.get(path);
+        version = firstVersion;
+      } else {
+        try {
+          text = await this.#access.readText(path, signal);
+        } catch (error) {
+          return this.#publishIncomplete(attempt, generation,
+            signal?.aborted || (error instanceof DOMException && error.name === "AbortError")
+              ? "cancelled"
+              : "source-read-failed", {
+            markdownFiles: paths.length,
+            markdownBytes,
+            blockIds,
+          });
+        }
+        if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled", {
+          markdownFiles: paths.length, markdownBytes, blockIds,
+        });
+        if (this.#revision !== revision || attempt !== this.#rebuildAttempt) {
+          return this.#publishIncomplete(attempt, generation, "source-changed", {
+            markdownFiles: paths.length, markdownBytes, blockIds,
+          });
+        }
+        if (text === undefined) {
+          return this.#publishIncomplete(attempt, generation, "source-changed", {
+            markdownFiles: paths.length,
+            markdownBytes,
+            blockIds,
+          });
+        }
+        try {
+          version = await createSourceVersion(path, text, checkpoint);
+        } catch (error) {
+          return this.#publishIncomplete(attempt, generation, interruptionReason(error) ?? "source-read-failed", {
+            markdownFiles: paths.length,
+            markdownBytes,
+            blockIds,
+          });
+        }
+        if (signal?.aborted) return this.#publishIncomplete(attempt, generation, "cancelled", {
+          markdownFiles: paths.length, markdownBytes, blockIds,
+        });
+        if (this.#revision !== revision || attempt !== this.#rebuildAttempt) {
+          return this.#publishIncomplete(attempt, generation, "source-changed", {
+            markdownFiles: paths.length, markdownBytes, blockIds,
+          });
+        }
+        if (
+          version.contentDigest !== firstVersion.contentDigest
+          || version.contentLength !== firstVersion.contentLength
+        ) {
+          return this.#publishIncomplete(attempt, generation, "source-changed", {
+            markdownFiles: paths.length,
+            markdownBytes,
+            blockIds,
+          });
+        }
+      }
+      if (text === undefined) {
         return this.#publishIncomplete(attempt, generation, "source-changed", {
           markdownFiles: paths.length,
           markdownBytes,

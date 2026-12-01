@@ -46,13 +46,45 @@ function isOrganizerHeading(line: string, headings: OrganizerSectionHeadings): b
   return trimmed === headings.doing || trimmed === headings.todo || trimmed === headings.done;
 }
 
+const PLAN_REGION_OPEN_RE =
+  /^[ \t]*<!--\s*(?:spiral-day:plan:v\d+:start|nautilus-log:plan\/v\d+)\s*-->[ \t]*$/i;
+const PLAN_REGION_CLOSE_RE =
+  /^[ \t]*<!--\s*(?:spiral-day:plan:v\d+:end|\/nautilus-log:plan)\s*-->[ \t]*$/i;
+const ACTIVE_DESCENDANT_STATUSES = new Set<V2TaskStatus>([
+  "DOING",
+  "NEEDOK?",
+  "TOREVIEW",
+  "DELEGATED",
+]);
+
 function blockHasAiMarkers(lines: readonly string[], hasMention: boolean): boolean {
   if (hasMention) return true;
   for (let i = 1; i < lines.length; i += 1) {
     const trimmed = lines[i]!.trim();
     if (
-      /^[-+*][ \t]+(?:🔗|❓|✍️|⬆️|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,2}[ \t])/.test(trimmed)
+      /^[-+*][ \t]+(?:🔗|❓|✍️|⬆️|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t])/.test(trimmed)
     ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function blockHasActiveDescendant(lines: readonly string[]): boolean {
+  let openFence: { char: "`" | "~"; length: number } | undefined;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (openFence) {
+      if (isFenceClose(line, openFence.char, openFence.length)) openFence = undefined;
+      continue;
+    }
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      openFence = { char: fence.char, length: fence.length };
+      continue;
+    }
+    const parsed = parseV2ListLine(line);
+    if (parsed?.status && ACTIVE_DESCENDANT_STATUSES.has(parsed.status)) {
       return true;
     }
   }
@@ -71,6 +103,7 @@ function extractTopLevelBlocks(
   const taskLineIndices = new Set<number>();
   const fencedLineIndices = new Set<number>();
   let openFence: { char: "`" | "~"; length: number } | undefined;
+  let insidePlanRegion = false;
   let i = startFrom;
 
   while (i < lines.length) {
@@ -86,6 +119,20 @@ function extractTopLevelBlocks(
     const fenceOpen = matchFenceOpen(line);
     if (fenceOpen) {
       openFence = { char: fenceOpen.char, length: fenceOpen.length };
+      fencedLineIndices.add(i);
+      i += 1;
+      continue;
+    }
+    if (insidePlanRegion) {
+      fencedLineIndices.add(i);
+      if (PLAN_REGION_CLOSE_RE.test(line)) {
+        insidePlanRegion = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (PLAN_REGION_OPEN_RE.test(line)) {
+      insidePlanRegion = true;
       fencedLineIndices.add(i);
       i += 1;
       continue;
@@ -111,7 +158,22 @@ function extractTopLevelBlocks(
           j += 1;
           continue;
         }
-        if (nextLine.trim() === "") break;
+        if (nextLine.trim() === "") {
+          // Keep loose-list indented continuation children attached to their parent block
+          let peek = j + 1;
+          while (peek < lines.length && lines[peek]!.trim() === "") peek += 1;
+          if (peek >= lines.length) break;
+          if (PLAN_REGION_OPEN_RE.test(lines[peek]!) || PLAN_REGION_CLOSE_RE.test(lines[peek]!)) {
+            break;
+          }
+          const peekIndent = indentationWidth(/^([ \t]*)/.exec(lines[peek]!)![1]!);
+          if (peekIndent > parsed.indent) {
+            j = peek;
+            continue;
+          }
+          break;
+        }
+        if (PLAN_REGION_OPEN_RE.test(nextLine) || PLAN_REGION_CLOSE_RE.test(nextLine)) break;
         const nextIndent = indentationWidth(/^([ \t]*)/.exec(nextLine)![1]!);
         if (nextIndent > parsed.indent) {
           const nestedFence = matchFenceOpen(nextLine);
@@ -127,6 +189,10 @@ function extractTopLevelBlocks(
       }
       const blockLines = lines.slice(startLine, endLine + 1);
       for (let k = startLine; k <= endLine; k += 1) taskLineIndices.add(k);
+      let section = V2_STATUS_META[parsed.status].organizerSection;
+      if (section === "todo" && blockHasActiveDescendant(blockLines)) {
+        section = "doing";
+      }
       tasks.push(
         Object.freeze({
           startLine,
@@ -134,7 +200,7 @@ function extractTopLevelBlocks(
           lines: Object.freeze(blockLines),
           status: parsed.status,
           ...(parsed.priority ? { priority: parsed.priority } : {}),
-          section: V2_STATUS_META[parsed.status].organizerSection,
+          section,
           originalIndex: tasks.length,
           ...(parsed.blockId ? { blockId: parsed.blockId } : {}),
           isAiLinked: blockHasAiMarkers(blockLines, parsed.mention !== undefined),
@@ -328,7 +394,7 @@ export function archiveCompletedAiTasks(
     }
     const alreadyInArchive =
       block.blockId !== undefined
-      && new RegExp(`\\^${block.blockId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[ \\t]*$|\\r?\\n)`).test(
+      && new RegExp(`\\^${block.blockId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*\\r?$`, "m").test(
         existingArchiveMarkdown,
       );
     if (!alreadyInArchive) {

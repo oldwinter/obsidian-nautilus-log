@@ -144,7 +144,12 @@ export function collectPendingReplies(
     const boundTask =
       taskBySession.get(session.sessionId)
       ?? (session.boundBlockId ? taskByBlock.get(session.boundBlockId) : undefined);
-    const lastQuestion = boundTask?.questions[boundTask.questions.length - 1];
+    const unansweredBoundQuestion = boundTask?.questions.find((q, qi) => {
+      const nextQLine = boundTask.questions[qi + 1]?.lineNumber ?? Number.POSITIVE_INFINITY;
+      return !boundTask.answers.some((ans) => ans.lineNumber > q.lineNumber && ans.lineNumber < nextQLine);
+    });
+    const lastQuestion =
+      unansweredBoundQuestion ?? boundTask?.questions[boundTask.questions.length - 1];
     const lastRound = session.rounds[session.rounds.length - 1];
     const questionText =
       lastQuestion?.question
@@ -185,28 +190,31 @@ export function collectPendingReplies(
       const linkedSessionId = task.sessionLinks[0]?.sessionId;
       if (linkedSessionId && seenSessions.has(linkedSessionId)) return;
 
-      const lastQuestion = task.questions[task.questions.length - 1];
-      if (!lastQuestion) return;
-      const hasLaterAnswer = task.answers.some((ans) => ans.lineNumber > lastQuestion.lineNumber);
-      if (hasLaterAnswer && task.status !== "NEEDOK?") return;
+      const unansweredQuestions = task.questions.filter((q, qi) => {
+        const nextQLine = task.questions[qi + 1]?.lineNumber ?? Number.POSITIVE_INFINITY;
+        return !task.answers.some((ans) => ans.lineNumber > q.lineNumber && ans.lineNumber < nextQLine);
+      });
+      if (unansweredQuestions.length === 0) return;
 
       const provider = task.mention?.provider ?? task.sessionLinks[0]?.provider ?? "claude";
       const sessionId = linkedSessionId ?? task.blockId ?? task.id;
-      items.push(
-        Object.freeze({
-          id: `reply-note-${task.path}-${lastQuestion.lineNumber}`,
-          sessionId,
-          provider,
-          title: task.title,
-          question: lastQuestion.question,
-          quickOptions: extractReplyQuickOptions(lastQuestion.question),
-          sourcePath: task.path,
-          lineNumber: task.lineNumber,
-          ...(task.blockId ? { blockId: task.blockId } : {}),
-          questionLineNumber: lastQuestion.lineNumber,
-          ...(lastQuestion.questionId ? { questionId: lastQuestion.questionId } : {}),
-        }),
-      );
+      for (const question of unansweredQuestions) {
+        items.push(
+          Object.freeze({
+            id: `reply-note-${task.path}-${question.lineNumber}`,
+            sessionId,
+            provider,
+            title: task.title,
+            question: question.question,
+            quickOptions: extractReplyQuickOptions(question.question),
+            sourcePath: task.path,
+            lineNumber: task.lineNumber,
+            ...(task.blockId ? { blockId: task.blockId } : {}),
+            questionLineNumber: question.lineNumber,
+            ...(question.questionId ? { questionId: question.questionId } : {}),
+          }),
+        );
+      }
     });
   }
 
@@ -248,30 +256,60 @@ export function writeAnswerInMarkdown(
   const parsedTask = parseV2ListLine(taskLine);
   const taskIndent = indentationWidth(/^([ \t]*)/.exec(taskLine)![1]!);
 
-  // Determine the question line (if inside subtree) and check for existing identical answer
-  let insertAfter = taskLineIndex;
-  let answerIndent = `${/^([ \t]*)/.exec(taskLine)![1]!}  `;
-  let foundQuestionLine =
-    questionLineNumber !== undefined && questionLineNumber > taskLineIndex && questionLineNumber < lines.length
-      ? questionLineNumber
-      : undefined;
-
+  // Collect the task subtree bounds and all direct/nested question lines within it
+  let subtreeEnd = taskLineIndex + 1;
+  const questionLines: Array<{ readonly lineNumber: number; readonly ws: string }> = [];
   for (let i = taskLineIndex + 1; i < lines.length; i += 1) {
     const candidate = lines[i]!;
-    if (candidate.trim() === "") break;
+    if (candidate.trim() === "") {
+      // Peek ahead for loose-list continuation still indented under the task
+      let nextNonEmpty = i + 1;
+      while (nextNonEmpty < lines.length && lines[nextNonEmpty]!.trim() === "") nextNonEmpty += 1;
+      if (nextNonEmpty >= lines.length) break;
+      const peekIndent = indentationWidth(/^([ \t]*)/.exec(lines[nextNonEmpty]!)![1]!);
+      if (peekIndent <= taskIndent) break;
+      subtreeEnd = i + 1;
+      continue;
+    }
     const candidateWs = /^([ \t]*)/.exec(candidate)![1]!;
     const candidateIndent = indentationWidth(candidateWs);
     if (candidateIndent <= taskIndent) break;
-
+    subtreeEnd = i + 1;
     if (parseQuestionChild(candidate, i)) {
-      foundQuestionLine = i;
-      insertAfter = i;
-      answerIndent = `${candidateWs}  `;
-      continue;
+      questionLines.push({ lineNumber: i, ws: candidateWs });
     }
+  }
 
+  let targetQuestionIdx = -1;
+  if (questionLineNumber !== undefined) {
+    targetQuestionIdx = questionLines.findIndex((q) => q.lineNumber === questionLineNumber);
+    if (targetQuestionIdx < 0 && located.relocated && anchor.lineNumber !== undefined) {
+      const shiftedQ = questionLineNumber + (located.lineNumber - anchor.lineNumber);
+      targetQuestionIdx = questionLines.findIndex((q) => q.lineNumber === shiftedQ);
+    }
+  }
+  if (targetQuestionIdx < 0 && questionLines.length > 0 && questionLineNumber === undefined) {
+    targetQuestionIdx = questionLines.length - 1;
+  }
+
+  let insertAfter = subtreeEnd - 1;
+  let answerIndent = `${/^([ \t]*)/.exec(taskLine)![1]!}  `;
+  let checkWindowStart = taskLineIndex + 1;
+  let checkWindowEnd = subtreeEnd;
+
+  if (targetQuestionIdx >= 0) {
+    const targetQ = questionLines[targetQuestionIdx]!;
+    const nextQ = questionLines[targetQuestionIdx + 1];
+    insertAfter = targetQ.lineNumber;
+    answerIndent = `${targetQ.ws}  `;
+    checkWindowStart = targetQ.lineNumber + 1;
+    checkWindowEnd = nextQ ? nextQ.lineNumber : subtreeEnd;
+  }
+
+  for (let i = checkWindowStart; i < checkWindowEnd; i += 1) {
+    const candidate = lines[i]!;
     const existingAnswer = parseAnswerChild(candidate, i);
-    if (existingAnswer && foundQuestionLine !== undefined && i > foundQuestionLine) {
+    if (existingAnswer) {
       if (existingAnswer.answer === trimmedAnswer) {
         let changed = false;
         if (parsedTask?.status === "NEEDOK?") {
@@ -285,11 +323,6 @@ export function writeAnswerInMarkdown(
           meta: Object.freeze({ answerLineNumber: i, taskLineNumber: taskLineIndex }),
         });
       }
-      insertAfter = i;
-      continue;
-    }
-
-    if (foundQuestionLine === undefined) {
       insertAfter = i;
     }
   }
@@ -369,7 +402,7 @@ export function buildAgentResumeInvocation(
   if (provider === "antigravity") {
     return Object.freeze({
       command: "agy",
-      args: Object.freeze(["resume", sessionId, answerText]),
+      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
       ...(cwd ? { cwd } : {}),
     });
   }

@@ -1,6 +1,6 @@
 import { StateEffect, StateField, type EditorState } from "@codemirror/state";
 import type { JournalDocument } from "../core/v2-types";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
 
 /**
  * Dispatched when the active note path changes without changing document text.
@@ -24,7 +24,7 @@ export function createJournalDocField(
 ): StateField<JournalDocument> {
   const parse = (path: string, state: EditorState): JournalDocument => {
     onParse?.(path);
-    return parseJournalDocument(path, state.doc.toString());
+    return parseJournalDocumentCached(path, state.doc.toString());
   };
 
   return StateField.define<JournalDocument>({

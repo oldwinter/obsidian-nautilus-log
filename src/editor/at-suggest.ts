@@ -9,6 +9,8 @@ import {
 } from "obsidian";
 import type { InstalledProviderStatus } from "../agent-deck/collectors/builtin-registry";
 import type { AgentProviderId, CustomAcpProviderEntry, EffortLevel } from "../core/v2-types";
+import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
+import { createMessages } from "../i18n/resolver";
 import type { BlockWriteOutcome, BlockWriteQueue, JournalTextPort } from "../workspace/block-write-queue";
 import { normalizeFuzzyPriorityInMarkdown } from "../workspace/journal-writer";
 
@@ -28,14 +30,29 @@ export interface AtTriggerMatch {
   readonly query: string;
 }
 
-const CURATED_PRESETS: readonly Omit<AtSuggestCandidate, "installed">[] = Object.freeze([
+type AtSuggestPresetBadgeKey =
+  | "atSuggest.recommended"
+  | "atSuggest.default"
+  | "atSuggest.reasoning"
+  | "atSuggest.multimodal";
+
+interface CuratedPresetDefinition {
+  readonly insertText: string;
+  readonly displayLabel: string;
+  readonly provider: AgentProviderId;
+  readonly model?: string;
+  readonly effort?: EffortLevel;
+  readonly badgeKey?: AtSuggestPresetBadgeKey;
+}
+
+const CURATED_PRESETS: readonly CuratedPresetDefinition[] = Object.freeze([
   Object.freeze({
     insertText: "@claude/opus-5-5/high",
     displayLabel: "@claude/opus-5-5/high",
     provider: "claude",
     model: "opus-5-5",
     effort: "high",
-    badge: "推荐",
+    badgeKey: "atSuggest.recommended",
   }),
   Object.freeze({
     insertText: "@claude/sonnet-4-6/medium",
@@ -43,7 +60,7 @@ const CURATED_PRESETS: readonly Omit<AtSuggestCandidate, "installed">[] = Object
     provider: "claude",
     model: "sonnet-4-6",
     effort: "medium",
-    badge: "默认",
+    badgeKey: "atSuggest.default",
   }),
   Object.freeze({
     insertText: "@codex/gpt-5.3-codex/high",
@@ -51,14 +68,14 @@ const CURATED_PRESETS: readonly Omit<AtSuggestCandidate, "installed">[] = Object
     provider: "codex",
     model: "gpt-5.3-codex",
     effort: "high",
-    badge: "推理",
+    badgeKey: "atSuggest.reasoning",
   }),
   Object.freeze({
     insertText: "@antigravity/gemini-3-pro",
     displayLabel: "@antigravity/gemini-3-pro",
     provider: "antigravity",
     model: "gemini-3-pro",
-    badge: "多模态",
+    badgeKey: "atSuggest.multimodal",
   }),
   Object.freeze({
     insertText: "@gemini-cli/gemini-2.5-pro",
@@ -106,7 +123,12 @@ export function buildAtSuggestCandidates(
   installedProviders: readonly InstalledProviderStatus[],
   customAcpProviders: readonly CustomAcpProviderEntry[] = [],
   query = "",
+  locale = "zh-CN",
 ): readonly AtSuggestCandidate[] {
+  const messages = createMessages({
+    locale,
+    namespaces: { kanban: kanbanNamespace },
+  }) as unknown as KanbanMessages;
   const installedSet = new Set(
     installedProviders.filter((p) => p.installed).map((p) => p.catalog.id),
   );
@@ -115,9 +137,11 @@ export function buildAtSuggestCandidates(
 
   for (const preset of CURATED_PRESETS) {
     seen.add(preset.insertText.toLowerCase());
+    const { badgeKey, ...rest } = preset;
     candidates.push(
       Object.freeze({
-        ...preset,
+        ...rest,
+        ...(badgeKey ? { badge: messages.t("kanban", badgeKey) } : {}),
         installed: installedSet.has(preset.provider),
       }),
     );
@@ -132,7 +156,7 @@ export function buildAtSuggestCandidates(
           insertText: base,
           displayLabel: `${base} · ${status.catalog.displayName}`,
           provider: status.catalog.id,
-          ...(status.installed ? { badge: "已安装" } : {}),
+          ...(status.installed ? { badge: messages.t("kanban", "atSuggest.installed") } : {}),
           installed: status.installed,
         }),
       );
@@ -183,9 +207,13 @@ export async function normalizeLineOnLeave(
   path: string,
   lineNumber: number,
   underTodosSection = false,
+  expectedLineText?: string,
 ): Promise<BlockWriteOutcome<Readonly<{ priority?: "A" | "B" | "C" }>>> {
   return queue.mutate(port, path, (current) =>
-    normalizeFuzzyPriorityInMarkdown(current, lineNumber, { underTodosSection }),
+    normalizeFuzzyPriorityInMarkdown(current, lineNumber, {
+      underTodosSection,
+      ...(expectedLineText !== undefined ? { expectedLineText } : {}),
+    }),
   );
 }
 
@@ -193,6 +221,7 @@ export interface AgentAtSuggestDependencies {
   readonly app: App;
   readonly getInstalledProviders: () => readonly InstalledProviderStatus[];
   readonly getCustomAcpProviders: () => readonly CustomAcpProviderEntry[];
+  readonly getLocale?: () => string;
 }
 
 /**
@@ -227,6 +256,7 @@ export class AgentAtEditorSuggest extends EditorSuggest<AtSuggestCandidate> {
         this.#deps.getInstalledProviders(),
         this.#deps.getCustomAcpProviders(),
         context.query,
+        this.#deps.getLocale?.() ?? "zh-CN",
       ),
     ];
   }

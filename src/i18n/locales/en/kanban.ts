@@ -4,7 +4,7 @@ export const enKanban = Object.freeze({
   "kanban.toggleBoard": (({ count }: { readonly count: number }) => `Board ${count}`) as MessageFunction<{
     count: number;
   }>,
-  "kanban.backToOutline": "Outline",
+  "kanban.backToOutline": "Collapse Board",
   "kanban.laneTodo": "TODO",
   "kanban.laneDoing": "DOING",
   "kanban.laneReview": "REVIEW",
@@ -12,20 +12,22 @@ export const enKanban = Object.freeze({
   "kanban.groupByStatus": "By Status",
   "kanban.groupByAgent": "By Agent",
   "kanban.bulkDone": "Mark All Done",
+  "kanban.bulkDoneMirrorsSkipped": (({ count }: { readonly count: number }) =>
+    `Skipped ${count} external mirror card(s) to preserve local Undo.`) as MessageFunction<{ count: number }>,
   "kanban.squadSplit": "Squad / Split",
   "kanban.mirrorBadge": "Mirror",
   "kanban.unassignedAgent": "Unassigned",
   "kanban.quickAddPlaceholder": "Add child card…",
   "kanban.noAgentOption": "No agent",
   "kanban.quickAddButton": "+ Card",
-  "records.viewOutline": "Outline ▾",
-  "records.viewTable": "Table ▾",
-  "records.viewCards": "Cards ▾",
-  "records.viewTimeline": "Timeline ▾",
+  "records.viewOutline": "Outline",
+  "records.viewTable": "Table",
+  "records.viewCards": "Cards",
+  "records.viewTimeline": "Timeline",
   "records.collapseCount": (({ count }: { readonly count: number }) => `Collapse ${count}`) as MessageFunction<{
     count: number;
   }>,
-  "records.expandCount": (({ count }: { readonly count: number }) => `Records ${count}`) as MessageFunction<{
+  "records.expandCount": (({ count }: { readonly count: number }) => `Expand ${count}`) as MessageFunction<{
     count: number;
   }>,
   "records.actionPin": "Pin as key record (keep when collapsed)",
@@ -39,11 +41,22 @@ export const enKanban = Object.freeze({
   "records.colPinned": "Pinned",
   "records.colActions": "Actions",
   "records.exportedNotice": (({ format }: { readonly format: string }) =>
-    `Exported task records (${format}).`) as MessageFunction<{ format: string }>,
+    `Copied ${format} to clipboard.`) as MessageFunction<{ format: string }>,
+  "records.pdfExportedNotice": (({ path }: { readonly path: string }) =>
+    `Saved printable HTML to ${path} (open in browser and press ⌘P/Ctrl+P to save as PDF).`) as MessageFunction<{ path: string }>,
+  "records.pdfSavedNotice": (({ path }: { readonly path: string }) =>
+    `Saved printable HTML to ${path} (open in browser and press ⌘P/Ctrl+P to save as PDF).`) as MessageFunction<{ path: string }>,
+  "inline.cycleStatusTitle": (({ current, next }: { readonly current: string; readonly next: string }) =>
+    `Click to cycle status: ${current} → ${next}`) as MessageFunction<{ current: string; next: string }>,
   "inline.delegateTitle": "Dispatch to Agent (or drag onto an Agent card)",
   "inline.delegateAria": "Dispatch to Agent",
   "inline.cancel": "Cancel",
   "inline.retry": "Retry",
+  "inline.dismiss": "Dismiss",
+  "inline.badgeRunning": "Running",
+  "inline.badgeWaiting": "Waiting",
+  "inline.badgeReview": "Review",
+  "inline.badgeError": "Failed",
   "inline.runningDefault": "Running",
   "inline.stripRunning": "[  ###  ] Running",
   "inline.stripWaiting": "[  ?!   ] Waiting",
@@ -112,6 +125,23 @@ export const enKanban = Object.freeze({
   "reply.placeholder": "Type your reply…",
   "reply.recordOnly": "Record Answer",
   "reply.sendAndResume": "Send & Resume",
+  "atSuggest.recommended": "Recommended",
+  "atSuggest.default": "Default",
+  "atSuggest.reasoning": "Reasoning",
+  "atSuggest.multimodal": "Multimodal",
+  "atSuggest.installed": "Installed",
+  "dispatch.providerLabel": "Target Agent",
+  "dispatch.modelLabel": "Model (optional)",
+  "dispatch.modelPlaceholder": "e.g. sonnet-4-6 or default",
+  "dispatch.skillsMounted": (({ count }: { readonly count: number }) =>
+    `📎 ${count} skill(s) attached`) as MessageFunction<{ count: number }>,
+  "dispatch.privateExcluded": (({ count }: { readonly count: number }) =>
+    `🛡 ${count} private note(s) excluded`) as MessageFunction<{ count: number }>,
+  "workbench.aiBusy": "Generating squad plan…",
+  "workbench.aiUnavailable": "No local AI CLI available to auto-split this goal. Add tasks manually below.",
+  "workbench.workspacePlaceholder": "/path/to/workspace",
+  "records.sessionNotFoundNotice": (({ id }: { readonly id: string }) =>
+    `Session ${id} is not in the current live session scan.`) as MessageFunction<{ id: string }>,
 });
 
 export type KanbanCatalog = Readonly<{

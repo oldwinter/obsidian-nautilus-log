@@ -84,12 +84,11 @@ export function mapToExtendedDayMinute(
   minuteOfDay: number,
   config: DayCutoffConfig,
 ): number {
-  const startMin = config.startHour * 60;
-  const endMin = config.endHour * 60;
-  if (endMin > 1440 && minuteOfDay < config.cutoffHour * 60) {
+  const cutoffMin = Math.max(0, config.cutoffHour) * 60;
+  if (cutoffMin > 0 && minuteOfDay >= 0 && minuteOfDay < cutoffMin) {
     return minuteOfDay + 1440;
   }
-  return Math.max(startMin, minuteOfDay);
+  return minuteOfDay;
 }
 
 export interface V2ScheduledSlot {

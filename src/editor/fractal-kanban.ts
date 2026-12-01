@@ -1,6 +1,6 @@
 import { StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
-import type { MarkdownPostProcessor } from "obsidian";
+import type { MarkdownPostProcessor, MarkdownRenderChild } from "obsidian";
 import { indentationWidth, parseV2ListLine } from "../core/grammar-v2";
 import { V2_STATUS_META } from "../core/task-state";
 import { detectLineEnding } from "../core/text-lines";
@@ -24,7 +24,7 @@ import {
   type BlockWriteQueue,
   type JournalTextPort,
 } from "../workspace/block-write-queue";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
 import type { ResolvedMirrorCard } from "../workspace/mirror-sync";
 import {
   createJournalDocField,
@@ -52,6 +52,8 @@ const DEFAULT_KANBAN_STATE: KanbanNodeViewState = Object.freeze({
   zoom: "normal",
 });
 
+const MAX_KANBAN_STATE_ENTRIES = 500;
+
 /**
  * Pure ephemeral UI state store for in-place Fractal Kanban boards (`M05`).
  * Opening, collapsing, zooming, or regrouping NEVER mutates Markdown source.
@@ -68,9 +70,18 @@ export class KanbanBoardStateStore {
     return this.#state.get(key) ?? DEFAULT_KANBAN_STATE;
   }
 
+  #setBounded(key: string, value: KanbanNodeViewState): void {
+    if (this.#state.has(key)) this.#state.delete(key);
+    else if (this.#state.size >= MAX_KANBAN_STATE_ENTRIES) {
+      const oldest = this.#state.keys().next().value;
+      if (oldest !== undefined) this.#state.delete(oldest);
+    }
+    this.#state.set(key, value);
+  }
+
   setExpanded(key: string, expanded: boolean): KanbanNodeViewState {
     const next = Object.freeze({ ...this.get(key), expanded });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -81,14 +92,14 @@ export class KanbanBoardStateStore {
 
   setGroupBy(key: string, groupBy: KanbanGroupBy): KanbanNodeViewState {
     const next = Object.freeze({ ...this.get(key), groupBy });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
 
   setZoom(key: string, zoom: KanbanZoomLevel): KanbanNodeViewState {
     const next = Object.freeze({ ...this.get(key), zoom });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -121,6 +132,7 @@ export interface KanbanCardModel {
   readonly isMirror: boolean;
   readonly sourcePath: string;
   readonly lineNumber?: number;
+  readonly rawLine?: string;
   readonly blockId?: string;
   readonly mirrorCard?: ResolvedMirrorCard;
   readonly conclusion?: string;
@@ -182,6 +194,7 @@ export function buildKanbanCards(
         isMirror: false,
         sourcePath: child.path,
         lineNumber: child.lineNumber,
+        rawLine: child.rawFirstLine,
         ...(child.blockId ? { blockId: child.blockId } : {}),
         ...(conclusion ? { conclusion } : {}),
       }),
@@ -265,6 +278,78 @@ export async function appendKanbanChild(
   );
 }
 
+const KANBAN_MENTION_TOKEN_RE =
+  /(^|[ \t])@[a-zA-Z][a-zA-Z0-9_-]*(?:\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9_-]+)?)?(?=[ \t]|$|[.,，。；;])/;
+
+/**
+ * Pure Markdown transform: rewrites or inserts `@provider` mention on an anchored Kanban card line
+ * (or removes the mention when `nextProvider` is `undefined`).
+ */
+export function reassignKanbanCardAgentInMarkdown(
+  markdown: string,
+  cardAnchor: BlockAnchor,
+  nextProvider: AgentProviderId | undefined,
+): BlockMutationTransformResult<Readonly<{ readonly lineNumber: number; readonly provider?: AgentProviderId }>> {
+  const located = locateAnchoredLine(markdown, cardAnchor);
+  if (!located.ok) return located;
+
+  const eol = detectLineEnding(markdown);
+  const lines = markdown.split(/\r?\n/);
+  const raw = lines[located.lineNumber]!;
+  const parsed = parseV2ListLine(raw);
+  if (!parsed) return Object.freeze({ ok: false, code: "invalid-target" });
+
+  const blockMatch = /([ \t]+\^[A-Za-z0-9-]+)?[ \t]*$/.exec(raw);
+  const blockSuffix = blockMatch?.[1] ?? "";
+  const bodyPart = raw.slice(0, raw.length - (blockMatch?.[0].length ?? 0)).trimEnd();
+
+  let nextBody: string;
+  if (KANBAN_MENTION_TOKEN_RE.test(bodyPart)) {
+    nextBody = nextProvider
+      ? bodyPart.replace(KANBAN_MENTION_TOKEN_RE, `$1@${nextProvider}`)
+      : bodyPart.replace(KANBAN_MENTION_TOKEN_RE, "$1").replace(/[ \t]{2,}/g, " ").trimEnd();
+  } else if (nextProvider) {
+    nextBody = `${bodyPart} @${nextProvider}`;
+  } else {
+    nextBody = bodyPart;
+  }
+
+  const nextLine = `${nextBody}${blockSuffix}`;
+  if (nextLine === raw) {
+    return Object.freeze({
+      ok: true,
+      changed: false,
+      markdown,
+      meta: Object.freeze({
+        lineNumber: located.lineNumber,
+        ...(nextProvider ? { provider: nextProvider } : {}),
+      }),
+    });
+  }
+  lines[located.lineNumber] = nextLine;
+  return Object.freeze({
+    ok: true,
+    changed: true,
+    markdown: lines.join(eol),
+    meta: Object.freeze({
+      lineNumber: located.lineNumber,
+      ...(nextProvider ? { provider: nextProvider } : {}),
+    }),
+  });
+}
+
+export async function reassignKanbanCardAgent(
+  queue: BlockWriteQueue,
+  port: JournalTextPort,
+  path: string,
+  cardAnchor: BlockAnchor,
+  nextProvider: AgentProviderId | undefined,
+): Promise<BlockWriteOutcome<Readonly<{ readonly lineNumber: number; readonly provider?: AgentProviderId }>>> {
+  return queue.mutate(port, path, (current) =>
+    reassignKanbanCardAgentInMarkdown(current, cardAnchor, nextProvider),
+  );
+}
+
 export interface RenderFractalKanbanOptions {
   readonly path: string;
   readonly parentNode: JournalTaskNode;
@@ -274,6 +359,10 @@ export interface RenderFractalKanbanOptions {
   readonly readOnly?: boolean;
   readonly availableProviders?: readonly AgentProviderId[];
   readonly onMoveCardStatus?: (card: KanbanCardModel, nextStatus: V2TaskStatus) => void | Promise<void>;
+  readonly onReassignCardAgent?: (
+    card: KanbanCardModel,
+    nextProvider: AgentProviderId | undefined,
+  ) => void | Promise<void>;
   readonly onQuickAddChild?: (
     parentNode: JournalTaskNode,
     title: string,
@@ -325,10 +414,12 @@ export function renderFractalKanbanBoard(
   container.dataset.zoom = state.zoom;
   container.dataset.groupBy = state.groupBy;
 
-  // Inline toggle pill
+  // Inline toggle pill (only rendered at root when collapsed; moved into board header when expanded)
   const toggleBtn = doc.createElement("button");
   toggleBtn.type = "button";
-  toggleBtn.className = "spiral-day-kanban__toggle-pill";
+  toggleBtn.className = state.expanded
+    ? "spiral-day-kanban__ctrl-btn spiral-day-kanban__toggle-pill"
+    : "spiral-day-kanban__toggle-pill";
   toggleBtn.dataset.kanbanAction = "toggle";
   toggleBtn.textContent = state.expanded
     ? messages.t("kanban", "kanban.backToOutline")
@@ -338,9 +429,11 @@ export function renderFractalKanbanBoard(
     e.stopPropagation();
     options.stateStore.toggleExpanded(key);
   });
-  container.append(toggleBtn);
 
-  if (!state.expanded) return container;
+  if (!state.expanded) {
+    container.append(toggleBtn);
+    return container;
+  }
 
   const board = doc.createElement("div");
   board.className = "spiral-day-kanban__board";
@@ -365,6 +458,7 @@ export function renderFractalKanbanBoard(
 
   const controls = doc.createElement("div");
   controls.className = "spiral-day-kanban__controls";
+  controls.append(toggleBtn);
 
   const groupBtn = doc.createElement("button");
   groupBtn.type = "button";
@@ -441,6 +535,14 @@ export function renderFractalKanbanBoard(
 
     const metaRow = doc.createElement("div");
     metaRow.className = "spiral-day-kanban__card-meta";
+    if (state.groupBy === "agent") {
+      const statusMeta = V2_STATUS_META[card.status];
+      const statusPill = doc.createElement("span");
+      statusPill.className = "spiral-day-cm-status-badge spiral-day-kanban__status-badge";
+      statusPill.dataset.tone = statusMeta.cssTone;
+      statusPill.textContent = `${statusMeta.icon} ${card.status}`;
+      metaRow.append(statusPill);
+    }
     if (card.priority) {
       const prio = doc.createElement("span");
       prio.className = "spiral-day-cm-priority-badge";
@@ -454,7 +556,7 @@ export function renderFractalKanbanBoard(
       batch.textContent = card.batchTag;
       metaRow.append(batch);
     }
-    if (card.provider) {
+    if (card.provider && state.groupBy !== "agent") {
       const agent = doc.createElement("span");
       agent.className = "spiral-day-kanban__agent-chip";
       agent.textContent = `@${card.provider}`;
@@ -471,9 +573,18 @@ export function renderFractalKanbanBoard(
     const titleEl = doc.createElement("div");
     titleEl.className = "spiral-day-kanban__card-title";
     titleEl.textContent = card.title;
-    titleEl.addEventListener("click", () => {
-      void options.onJumpToCard?.(card);
-    });
+
+    if (options.onJumpToCard) {
+      cardEl.dataset.clickable = "true";
+      cardEl.addEventListener("click", (event) => {
+        const target = event.target as HTMLElement | null;
+        if (target && (target.tagName === "BUTTON" || target.tagName === "INPUT" || target.tagName === "SELECT")) {
+          return;
+        }
+        event.stopPropagation();
+        void options.onJumpToCard?.(card);
+      });
+    }
 
     cardEl.append(metaRow, titleEl);
 
@@ -507,9 +618,14 @@ export function renderFractalKanbanBoard(
       if (!options.readOnly && options.onMoveCardStatus) {
         col.addEventListener("dragover", (event) => {
           event.preventDefault();
+          col.dataset.dropHover = "true";
+        });
+        col.addEventListener("dragleave", () => {
+          delete col.dataset.dropHover;
         });
         col.addEventListener("drop", (event) => {
           event.preventDefault();
+          delete col.dataset.dropHover;
           const dt = (event as unknown as { dataTransfer?: DataTransfer }).dataTransfer;
           const cardId = dt?.getData("application/x-spiral-kanban-card");
           if (!cardId) return;
@@ -526,23 +642,55 @@ export function renderFractalKanbanBoard(
       columns.append(col);
     }
   } else {
-    const byAgent = new Map<string, KanbanCardModel[]>();
+    interface AgentColumnBucket {
+      readonly label: string;
+      readonly provider: AgentProviderId | undefined;
+      readonly cards: KanbanCardModel[];
+    }
+    const byAgent = new Map<string, AgentColumnBucket>();
     for (const card of cards) {
       const agentKey = card.provider ? `@${card.provider}` : messages.t("kanban", "kanban.unassignedAgent");
-      const list = byAgent.get(agentKey) ?? [];
-      list.push(card);
-      byAgent.set(agentKey, list);
+      let bucket = byAgent.get(agentKey);
+      if (!bucket) {
+        bucket = { label: agentKey, provider: card.provider, cards: [] };
+        byAgent.set(agentKey, bucket);
+      }
+      bucket.cards.push(card);
     }
-    for (const [agentLabel, groupCards] of byAgent.entries()) {
+    for (const bucket of byAgent.values()) {
       const col = doc.createElement("div");
       col.className = "spiral-day-kanban__column";
-      col.dataset.agentGroup = agentLabel;
+      col.dataset.agentGroup = bucket.label;
+      if (bucket.provider) col.dataset.agentProvider = bucket.provider;
       const colHeader = doc.createElement("div");
       colHeader.className = "spiral-day-kanban__column-header";
-      colHeader.textContent = `${agentLabel} (${groupCards.length})`;
+      colHeader.textContent = `${bucket.label} (${bucket.cards.length})`;
       const body = doc.createElement("div");
       body.className = "spiral-day-kanban__column-body";
-      for (const card of groupCards) body.append(renderCard(card));
+      for (const card of bucket.cards) body.append(renderCard(card));
+
+      if (!options.readOnly && options.onReassignCardAgent) {
+        col.addEventListener("dragover", (event) => {
+          event.preventDefault();
+          col.dataset.dropHover = "true";
+        });
+        col.addEventListener("dragleave", () => {
+          delete col.dataset.dropHover;
+        });
+        col.addEventListener("drop", (event) => {
+          event.preventDefault();
+          delete col.dataset.dropHover;
+          const dt = (event as unknown as { dataTransfer?: DataTransfer }).dataTransfer;
+          const cardId = dt?.getData("application/x-spiral-kanban-card");
+          if (!cardId) return;
+          const card = cardsById.get(cardId);
+          if (!card) return;
+          if (card.provider !== bucket.provider) {
+            void options.onReassignCardAgent?.(card, bucket.provider);
+          }
+        });
+      }
+
       col.append(colHeader, body);
       columns.append(col);
     }
@@ -608,6 +756,10 @@ export interface FractalKanbanExtensionDependencies {
   readonly getAvailableProviders?: () => readonly AgentProviderId[];
   readonly getResolvedMirrors?: (parentNode: JournalTaskNode) => readonly ResolvedMirrorCard[];
   readonly onMoveCardStatus: (card: KanbanCardModel, nextStatus: V2TaskStatus) => void | Promise<void>;
+  readonly onReassignCardAgent?: (
+    card: KanbanCardModel,
+    nextProvider: AgentProviderId | undefined,
+  ) => void | Promise<void>;
   readonly onQuickAddChild: (
     parentNode: JournalTaskNode,
     title: string,
@@ -620,6 +772,12 @@ export interface FractalKanbanExtensionDependencies {
   readonly onOpenWorkbench?: (parentNode: JournalTaskNode) => void | Promise<void>;
   readonly onJumpToCard?: (card: KanbanCardModel) => void | Promise<void>;
   readonly journalDocField?: StateField<JournalDocument>;
+  readonly livePreviewField?: StateField<boolean>;
+}
+
+function isKanbanSourceMode(state: EditorState, livePreviewField?: StateField<boolean>): boolean {
+  if (!livePreviewField) return false;
+  return state.field(livePreviewField, false) === false;
 }
 
 class FractalKanbanWidget extends WidgetType {
@@ -688,13 +846,22 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
 
-  const buildDecorations = (state: EditorState): DecorationSet => {
+  interface KanbanFieldState {
+    readonly decorations: DecorationSet;
+    readonly replaceRanges: readonly Readonly<{ readonly from: number; readonly to: number }>[];
+  }
+
+  const buildDecorations = (state: EditorState): KanbanFieldState => {
+    if (isKanbanSourceMode(state, deps.livePreviewField)) {
+      return { decorations: Decoration.none, replaceRanges: [] };
+    }
     const journalDoc =
       state.field(docField, false)
-      ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
+      ?? parseJournalDocumentCached(deps.getActiveFilePath() ?? "", state.doc.toString());
     const path = journalDoc.path;
     const parents = [...extractKanbanParentNodes(journalDoc)].sort((a, b) => a.lineNumber - b.lineNumber);
     const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
+    const replaceRanges: Array<Readonly<{ readonly from: number; readonly to: number }>> = [];
     let coveredUntil = -1;
 
     for (const parentNode of parents) {
@@ -709,7 +876,7 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
       const mirrorSig = mirrors
         .map((m) => `${m.resolvedPath}:${m.ref.targetBlockId}:${m.status}:${m.title}:${m.available ? 1 : 0}:${m.priority ?? ""}:${m.provider ?? ""}`)
         .join(",");
-      const sig = `${key}|${locale}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${parentNode.mirrorRefs.length}|${mirrors.length}|${parentNode.children.map((c) => `${c.status}:${c.title}`).join(",")}|${mirrorSig}`;
+      const sig = `${key}|L${parentNode.lineNumber}|${parentNode.title}|${locale}|${st.expanded}|${st.groupBy}|${st.zoom}|${parentNode.children.length}|${parentNode.mirrorRefs.length}|${mirrors.length}|${parentNode.children.map((c) => `L${c.lineNumber}:${c.status}:${c.priority ?? ""}:${c.mention?.provider ?? ""}:${c.title}`).join(",")}|${mirrorSig}`;
       const renderOpts: RenderFractalKanbanOptions = {
         path,
         parentNode,
@@ -718,6 +885,7 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
         locale,
         ...(deps.getAvailableProviders ? { availableProviders: deps.getAvailableProviders() } : {}),
         onMoveCardStatus: deps.onMoveCardStatus,
+        ...(deps.onReassignCardAgent ? { onReassignCardAgent: deps.onReassignCardAgent } : {}),
         onQuickAddChild: deps.onQuickAddChild,
         onBulkUpdateStatus: deps.onBulkUpdateStatus,
         ...(deps.onOpenWorkbench ? { onOpenWorkbench: deps.onOpenWorkbench } : {}),
@@ -725,6 +893,7 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
       };
 
       const replaceRange = st.expanded ? computeKanbanChildReplaceRange(state, parentNode) : undefined;
+      if (replaceRange) replaceRanges.push(replaceRange);
       if (st.expanded && replaceRange && !selectionOverlapsRange(state, replaceRange.from, replaceRange.to)) {
         // Transform child outline lines in-place into the 4-column board with zero raw-line duplication;
         // moving the cursor or selection into those lines automatically restores the raw Markdown lines.
@@ -751,16 +920,25 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
     }
 
     widgets.sort((a, b) => a.from - b.from || a.to - b.to);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
+    return {
+      decorations: Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true),
+      replaceRanges,
+    };
   };
 
-  const decorationField = StateField.define<DecorationSet>({
+  const decorationField = StateField.define<KanbanFieldState>({
     create(state) {
       return buildDecorations(state);
     },
-    update(decorations, tr) {
+    update(prev, tr) {
+      const wasSource = isKanbanSourceMode(tr.startState, deps.livePreviewField);
+      const nowSource = isKanbanSourceMode(tr.state, deps.livePreviewField);
+      if (nowSource) {
+        return wasSource ? prev : { decorations: Decoration.none, replaceRanges: [] };
+      }
       const shouldRefresh =
-        tr.docChanged
+        wasSource !== nowSource
+        || tr.docChanged
         || tr.effects.some(
           (effect) =>
             effect.is(refreshFractalKanbanEffect)
@@ -768,12 +946,22 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
             || effect.is(setJournalPathEffect),
         );
       if (shouldRefresh) return buildDecorations(tr.state);
-      if (tr.selection && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
-        return buildDecorations(tr.state);
+      if (
+        tr.selection
+        && prev.replaceRanges.length > 0
+        && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)
+      ) {
+        // Only rebuild decorations if cursor movement enters or exits an expanded Kanban replace range
+        for (let i = 0; i < prev.replaceRanges.length; i += 1) {
+          const r = prev.replaceRanges[i]!;
+          if (selectionOverlapsRange(tr.startState, r.from, r.to) !== selectionOverlapsRange(tr.state, r.from, r.to)) {
+            return buildDecorations(tr.state);
+          }
+        }
       }
-      return decorations;
+      return prev;
     },
-    provide: (field) => EditorView.decorations.from(field),
+    provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
   });
 
   const storeBridge = ViewPlugin.fromClass(
@@ -804,35 +992,192 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
   return [...(ownDocField ? [ownDocField] : []), decorationField, storeBridge];
 }
 
+export type ReadingViewRenderChildFactory = (
+  containerEl: HTMLElement,
+  onLoad: () => void,
+  onUnload: () => void,
+) => MarkdownRenderChild;
+
+function isInsideNestedEmbed(node: HTMLElement, root: HTMLElement): boolean {
+  let cur = node.parentElement;
+  while (cur && cur !== root) {
+    if (
+      cur.classList?.contains("internal-embed")
+      || cur.classList?.contains("markdown-embed")
+    ) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function directLeadingTextOfLi(li: Element): string {
+  const parts: string[] = [];
+  for (const child of Array.from(li.childNodes ?? [])) {
+    if (child.nodeType === 3) {
+      parts.push(child.textContent ?? "");
+    } else if (child.nodeType === 1) {
+      const el = child as HTMLElement;
+      const tag = el.tagName?.toUpperCase?.() ?? "";
+      if (el.classList?.contains("list-bullet") || el.classList?.contains("list-collapse-indicator")) {
+        continue;
+      }
+      if (tag === "UL" || tag === "OL" || tag === "DIV") break;
+      parts.push(el.textContent ?? "");
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function findMatchingTaskLi(
+  root: HTMLElement,
+  task: JournalTaskNode,
+  lineStart: number,
+  usedLis: Set<HTMLElement>,
+): HTMLElement | undefined {
+  if (typeof root.querySelectorAll !== "function") return undefined;
+  const listItems = Array.from(root.querySelectorAll("li")).filter(
+    (li) => !usedLis.has(li) && !isInsideNestedEmbed(li, root),
+  );
+  if (listItems.length === 0) return undefined;
+
+  // 1. Prefer Obsidian's exact `data-line` attribute when available
+  for (const li of listItems) {
+    if (typeof li.getAttribute !== "function") break;
+    const dataLine = li.getAttribute("data-line");
+    if (dataLine === null) continue;
+    const parsedLine = Number.parseInt(dataLine, 10);
+    if (parsedLine === task.lineNumber || parsedLine === task.lineNumber - lineStart) {
+      usedLis.add(li);
+      return li;
+    }
+  }
+
+  // 2. Fallback: match by normalized task title text
+  const needle = task.title.trim().toLowerCase();
+  if (!needle) return undefined;
+  for (const li of listItems) {
+    const leading = directLeadingTextOfLi(li).toLowerCase();
+    if (leading.includes(needle)) {
+      usedLis.add(li);
+      return li;
+    }
+  }
+  return undefined;
+}
+
+function setSingleHostChild(host: HTMLElement, nextChild: HTMLElement): void {
+  for (const existing of Array.from(host.childNodes ?? [])) {
+    (existing as unknown as { remove?: () => void }).remove?.();
+  }
+  host.append(nextChild);
+}
+
+function toggleKanbanReadingChildVisibility(
+  parentLi: HTMLElement | undefined,
+  hideChildren: boolean,
+): void {
+  if (!parentLi) return;
+  for (const child of Array.from(parentLi.children ?? [])) {
+    if (child.tagName?.toUpperCase?.() !== "UL") continue;
+    for (const childLi of Array.from(child.children ?? [])) {
+      if (childLi.tagName?.toUpperCase?.() !== "LI") continue;
+      const text = directLeadingTextOfLi(childLi);
+      // Keep direct timing / session-link / round children visible; toggle task & mirror children
+      if (/^(?:⏱|🔗|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]\s|#[0-9]{1,4}\s)/.test(text)) {
+        continue;
+      }
+      if (hideChildren) childLi.classList?.add("spiral-day-rv-hidden");
+      else childLi.classList?.remove("spiral-day-rv-hidden");
+    }
+  }
+}
+
 /**
- * Reading View MarkdownPostProcessor rendering read-only Kanban summary widgets strictly
- * for parent task nodes whose source line falls within the rendered section `[lineStart, lineEnd]`.
+ * Reading View MarkdownPostProcessor rendering live-interactive (expand/collapse/group/zoom)
+ * read-only Kanban widgets anchored directly to each parent task `<li>`.
  */
 export function createFractalKanbanPostProcessor(
   stateStore: KanbanBoardStateStore,
   getLocale: () => string,
   getResolvedMirrors?: (parentNode: JournalTaskNode) => readonly ResolvedMirrorCard[],
+  createRenderChild?: ReadingViewRenderChildFactory,
+  subscribeLocale?: (listener: () => void) => () => void,
 ): MarkdownPostProcessor {
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
     if (!section) return;
-    const doc = parseJournalDocument(ctx.sourcePath, section.text);
+    const doc = parseJournalDocumentCached(ctx.sourcePath, section.text);
     const hasBounds = Number.isInteger(section.lineStart) && Number.isInteger(section.lineEnd);
     const parents = extractKanbanParentNodes(doc).filter(
       (node) => !hasBounds || (node.lineNumber >= section.lineStart && node.lineNumber <= section.lineEnd),
     );
     if (parents.length === 0) return;
-    const locale = getLocale();
+
+    const usedLis = new Set<HTMLElement>();
     for (const parentNode of parents) {
-      const board = renderFractalKanbanBoard(element.ownerDocument, {
-        path: ctx.sourcePath,
-        parentNode,
-        ...(getResolvedMirrors ? { resolvedMirrors: getResolvedMirrors(parentNode) } : {}),
-        stateStore,
-        locale,
-        readOnly: true,
-      });
-      element.append(board);
+      const matchedLi = findMatchingTaskLi(element, parentNode, section.lineStart ?? 0, usedLis);
+      const host = element.ownerDocument.createElement("div");
+      host.className = "spiral-day-rv-kanban-host";
+
+      if (matchedLi) {
+        const nestedList = Array.from(matchedLi.children ?? []).find(
+          (c) => c.tagName?.toUpperCase?.() === "UL" || c.tagName?.toUpperCase?.() === "OL",
+        );
+        if (nestedList && typeof matchedLi.insertBefore === "function") {
+          matchedLi.insertBefore(host, nestedList);
+        } else {
+          matchedLi.append(host);
+        }
+      } else {
+        element.append(host);
+      }
+
+      const key = KanbanBoardStateStore.keyFor(ctx.sourcePath, parentNode);
+      const renderIntoHost = (): void => {
+        const state = stateStore.get(key);
+        const board = renderFractalKanbanBoard(element.ownerDocument, {
+          path: ctx.sourcePath,
+          parentNode,
+          ...(getResolvedMirrors ? { resolvedMirrors: getResolvedMirrors(parentNode) } : {}),
+          stateStore,
+          locale: getLocale(),
+          readOnly: true,
+        });
+        setSingleHostChild(host, board);
+        toggleKanbanReadingChildVisibility(matchedLi, state.expanded);
+      };
+
+      renderIntoHost();
+      if (typeof ctx.addChild === "function") {
+        let unsubStore: (() => void) | undefined;
+        let unsubLocale: (() => void) | undefined;
+        const onLoad = (): void => {
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = stateStore.subscribe(renderIntoHost);
+          unsubLocale = subscribeLocale?.(renderIntoHost);
+        };
+        const onUnload = (): void => {
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = undefined;
+          unsubLocale = undefined;
+        };
+        if (createRenderChild) {
+          ctx.addChild(createRenderChild(host, onLoad, onUnload));
+        } else {
+          onLoad();
+          ctx.addChild({
+            containerEl: host,
+            onload: onLoad,
+            onunload: onUnload,
+            load: onLoad,
+            unload: onUnload,
+          } as unknown as MarkdownRenderChild);
+        }
+      }
     }
   };
 }

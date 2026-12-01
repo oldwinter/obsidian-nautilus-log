@@ -151,11 +151,13 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
     const snap = options.runtime.snapshot;
     const m = snap.dayMetrics;
 
-    // Header: KPI summary + Pin-on-Top toggle
+    // Header: KPI summary + Pin-on-Top toggle (draggable handle!)
     const header = el(doc, "div", "spiral-day-status-popover__header");
+    header.dataset.dragHandle = "true";
     const kpiLine = el(doc, "strong", "spiral-day-status-popover__kpi");
     const tokStr = m.totalTokens !== null ? formatMetricTokens(m.totalTokens) : "—";
-    kpiLine.textContent = `${formatDurationCompact(m.dedupActiveMinutes)} · ${tokStr} · ${m.sessionCount}`;
+    const countStr = messages.t("insights", "popover.sessionCount", { count: m.sessionCount });
+    kpiLine.textContent = `${formatDurationCompact(m.dedupActiveMinutes)} · ${tokStr} · ${countStr}`;
 
     const pinBtn = el(doc, "button", "spiral-day-status-popover__pin-btn");
     pinBtn.type = "button";
@@ -170,7 +172,51 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
       renderPopover();
     });
     header.append(kpiLine, pinBtn);
+
+    // Drag header to reposition popover away from Right sidebar
+    const win = doc.defaultView;
+    if (win && typeof popoverEl.getBoundingClientRect === "function") {
+      bindPop(header, "mousedown", (rawEvent) => {
+        const event = rawEvent as MouseEvent;
+        if ((event.target as HTMLElement | null)?.closest?.("button")) return;
+        event.preventDefault();
+        const rect = popoverEl.getBoundingClientRect();
+        const offsetX = event.clientX - rect.left;
+        const offsetY = event.clientY - rect.top;
+        const onMove = (moveEvt: MouseEvent): void => {
+          const maxLeft = Math.max(8, win.innerWidth - rect.width - 8);
+          const maxTop = Math.max(8, win.innerHeight - rect.height - 8);
+          const nextLeft = Math.max(8, Math.min(maxLeft, moveEvt.clientX - offsetX));
+          const nextTop = Math.max(8, Math.min(maxTop, moveEvt.clientY - offsetY));
+          popoverEl.style.left = `${Math.round(nextLeft)}px`;
+          popoverEl.style.top = `${Math.round(nextTop)}px`;
+          popoverEl.style.right = "auto";
+          popoverEl.style.bottom = "auto";
+        };
+        const onUp = (): void => {
+          win.removeEventListener("mousemove", onMove);
+          win.removeEventListener("mouseup", onUp);
+        };
+        win.addEventListener("mousemove", onMove);
+        win.addEventListener("mouseup", onUp);
+        popoverCleanups.push(onUp);
+      });
+    }
     popoverEl.append(header);
+
+    // Close on Escape when unpinned
+    if (typeof doc.addEventListener === "function") {
+      const onKeyDown = (rawEvent: Event): void => {
+        const keyEvt = rawEvent as KeyboardEvent;
+        if (keyEvt.key === "Escape" && open && !pinned) {
+          keyEvt.preventDefault();
+          open = false;
+          renderPopover();
+        }
+      };
+      doc.addEventListener("keydown", onKeyDown);
+      popoverCleanups.push(() => doc.removeEventListener("keydown", onKeyDown));
+    }
 
     // DOING / WAITING counters + Agent chips
     const counters = el(doc, "div", "spiral-day-status-popover__counters");
@@ -210,35 +256,82 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
     }
     popoverEl.append(tabs);
 
-    // Session list body
+    // Session list body (real groups in project/status modes + status indicator dots)
     const listWrap = el(doc, "div", "spiral-day-status-popover__list");
     const sessions = snap.todaySessions;
+    const renderSessionButton = (s: DeduplicatedSession): HTMLButtonElement => {
+      const card = el(doc, "button", "spiral-day-status-popover__session");
+      card.type = "button";
+      card.dataset.sessionId = s.sessionId;
+      card.dataset.status = s.status;
+      const dot = el(doc, "span", "spiral-day-status-popover__dot");
+      dot.dataset.status = s.status;
+      dot.setAttribute("aria-hidden", "true");
+      const label = el(doc, "span", "spiral-day-status-popover__session-text");
+      label.textContent = `[${providerVisualMeta(s.provider).label}] ${s.title}${groupMode !== "project" && s.projectName ? ` · ${s.projectName}` : ""}`;
+      card.append(dot, label);
+      bindPop(card, "click", () => {
+        void options.onSelectSession(s);
+        if (!pinned) {
+          open = false;
+          renderPopover();
+        }
+      });
+      return card;
+    };
+
     if (sessions.length === 0) {
       const empty = el(doc, "p", "spiral-day-status-popover__empty");
       empty.textContent = messages.t("insights", "popover.empty");
       listWrap.append(empty);
-    } else {
-      const sorted = [...sessions].sort((a, b) => {
-        if (groupMode === "project") {
-          return (a.projectName ?? "").localeCompare(b.projectName ?? "");
+    } else if (groupMode === "project") {
+      const groups = new Map<string, DeduplicatedSession[]>();
+      const unassigned = messages.t("insights", "popover.groupUnassigned");
+      for (const s of sessions) {
+        const key = s.projectName?.trim() || unassigned;
+        const list = groups.get(key) ?? [];
+        list.push(s);
+        groups.set(key, list);
+      }
+      let shown = 0;
+      for (const [groupName, list] of [...groups.entries()].sort((a, b) => b[1].length - a[1].length)) {
+        if (shown >= 12) break;
+        const head = el(doc, "div", "spiral-day-status-popover__group-head");
+        head.textContent = `${groupName} (${list.length})`;
+        listWrap.append(head);
+        for (const s of list) {
+          if (shown >= 12) break;
+          listWrap.append(renderSessionButton(s));
+          shown += 1;
         }
-        if (groupMode === "status") return a.status.localeCompare(b.status);
-        return b.lastActiveAtEpochMs - a.lastActiveAtEpochMs;
-      });
+      }
+    } else if (groupMode === "status") {
+      const order: readonly DeduplicatedSession["status"][] = [
+        "waiting-reply",
+        "running",
+        "unclaimed",
+        "error",
+        "completed",
+      ];
+      let shown = 0;
+      for (const st of order) {
+        if (shown >= 12) break;
+        const list = sessions.filter((s) => s.status === st);
+        if (list.length === 0) continue;
+        const head = el(doc, "div", "spiral-day-status-popover__group-head");
+        head.dataset.status = st;
+        head.textContent = `${st.toUpperCase()} (${list.length})`;
+        listWrap.append(head);
+        for (const s of list) {
+          if (shown >= 12) break;
+          listWrap.append(renderSessionButton(s));
+          shown += 1;
+        }
+      }
+    } else {
+      const sorted = [...sessions].sort((a, b) => b.lastActiveAtEpochMs - a.lastActiveAtEpochMs);
       for (const s of sorted.slice(0, 12)) {
-        const card = el(doc, "button", "spiral-day-status-popover__session");
-        card.type = "button";
-        card.dataset.sessionId = s.sessionId;
-        card.dataset.status = s.status;
-        card.textContent = `[${providerVisualMeta(s.provider).label}] ${s.title} · ${s.projectName ?? "—"}`;
-        bindPop(card, "click", () => {
-          void options.onSelectSession(s);
-          if (!pinned) {
-            open = false;
-            renderPopover();
-          }
-        });
-        listWrap.append(card);
+        listWrap.append(renderSessionButton(s));
       }
     }
     popoverEl.append(listWrap);

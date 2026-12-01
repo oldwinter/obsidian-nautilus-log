@@ -28,6 +28,21 @@ export interface MemoryReviewModalMountOptions {
  * - Decision selector (`确认（有效）` / `拒绝（永久抑制）` / `标记为已被替代`) + helper text
  * - `[保存并下一条]` and `[跳过]`
  */
+function stripDuplicateLeadingHeading(title: string, body: string): string {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const normalizedTitle = title.trim().toLowerCase();
+  while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
+  const first = lines[0]?.trim() ?? "";
+  if (first.startsWith("#")) {
+    const headingText = first.replace(/^#+\s*/, "").trim().toLowerCase();
+    if (headingText === normalizedTitle) {
+      lines.shift();
+      while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
+    }
+  }
+  return lines.join("\n").trim();
+}
+
 export function mountMemoryReviewModalContent(
   container: HTMLElement,
   options: MemoryReviewModalMountOptions,
@@ -39,7 +54,7 @@ export function mountMemoryReviewModalContent(
   }) as unknown as InsightsMessages;
 
   let index = 0;
-  let selectedDecision: Exclude<MemoryState, "待审阅"> = "有效";
+  let busy = false;
   container.classList.add("spiral-day-memory-review");
 
   const helperKeyFor = (
@@ -78,9 +93,20 @@ export function mountMemoryReviewModalContent(
     card.className = "spiral-day-memory-review__statement";
     const statementTitle = doc.createElement("strong");
     statementTitle.textContent = item.title;
-    const statementBody = doc.createElement("p");
-    statementBody.textContent = item.body;
-    card.append(statementTitle, statementBody);
+    card.append(statementTitle);
+    const cleanedBody = stripDuplicateLeadingHeading(item.title, item.body);
+    const paragraphs = cleanedBody.split(/\n{2,}/).filter((p) => p.trim().length > 0);
+    if (paragraphs.length === 0) {
+      const p = doc.createElement("p");
+      p.textContent = item.body;
+      card.append(p);
+    } else {
+      for (const para of paragraphs) {
+        const p = doc.createElement("p");
+        p.textContent = para.trim();
+        card.append(p);
+      }
+    }
     container.append(card);
 
     if (item.sourceLink) {
@@ -100,71 +126,67 @@ export function mountMemoryReviewModalContent(
       container.append(sourceRow);
     }
 
-    const decisionWrap = doc.createElement("div");
-    decisionWrap.className = "spiral-day-memory-review__decision";
-    const decisionLabel = doc.createElement("label");
-    decisionLabel.textContent = messages.t("insights", "dreaming.decisionLabel");
-
-    const select = doc.createElement("select");
-    select.className = "spiral-day-memory-review__select";
-    select.dataset.memoryField = "decision";
-    const opts: readonly [Exclude<MemoryState, "待审阅">, "dreaming.decisionValid" | "dreaming.decisionReject" | "dreaming.decisionSuperseded"][] = [
-      ["有效", "dreaming.decisionValid"],
-      ["拒绝", "dreaming.decisionReject"],
-      ["已被替代", "dreaming.decisionSuperseded"],
-    ];
-    for (const [val, key] of opts) {
-      const opt = doc.createElement("option");
-      opt.value = val;
-      opt.textContent = messages.t("insights", key);
-      select.append(opt);
-    }
-    select.value = selectedDecision;
-
     const helper = doc.createElement("p");
     helper.className = "spiral-day-memory-review__helper";
-    helper.textContent = messages.t("insights", helperKeyFor(selectedDecision));
-
-    select.addEventListener("change", () => {
-      const v = select.value;
-      selectedDecision = v === "拒绝" || v === "已被替代" ? v : "有效";
-      helper.textContent = messages.t("insights", helperKeyFor(selectedDecision));
-    });
-
-    decisionWrap.append(decisionLabel, select, helper);
-    container.append(decisionWrap);
+    helper.textContent = messages.t("insights", "dreaming.helperValid");
+    container.append(helper);
 
     const actions = doc.createElement("div");
     actions.className = "spiral-day-memory-review__actions";
 
+    const commitDecision = (chosen: Exclude<MemoryState, "待审阅">): void => {
+      if (busy) return;
+      busy = true;
+      void Promise.resolve(options.onDecision(item, chosen))
+        .then(() => {
+          index += 1;
+          busy = false;
+          if (index >= options.items.length) options.onComplete?.();
+          render();
+        })
+        .catch(() => {
+          busy = false;
+        });
+    };
+
+    const triageDefs: readonly [
+      Exclude<MemoryState, "待审阅">,
+      "dreaming.decisionValid" | "dreaming.decisionReject" | "dreaming.decisionSuperseded",
+      string,
+    ][] = [
+      ["有效", "dreaming.decisionValid", "spiral-day-memory-review__btn spiral-day-memory-review__btn--primary mod-cta"],
+      ["拒绝", "dreaming.decisionReject", "spiral-day-memory-review__btn spiral-day-memory-review__btn--danger"],
+      ["已被替代", "dreaming.decisionSuperseded", "spiral-day-memory-review__btn"],
+    ];
+
+    for (const [val, key, cls] of triageDefs) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = cls;
+      btn.dataset.memoryAction = "decide";
+      btn.dataset.memoryDecision = val;
+      btn.textContent = messages.t("insights", key);
+      btn.addEventListener("mouseenter", () => {
+        helper.textContent = messages.t("insights", helperKeyFor(val));
+      });
+      btn.addEventListener("focus", () => {
+        helper.textContent = messages.t("insights", helperKeyFor(val));
+      });
+      btn.addEventListener("click", () => commitDecision(val));
+      actions.append(btn);
+    }
+
     const skipBtn = doc.createElement("button");
     skipBtn.type = "button";
-    skipBtn.className = "spiral-day-memory-review__btn";
+    skipBtn.className = "spiral-day-memory-review__btn spiral-day-memory-review__btn--subtle";
     skipBtn.dataset.memoryAction = "skip";
     skipBtn.textContent = messages.t("insights", "dreaming.skip");
     skipBtn.addEventListener("click", () => {
       index += 1;
-      selectedDecision = "有效";
       if (index >= options.items.length) options.onComplete?.();
       render();
     });
-
-    const saveBtn = doc.createElement("button");
-    saveBtn.type = "button";
-    saveBtn.className = "spiral-day-memory-review__btn spiral-day-memory-review__btn--primary";
-    saveBtn.dataset.memoryAction = "save-next";
-    saveBtn.textContent = messages.t("insights", "dreaming.saveNext");
-    saveBtn.addEventListener("click", () => {
-      const chosen = selectedDecision;
-      void Promise.resolve(options.onDecision(item, chosen)).then(() => {
-        index += 1;
-        selectedDecision = "有效";
-        if (index >= options.items.length) options.onComplete?.();
-        render();
-      });
-    });
-
-    actions.append(skipBtn, saveBtn);
+    actions.append(skipBtn);
     container.append(actions);
   };
 

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { EditorSelection, EditorState, RangeSet } from "@codemirror/state";
+import { EditorSelection, EditorState, RangeSet, StateField } from "@codemirror/state";
 import { EditorView, type DecorationSet } from "@codemirror/view";
 import {
   createFractalKanbanExtension,
+  createFractalKanbanPostProcessor,
   KanbanBoardStateStore,
+  reassignKanbanCardAgentInMarkdown,
   refreshFractalKanbanEffect,
 } from "../../src/editor/fractal-kanban.ts";
 import {
@@ -16,9 +19,13 @@ import { sendReplyAndResume, type PendingReplyItem } from "../../src/agent-deck/
 import { MemoryHostPort } from "../../src/agent-deck/host/memory-host.ts";
 import {
   createRecordViewsExtension,
+  createRecordViewsPostProcessor,
+  exportRoundsAsCsv,
   RecordViewStateStore,
   refreshRecordViewsEffect,
+  renderRecordViewWidget,
 } from "../../src/editor/record-views.ts";
+import { buildAtSuggestCandidates } from "../../src/editor/at-suggest.ts";
 import { ManualReplyWatcher, type DetectedManualReply } from "../../src/editor/reply-watcher.ts";
 import { BlockWriteQueue, MemoryJournalTextPort } from "../../src/workspace/block-write-queue.ts";
 
@@ -703,4 +710,393 @@ test("Reply Inbox record-only writeback suppresses ManualReplyWatcher send-and-r
   assert.equal(watcherEvents[1]?.answer, "Yes");
 
   watcher.dispose();
+});
+
+test("Wave 4: Source Mode suppresses all CM6 inline/kanban/record decorations; Live Preview hides ➤ on terminal/metadata lines and renders dimmed ^block-id", () => {
+  const path = "2026-12-01.md";
+  const markdown = [
+    "- TODO [#A] Ship release ^parent-1",
+    "  - DOING Subtask one @claude ^c1",
+    "  - DONE Subtask done ^c2",
+    "  - CANCELLED Subtask cancelled ^c3",
+    "  - ① Round one → ok · 10k tok",
+    "  - ❓ Any blockers?",
+    "  - ⏱ 09:00-09:25",
+  ].join("\n");
+
+  const journalDocField = createJournalDocField(() => path);
+  const kanbanStore = new KanbanBoardStateStore();
+  const recordStore = new RecordViewStateStore();
+
+  const makeLivePreviewField = (isLivePreview: boolean): StateField<boolean> =>
+    StateField.define<boolean>({
+      create: () => isLivePreview,
+      update: (v) => v,
+    });
+
+  // 1. Source Mode (`livePreviewField` = false) -> ZERO decorations from all 3 CM6 extensions!
+  const sourceField = makeLivePreviewField(false);
+  const sourceState = EditorState.create({
+    doc: markdown,
+    selection: { anchor: 0 },
+    extensions: [
+      sourceField,
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        livePreviewField: sourceField,
+        getActiveFilePath: () => path,
+        getActiveSessions: () => [],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+      }),
+      createFractalKanbanExtension({
+        journalDocField,
+        livePreviewField: sourceField,
+        stateStore: kanbanStore,
+        getActiveFilePath: () => path,
+        getLocale: () => "en",
+        onMoveCardStatus: () => undefined,
+        onQuickAddChild: () => undefined,
+        onBulkUpdateStatus: () => undefined,
+      }),
+      createRecordViewsExtension({
+        journalDocField,
+        livePreviewField: sourceField,
+        stateStore: recordStore,
+        getActiveFilePath: () => path,
+        getLocale: () => "en",
+        onTogglePin: () => undefined,
+      }),
+    ],
+  });
+  assert.equal(collectDecorations(sourceState).length, 0, "Source Mode must emit zero CM6 decorations");
+
+  // 2. Live Preview (`livePreviewField` = true) -> decorations active, ➤ omitted on DONE/CANCELLED/round/question/timing lines, ^block-id dimmed
+  const liveField = makeLivePreviewField(true);
+  const liveState = EditorState.create({
+    doc: markdown,
+    selection: { anchor: markdown.length },
+    extensions: [
+      liveField,
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        livePreviewField: liveField,
+        getActiveFilePath: () => path,
+        getActiveSessions: () => [],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+        onCycleStatus: () => undefined,
+      }),
+    ],
+  });
+
+  const doc = new MiniDocument();
+  const fakeView = { dom: doc.createElement("div") };
+  const origDoc = globalThis.document;
+  Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+  try {
+    const dispatchLines: number[] = [];
+    let blockIdMarks = 0;
+    for (const facetVal of liveState.facet(EditorView.decorations)) {
+      const decoSet = typeof facetVal === "function" ? undefined : facetVal;
+      if (!decoSet) continue;
+      const iter = decoSet.iter();
+      while (iter.value) {
+        const spec = iter.value.spec as {
+          class?: string;
+          widget?: { toDOM?: (v: unknown) => MiniElement };
+        };
+        if (spec.class?.includes("spiral-day-cm-block-id")) blockIdMarks += 1;
+        if (spec.widget?.toDOM) {
+          const dom = spec.widget.toDOM(fakeView);
+          if (dom.className.includes("spiral-day-cm-dispatch-handle")) {
+            dispatchLines.push(liveState.doc.lineAt(iter.from).number);
+          }
+        }
+        iter.next();
+      }
+    }
+    // Only line 1 (TODO) and line 2 (DOING) should carry ➤; lines 3..7 (DONE/CANCELLED/①/❓/⏱) must NOT!
+    assert.deepEqual(dispatchLines, [1, 2]);
+    assert.ok(blockIdMarks >= 4, "Expected dimmed ^block-id marks on anchored lines");
+  } finally {
+    Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true });
+  }
+});
+
+test("Wave 4: By-Agent Kanban drag-drop reassignment and Reading View live MarkdownRenderChild anchoring", () => {
+  const markdown = [
+    "- TODO Ship v2.0 ^parent-1",
+    "  - DOING Backend API @claude ^c1",
+    "  - TODO Frontend polish ^c2",
+    "  - ① Round one → Done · 50k tok",
+  ].join("\n");
+
+  // 1. Reassign @claude -> @codex, add @opencode to unassigned, then clear @codex
+  const r1 = reassignKanbanCardAgentInMarkdown(markdown, { blockId: "c1", lineNumber: 1 }, "codex");
+  assert.equal(r1.ok, true);
+  assert.match(r1.ok ? r1.markdown : "", /Backend API @codex \^c1/);
+
+  const r2 = reassignKanbanCardAgentInMarkdown(r1.ok ? r1.markdown : markdown, { blockId: "c2", lineNumber: 2 }, "opencode");
+  assert.equal(r2.ok, true);
+  assert.match(r2.ok ? r2.markdown : "", /Frontend polish @opencode \^c2/);
+
+  const r3 = reassignKanbanCardAgentInMarkdown(r2.ok ? r2.markdown : markdown, { blockId: "c1", lineNumber: 1 }, undefined);
+  assert.equal(r3.ok, true);
+  assert.match(r3.ok ? r3.markdown : "", /Backend API \^c1/);
+  assert.doesNotMatch(r3.ok ? r3.markdown : "", /@codex/);
+
+  // 2. Reading View Kanban + Records post-processors anchor inside parent <li> and react live to store changes
+  const kanbanStore = new KanbanBoardStateStore();
+  const recordStore = new RecordViewStateStore();
+  const childrenCreated: Array<{ load: () => void; unload: () => void }> = [];
+  const createRenderChild = (_el: HTMLElement, onLoad: () => void, onUnload: () => void) => {
+    const child = { load: onLoad, unload: onUnload };
+    childrenCreated.push(child);
+    return child as never;
+  };
+
+  const doc = new MiniDocument();
+  const container = doc.createElement("div");
+  const ul = doc.createElement("ul");
+  const parentLi = doc.createElement("li");
+  const childUl = doc.createElement("ul");
+  const childLi1 = doc.createElement("li");
+  childLi1.append(doc.createTextNode("DOING Backend API @claude"));
+  const childLiRound = doc.createElement("li");
+  childLiRound.append(doc.createTextNode("① Round one → Done · 50k tok"));
+  childUl.append(childLi1, childLiRound);
+  parentLi.append(doc.createTextNode("TODO Ship v2.0"), childUl);
+  ul.append(parentLi);
+  container.append(ul);
+
+  const ctx = {
+    sourcePath: "2026-12-01.md",
+    getSectionInfo: () => ({ text: markdown, lineStart: 0, lineEnd: 3 }),
+    addChild: (child: { load?: () => void }) => child.load?.(),
+  } as never;
+
+  const kanbanPP = createFractalKanbanPostProcessor(kanbanStore, () => "en", undefined, createRenderChild);
+  const recordPP = createRecordViewsPostProcessor(recordStore, () => "en", createRenderChild);
+  kanbanPP(container as unknown as HTMLElement, ctx);
+  recordPP(container as unknown as HTMLElement, ctx);
+
+  // Both hosts must be anchored inside parentLi (not dumped below the root list)
+  assert.equal(parentLi.querySelectorAll(".spiral-day-rv-kanban-host").length, 1);
+  assert.equal(parentLi.querySelectorAll(".spiral-day-rv-records-host").length, 1);
+  assert.equal(childrenCreated.length, 2);
+
+  // Expanding kanban via stateStore live-updates Reading View and hides task children while keeping round line
+  kanbanStore.toggleExpanded(KanbanBoardStateStore.keyFor("2026-12-01.md", { blockId: "parent-1", lineNumber: 0 }));
+  assert.ok(parentLi.querySelector(".spiral-day-kanban__board"), "Expanded Kanban board should re-render live in Reading View");
+  assert.equal(childLi1.className.includes("spiral-day-rv-hidden"), true);
+
+  // Unloading render children cleans up subscriptions without throwing
+  for (const child of childrenCreated) child.unload();
+
+  // 3. @suggest English badges have zero CJK characters
+  const enCandidates = buildAtSuggestCandidates([], [], "", "en");
+  assert.ok(enCandidates.length > 0);
+  for (const cand of enCandidates) {
+    assert.doesNotMatch(cand.badge ?? "", /[\u4e00-\u9fff]/, `Unexpected CJK in EN @suggest badge: ${cand.badge}`);
+  }
+});
+
+test("Wave 5C (5A P2-5/P2-6 & 5B P1-1/P2-2/P2-3): CSV leading-space/newline neutralization, Reading View live locale refresh, omitted Actions column, ProgressStrip inner flex, and zero blocking print iframe", () => {
+  // 1. 5A P2-5: Leading space and leading newline before formula prefix are neutralized in CSV export
+  const csv = exportRoundsAsCsv({
+    id: "t1",
+    path: "2026-12-01.md",
+    lineNumber: 0,
+    endLineNumber: 2,
+    indent: 0,
+    bullet: "-" as const,
+    rawFirstLine: "- DOING Formula test ^t1",
+    status: "DOING",
+    title: "Formula test",
+    progressPercent: 0,
+    isAiLinked: false,
+    projectLinks: [],
+    skillLinks: [],
+    timingBlocks: [],
+    sessionLinks: [],
+    questions: [],
+    answers: [],
+    memoryBacklinks: [],
+    mirrorRefs: [],
+    children: [],
+    rounds: [
+      {
+        roundNumber: 1,
+        lineNumber: 1,
+        rawLine: "  - ① test",
+        taskSummary: " =SUM(A1:A2)",
+        conclusion: "\n=1+1",
+        pinned: false,
+      },
+    ],
+  });
+  assert.match(csv, /' =SUM\(A1:A2\)/);
+  assert.match(csv, /"\n=1\+1"|'\n=1\+1/);
+  assert.ok(csv.includes("'\n=1+1"), "Leading newline formula trigger must be neutralized with leading apostrophe");
+
+  // 2. 5B P2-3: Reading View Table omits empty Actions/操作 column when no row action callbacks exist
+  const doc = new MiniDocument();
+  const recordStore = new RecordViewStateStore();
+  const taskWithRound = {
+    id: "t-rv",
+    path: "2026-12-01.md",
+    lineNumber: 0,
+    endLineNumber: 1,
+    indent: 0,
+    bullet: "-" as const,
+    rawFirstLine: "- TOREVIEW Search ^t-rv",
+    status: "TOREVIEW" as const,
+    title: "Search",
+    progressPercent: 0,
+    isAiLinked: false,
+    projectLinks: [],
+    skillLinks: [],
+    timingBlocks: [],
+    sessionLinks: [],
+    questions: [],
+    answers: [],
+    memoryBacklinks: [],
+    mirrorRefs: [],
+    children: [],
+    rounds: [
+      {
+        roundNumber: 1,
+        lineNumber: 1,
+        rawLine: "  - ① Task → Done · 50k tok",
+        taskSummary: "Task",
+        conclusion: "Done",
+        tokens: 50_000,
+        pinned: false,
+      },
+    ],
+  };
+  recordStore.setMode(RecordViewStateStore.keyFor("2026-12-01.md", taskWithRound), "table");
+  const roWidget = renderRecordViewWidget(doc as unknown as Document, {
+    path: "2026-12-01.md",
+    task: taskWithRound,
+    stateStore: recordStore,
+    locale: "en",
+    readOnly: true,
+  }) as unknown as MiniElement;
+  const roHeaders = roWidget.querySelectorAll("th").map((th) => th.textContent);
+  assert.deepEqual(roHeaders, ["#", "Task", "Conclusion", "Tokens"]);
+
+  // 3. 5A P2-6: Reading View MarkdownRenderChild hosts re-localize live when subscribeLocale fires & cleanly unsubscribe
+  const markdown = [
+    "- TODO Ship v2.0 ^parent-loc",
+    "  - DOING Backend API @claude ^c1",
+    "  - TODO Frontend polish @codex ^c2",
+    "  - ① Round one → Done · 50k tok",
+  ].join("\n");
+  let currentLocale = "zh-CN";
+  const localeListeners = new Set<() => void>();
+  const subscribeLocale = (fn: () => void) => {
+    localeListeners.add(fn);
+    return () => localeListeners.delete(fn);
+  };
+  const children: Array<{ load: () => void; unload: () => void }> = [];
+  const createRenderChild = (_el: HTMLElement, onLoad: () => void, onUnload: () => void) => {
+    const c = { load: onLoad, unload: onUnload };
+    children.push(c);
+    return c as never;
+  };
+  const rvContainer = doc.createElement("div");
+  const rvUl = doc.createElement("ul");
+  const rvLi = doc.createElement("li");
+  rvLi.append(doc.createTextNode("TODO Ship v2.0"));
+  rvUl.append(rvLi);
+  rvContainer.append(rvUl);
+  const rvCtx = {
+    sourcePath: "2026-12-01.md",
+    getSectionInfo: () => ({ text: markdown, lineStart: 0, lineEnd: 3 }),
+    addChild: (c: { load?: () => void }) => c.load?.(),
+  } as never;
+
+  const kanbanStore = new KanbanBoardStateStore();
+  const rvRecordStore = new RecordViewStateStore();
+  createFractalKanbanPostProcessor(kanbanStore, () => currentLocale, undefined, createRenderChild, subscribeLocale)(
+    rvContainer as unknown as HTMLElement,
+    rvCtx,
+  );
+  createRecordViewsPostProcessor(rvRecordStore, () => currentLocale, createRenderChild, undefined, subscribeLocale)(
+    rvContainer as unknown as HTMLElement,
+    rvCtx,
+  );
+  assert.match(rvLi.textContent, /看板/);
+  assert.match(rvLi.textContent, /大纲/);
+  currentLocale = "en";
+  for (const fn of [...localeListeners]) fn();
+  assert.match(rvLi.textContent, /Board/);
+  assert.match(rvLi.textContent, /Outline/);
+  for (const c of children) c.unload();
+  assert.equal(localeListeners.size, 0, "Reading View locale listeners must unsubscribe cleanly on unload");
+
+  // 4. 5B P2-2: ProgressStripWidget wraps children in `.spiral-day-cm-progress-strip__inner`
+  const mainTsSource = readFileSync("src/main.ts", "utf8");
+  assert.equal(mainTsSource.includes("contentWindow?.print"), false, "5B P1-1: Must NEVER call blocking iframe.contentWindow.print()");
+  assert.equal(mainTsSource.includes("iframe.srcdoc"), false, "5B P1-1: Must NOT spawn hidden print iframe.srcdoc");
+
+  const journalDocField = createJournalDocField(() => "2026-12-01.md");
+  const stripState = EditorState.create({
+    doc: "- DOING Active task ^blk-strip\n",
+    selection: { anchor: 0 },
+    extensions: [
+      journalDocField,
+      createInlineWidgetsExtension({
+        journalDocField,
+        getActiveFilePath: () => "2026-12-01.md",
+        getActiveSessions: () => [
+          {
+            sessionId: "s-strip",
+            provider: "claude",
+            title: "Active task",
+            status: "running",
+            boundBlockId: "blk-strip",
+            startedAtEpochMs: 1_000,
+            lastActiveAtEpochMs: 2_000,
+            activeMinutes: 1,
+            usage: { totalTokens: 540_000 },
+            rounds: [{ roundNumber: 1, userPrompt: "run", taskSummary: "18ms", conclusion: "18ms", toolCalls: [] }],
+            toolCalls: [],
+            mergedSourceSessionIds: ["s-strip"],
+            subsessionCount: 0,
+          },
+        ],
+        getDispatchJobs: () => [],
+        onDispatchLine: () => undefined,
+      }),
+    ],
+  });
+  const fakeView = { dom: doc.createElement("div") };
+  const origDoc = globalThis.document;
+  Object.defineProperty(globalThis, "document", { value: doc, configurable: true });
+  try {
+    let foundInnerFlex = false;
+    for (const facetVal of stripState.facet(EditorView.decorations)) {
+      const decoSet = typeof facetVal === "function" ? undefined : facetVal;
+      if (!decoSet) continue;
+      const iter = decoSet.iter();
+      while (iter.value) {
+        const spec = iter.value.spec as { widget?: { toDOM?: (v: unknown) => MiniElement } };
+        if (spec.widget?.toDOM) {
+          const dom = spec.widget.toDOM(fakeView);
+          if (dom.className.includes("spiral-day-cm-progress-strip") && dom.querySelector(".spiral-day-cm-progress-strip__inner")) {
+            foundInnerFlex = true;
+          }
+        }
+        iter.next();
+      }
+    }
+    assert.equal(foundInnerFlex, true, "ProgressStripWidget must render .spiral-day-cm-progress-strip__inner");
+  } finally {
+    Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true });
+  }
 });

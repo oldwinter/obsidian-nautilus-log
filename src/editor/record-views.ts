@@ -1,11 +1,11 @@
 import { StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
-import type { MarkdownPostProcessor } from "obsidian";
+import type { MarkdownPostProcessor, MarkdownRenderChild } from "obsidian";
 import { parseStructuredRoundChild } from "../core/grammar-v2";
 import { formatMetricTokens } from "../core/metrics";
 import { detectLineEnding } from "../core/text-lines";
 import type { JournalDocument, JournalRoundRecord, JournalTaskNode, RecordViewMode } from "../core/v2-types";
-import { kanbanNamespace, type KanbanMessages } from "./fractal-kanban";
+import { kanbanNamespace, type KanbanMessages, type ReadingViewRenderChildFactory } from "./fractal-kanban";
 import {
   createJournalDocField,
   refreshJournalWidgetsEffect,
@@ -18,7 +18,7 @@ import type {
   BlockWriteQueue,
   JournalTextPort,
 } from "../workspace/block-write-queue";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
 
 export const refreshRecordViewsEffect = StateEffect.define<void>();
 
@@ -28,6 +28,8 @@ export interface RecordBlockViewState {
   readonly mode: RecordViewMode;
   readonly collapsed: boolean;
 }
+
+const MAX_RECORD_VIEW_STATE_ENTRIES = 500;
 
 /**
  * Pure ephemeral UI state store for per-block 4-View Record Display & Collapse (`M09`).
@@ -55,9 +57,18 @@ export class RecordViewStateStore {
     return this.#state.get(key) ?? Object.freeze({ mode: this.#defaultMode, collapsed: false });
   }
 
+  #setBounded(key: string, value: RecordBlockViewState): void {
+    if (this.#state.has(key)) this.#state.delete(key);
+    else if (this.#state.size >= MAX_RECORD_VIEW_STATE_ENTRIES) {
+      const oldest = this.#state.keys().next().value;
+      if (oldest !== undefined) this.#state.delete(oldest);
+    }
+    this.#state.set(key, value);
+  }
+
   setMode(key: string, mode: RecordViewMode): RecordBlockViewState {
     const next = Object.freeze({ ...this.get(key), mode });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -65,7 +76,7 @@ export class RecordViewStateStore {
   toggleCollapsed(key: string): RecordBlockViewState {
     const current = this.get(key);
     const next = Object.freeze({ ...current, collapsed: !current.collapsed });
-    this.#state.set(key, next);
+    this.#setBounded(key, next);
     this.#emit();
     return next;
   }
@@ -112,8 +123,13 @@ function escapeHtml(raw: string): string {
 }
 
 function escapeCsvCell(raw: string): string {
-  const escaped = raw.replaceAll('"', '""');
+  const neutralized = /^[\s\t\r\n]*[=+\-@]|^[\t\r]/.test(raw) ? `'${raw}` : raw;
+  const escaped = neutralized.replaceAll('"', '""');
   return /[",\n\r]/.test(escaped) ? `"${escaped}"` : escaped;
+}
+
+function sanitizeMarkdownTableCell(raw: string): string {
+  return raw.replace(/\r?\n/g, "<br>").replaceAll("|", "\\|");
 }
 
 function exportMessages(locale?: string): KanbanMessages {
@@ -131,7 +147,7 @@ export function exportRoundsAsMarkdown(task: JournalTaskNode, locale?: string): 
     `| ${m.t("kanban", "records.colRound")} | ${m.t("kanban", "records.colTask")} | ${m.t("kanban", "records.colConclusion")} | ${m.t("kanban", "records.colTokens")} | ${m.t("kanban", "records.colPinned")} |`,
     "| --- | --- | --- | --- | --- |",
     ...task.rounds.map((r) =>
-      `| #${r.roundNumber} | ${r.taskSummary.replaceAll("|", "\\|")} | ${r.conclusion.replaceAll("|", "\\|")} | ${r.tokens !== undefined ? formatMetricTokens(r.tokens) : "—"} | ${r.pinned ? "📌" : ""} |`,
+      `| #${r.roundNumber} | ${sanitizeMarkdownTableCell(r.taskSummary)} | ${sanitizeMarkdownTableCell(r.conclusion)} | ${r.tokens !== undefined ? formatMetricTokens(r.tokens) : "—"} | ${r.pinned ? "📌" : ""} |`,
     ),
     "",
   ];
@@ -222,6 +238,7 @@ export function exportRoundsByFormat(
 export function toggleRoundPinInMarkdown(
   markdown: string,
   roundLineNumber: number,
+  expectedLineText?: string,
 ): BlockMutationTransformResult<Readonly<{ readonly pinned: boolean }>> {
   const eol = detectLineEnding(markdown);
   const lines = markdown.split(/\r?\n/);
@@ -229,16 +246,33 @@ export function toggleRoundPinInMarkdown(
     return Object.freeze({ ok: false, code: "line-out-of-range" });
   }
   const raw = lines[roundLineNumber]!;
+  if (expectedLineText !== undefined && raw !== expectedLineText) {
+    return Object.freeze({ ok: false, code: "source-changed" });
+  }
   const parsed = parseStructuredRoundChild(raw, roundLineNumber);
   if (!parsed) return Object.freeze({ ok: false, code: "invalid-target" });
+
+  const blockMatch = /([ \t]+\^[A-Za-z0-9-]+)?[ \t]*$/.exec(raw);
+  const blockSuffix = blockMatch?.[1] ?? "";
+  const bodyPart = raw.slice(0, raw.length - (blockMatch?.[0].length ?? 0)).trimEnd();
 
   let nextLine: string;
   let pinned: boolean;
   if (parsed.pinned) {
-    nextLine = raw.replace(/\s*📌/g, "").trimEnd();
+    const strippedTrailing = bodyPart.replace(/[ \t]+📌$/, "");
+    const nextBody =
+      strippedTrailing !== bodyPart
+        ? strippedTrailing.trimEnd()
+        : bodyPart
+            .replace(
+              /[ \t]+📌(?=[ \t]+(?:(?:·[ \t]+)?(?:[0-9]+(?:\.[0-9]+)?[kKmM](?:[ \t]*tok(?:ens?)?)?|\[\[[^\]]+\]\])[ \t]*)+$)/,
+              "",
+            )
+            .trimEnd();
+    nextLine = `${nextBody}${blockSuffix}`;
     pinned = false;
   } else {
-    nextLine = `${raw.trimEnd()} 📌`;
+    nextLine = `${bodyPart} 📌${blockSuffix}`;
     pinned = true;
   }
   lines[roundLineNumber] = nextLine;
@@ -255,8 +289,11 @@ export async function toggleRoundPin(
   port: JournalTextPort,
   path: string,
   roundLineNumber: number,
+  expectedLineText?: string,
 ): Promise<BlockWriteOutcome<Readonly<{ readonly pinned: boolean }>>> {
-  return queue.mutate(port, path, (current) => toggleRoundPinInMarkdown(current, roundLineNumber));
+  return queue.mutate(port, path, (current) =>
+    toggleRoundPinInMarkdown(current, roundLineNumber, expectedLineText),
+  );
 }
 
 export interface RenderRecordViewOptions {
@@ -414,7 +451,49 @@ export function renderRecordViewWidget(
     return actions;
   };
 
+function appendPlainTextNode(doc: Document, parent: HTMLElement, text: string): void {
+  if (!text) return;
+  if (typeof doc.createTextNode === "function") {
+    parent.append(doc.createTextNode(text));
+    return;
+  }
+  const span = doc.createElement("span");
+  span.textContent = text;
+  parent.append(span);
+}
+
+/**
+ * Safely renders inline backtick code spans (`` `foo` ``) using real DOM text nodes and `<code>` elements.
+ * Zero `innerHTML` usage.
+ */
+function appendInlineFormattedText(doc: Document, parent: HTMLElement, text: string): void {
+  if (!text.includes("`")) {
+    appendPlainTextNode(doc, parent, text);
+    return;
+  }
+  const pattern = /`([^`\r\n]+)`/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      appendPlainTextNode(doc, parent, text.slice(lastIndex, match.index));
+    }
+    const code = doc.createElement("code");
+    code.className = "spiral-day-records__inline-code";
+    code.textContent = match[1]!;
+    parent.append(code);
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    appendPlainTextNode(doc, parent, text.slice(lastIndex));
+  }
+}
+
   // View body
+  const hasRowActions =
+    (!options.readOnly && Boolean(options.onTogglePin || options.onDelegateRound))
+    || Boolean(options.onOpenSession);
+
   if (state.mode === "table") {
     const table = doc.createElement("table");
     table.className = "spiral-day-records__table";
@@ -425,7 +504,7 @@ export function renderRecordViewWidget(
       messages.t("kanban", "records.colTask"),
       messages.t("kanban", "records.colConclusion"),
       messages.t("kanban", "records.colTokens"),
-      messages.t("kanban", "records.colActions"),
+      ...(hasRowActions ? [messages.t("kanban", "records.colActions")] : []),
     ];
     for (const h of headers) {
       const th = doc.createElement("th");
@@ -441,14 +520,18 @@ export function renderRecordViewWidget(
       const tdNum = doc.createElement("td");
       tdNum.textContent = `#${round.roundNumber}${round.pinned ? " 📌" : ""}`;
       const tdTask = doc.createElement("td");
-      tdTask.textContent = round.taskSummary;
+      appendInlineFormattedText(doc, tdTask, round.taskSummary);
       const tdConcl = doc.createElement("td");
-      tdConcl.textContent = round.conclusion || "—";
+      appendInlineFormattedText(doc, tdConcl, round.conclusion || "—");
       const tdTok = doc.createElement("td");
       tdTok.textContent = round.tokens !== undefined ? formatMetricTokens(round.tokens) : "—";
-      const tdAct = doc.createElement("td");
-      tdAct.append(makeRoundActions(round));
-      tr.append(tdNum, tdTask, tdConcl, tdTok, tdAct);
+      if (hasRowActions) {
+        const tdAct = doc.createElement("td");
+        tdAct.append(makeRoundActions(round));
+        tr.append(tdNum, tdTask, tdConcl, tdTok, tdAct);
+      } else {
+        tr.append(tdNum, tdTask, tdConcl, tdTok);
+      }
       tbody.append(tr);
     }
     table.append(thead, tbody);
@@ -463,15 +546,24 @@ export function renderRecordViewWidget(
       card.dataset.pinned = String(round.pinned);
       const head = doc.createElement("div");
       head.className = "spiral-day-records__card-head";
+      const headMeta = doc.createElement("span");
+      headMeta.className = "spiral-day-records__card-meta";
       const badge = doc.createElement("strong");
       badge.textContent = `#${round.roundNumber}${round.pinned ? " 📌" : ""}`;
-      head.append(badge, makeRoundActions(round));
+      headMeta.append(badge);
+      if (round.tokens !== undefined) {
+        const tokPill = doc.createElement("span");
+        tokPill.className = "spiral-day-records__token-pill";
+        tokPill.textContent = formatMetricTokens(round.tokens);
+        headMeta.append(tokPill);
+      }
+      head.append(headMeta, makeRoundActions(round));
       const taskP = doc.createElement("div");
       taskP.className = "spiral-day-records__card-task";
-      taskP.textContent = round.taskSummary;
+      appendInlineFormattedText(doc, taskP, round.taskSummary);
       const conclP = doc.createElement("div");
       conclP.className = "spiral-day-records__card-conclusion";
-      conclP.textContent = round.conclusion || "—";
+      appendInlineFormattedText(doc, conclP, round.conclusion || "—");
       card.append(head, taskP, conclP);
       grid.append(card);
     }
@@ -488,7 +580,22 @@ export function renderRecordViewWidget(
       dot.className = "spiral-day-records__timeline-dot";
       const content = doc.createElement("div");
       content.className = "spiral-day-records__timeline-body";
-      content.textContent = `#${round.roundNumber} ${round.taskSummary}${round.conclusion ? ` → ${round.conclusion}` : ""}`;
+      const prefix = doc.createElement("strong");
+      prefix.className = "spiral-day-records__timeline-num";
+      prefix.textContent = `#${round.roundNumber}${round.pinned ? " 📌" : ""} `;
+      content.append(prefix);
+      appendInlineFormattedText(doc, content, round.taskSummary);
+      if (round.conclusion) {
+        appendPlainTextNode(doc, content, " → ");
+        appendInlineFormattedText(doc, content, round.conclusion);
+      }
+      if (round.tokens !== undefined) {
+        const tokPill = doc.createElement("span");
+        tokPill.className = "spiral-day-records__token-pill";
+        tokPill.textContent = formatMetricTokens(round.tokens);
+        appendPlainTextNode(doc, content, " ");
+        content.append(tokPill);
+      }
       li.append(dot, content, makeRoundActions(round));
       list.append(li);
     }
@@ -502,7 +609,19 @@ export function renderRecordViewWidget(
       li.dataset.roundNumber = String(round.roundNumber);
       li.dataset.pinned = String(round.pinned);
       const text = doc.createElement("span");
-      text.textContent = `#${round.roundNumber}${round.pinned ? " 📌" : ""} ${round.taskSummary}${round.conclusion ? ` — ${round.conclusion}` : ""}`;
+      appendPlainTextNode(doc, text, `#${round.roundNumber}${round.pinned ? " 📌" : ""} `);
+      appendInlineFormattedText(doc, text, round.taskSummary);
+      if (round.conclusion) {
+        appendPlainTextNode(doc, text, " — ");
+        appendInlineFormattedText(doc, text, round.conclusion);
+      }
+      if (round.tokens !== undefined) {
+        const tokPill = doc.createElement("span");
+        tokPill.className = "spiral-day-records__token-pill";
+        tokPill.textContent = formatMetricTokens(round.tokens);
+        appendPlainTextNode(doc, text, " ");
+        text.append(tokPill);
+      }
       li.append(text, makeRoundActions(round));
       ul.append(li);
     }
@@ -521,6 +640,12 @@ export interface RecordViewsExtensionDependencies {
   readonly onOpenSession?: (task: JournalTaskNode) => void | Promise<void>;
   readonly onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>;
   readonly journalDocField?: StateField<JournalDocument>;
+  readonly livePreviewField?: StateField<boolean>;
+}
+
+function isRecordViewSourceMode(state: EditorState, livePreviewField?: StateField<boolean>): boolean {
+  if (!livePreviewField) return false;
+  return state.field(livePreviewField, false) === false;
 }
 
 class RecordViewWidget extends WidgetType {
@@ -586,30 +711,41 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
   const ownDocField = deps.journalDocField ? undefined : createJournalDocField(deps.getActiveFilePath);
   const docField = deps.journalDocField ?? ownDocField!;
 
-  const buildDecorations = (state: EditorState): DecorationSet => {
+  interface RecordViewsFieldState {
+    readonly decorations: DecorationSet;
+    readonly replaceRanges: readonly Readonly<{ readonly from: number; readonly to: number }>[];
+  }
+
+  const buildDecorations = (state: EditorState): RecordViewsFieldState => {
+    if (isRecordViewSourceMode(state, deps.livePreviewField)) {
+      return { decorations: Decoration.none, replaceRanges: [] };
+    }
     const doc =
       state.field(docField, false)
-      ?? parseJournalDocument(deps.getActiveFilePath() ?? "", state.doc.toString());
+      ?? parseJournalDocumentCached(deps.getActiveFilePath() ?? "", state.doc.toString());
     const path = doc.path;
     const tasksWithRounds: JournalTaskNode[] = [];
     walkTasksWithRounds(doc.tasks, tasksWithRounds);
 
     const widgets: Array<{ from: number; to: number; dec: Decoration }> = [];
+    const replaceRanges: Array<Readonly<{ readonly from: number; readonly to: number }>> = [];
     for (const task of tasksWithRounds) {
       const oneBased = task.lineNumber + 1;
       if (oneBased < 1 || oneBased > state.doc.lines) continue;
       const line = state.doc.line(oneBased);
       const key = RecordViewStateStore.keyFor(path, task);
       const st = deps.stateStore.get(key);
-      // In expanded Outline mode, show only the compact toolbar and let Obsidian's native ①/②/③ lines be the outline.
+      // In expanded Outline mode, show only the compact toolbar directly above the first round line
+      // so the toolbar stays anchored in one spot (below ⏱/🔗) across all mode switches.
       // In Table/Cards/Timeline or Collapsed mode, replace the raw ①/②/③ round lines in-place when cursor is away.
+      const locale = deps.getLocale();
       const toolbarOnly = !st.collapsed && st.mode === "outline";
-      const sig = `${key}|${st.mode}|${st.collapsed}|${toolbarOnly}|${task.rounds.map((r) => `${r.roundNumber}:${r.pinned}:${r.conclusion}`).join("|")}`;
+      const sig = `${key}|L${task.lineNumber}|${locale}|${st.mode}|${st.collapsed}|${toolbarOnly}|${task.rounds.map((r) => `L${r.lineNumber}:${r.roundNumber}:${r.pinned}:${r.tokens ?? ""}:${r.taskSummary}:${r.conclusion}`).join("|")}`;
       const renderOpts: RenderRecordViewOptions = {
         path,
         task,
         stateStore: deps.stateStore,
-        locale: deps.getLocale(),
+        locale,
         ...(toolbarOnly ? { toolbarOnly: true } : {}),
         onTogglePin: (round) => deps.onTogglePin(path, round),
         ...(deps.onDelegateRound ? { onDelegateRound: deps.onDelegateRound } : {}),
@@ -617,13 +753,25 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
         ...(deps.onExport ? { onExport: deps.onExport } : {}),
       };
 
-      const replaceRange = !toolbarOnly ? computeContiguousRoundsReplaceRange(state, task) : undefined;
+      const roundRange = computeContiguousRoundsReplaceRange(state, task);
+      const replaceRange = !toolbarOnly ? roundRange : undefined;
+      if (replaceRange) replaceRanges.push(replaceRange);
       if (!toolbarOnly && replaceRange && !selectionOverlapsRange(state, replaceRange.from, replaceRange.to)) {
         widgets.push({
           from: replaceRange.from,
           to: replaceRange.to,
           dec: Decoration.replace({
             widget: new RecordViewWidget(renderOpts, sig),
+            block: true,
+          }),
+        });
+      } else if (roundRange) {
+        widgets.push({
+          from: roundRange.from,
+          to: roundRange.from,
+          dec: Decoration.widget({
+            widget: new RecordViewWidget(renderOpts, sig),
+            side: -1,
             block: true,
           }),
         });
@@ -641,16 +789,25 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
     }
 
     widgets.sort((a, b) => a.from - b.from || a.to - b.to);
-    return Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true);
+    return {
+      decorations: Decoration.set(widgets.map((w) => w.dec.range(w.from, w.to)), true),
+      replaceRanges,
+    };
   };
 
-  const decorationField = StateField.define<DecorationSet>({
+  const decorationField = StateField.define<RecordViewsFieldState>({
     create(state) {
       return buildDecorations(state);
     },
-    update(decorations, tr) {
+    update(prev, tr) {
+      const wasSource = isRecordViewSourceMode(tr.startState, deps.livePreviewField);
+      const nowSource = isRecordViewSourceMode(tr.state, deps.livePreviewField);
+      if (nowSource) {
+        return wasSource ? prev : { decorations: Decoration.none, replaceRanges: [] };
+      }
       const shouldRefresh =
-        tr.docChanged
+        wasSource !== nowSource
+        || tr.docChanged
         || tr.effects.some(
           (effect) =>
             effect.is(refreshRecordViewsEffect)
@@ -658,12 +815,21 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
             || effect.is(setJournalPathEffect),
         );
       if (shouldRefresh) return buildDecorations(tr.state);
-      if (tr.selection && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)) {
-        return buildDecorations(tr.state);
+      if (
+        tr.selection
+        && prev.replaceRanges.length > 0
+        && selectionLineSignature(tr.startState) !== selectionLineSignature(tr.state)
+      ) {
+        for (let i = 0; i < prev.replaceRanges.length; i += 1) {
+          const r = prev.replaceRanges[i]!;
+          if (selectionOverlapsRange(tr.startState, r.from, r.to) !== selectionOverlapsRange(tr.state, r.from, r.to)) {
+            return buildDecorations(tr.state);
+          }
+        }
       }
-      return decorations;
+      return prev;
     },
-    provide: (field) => EditorView.decorations.from(field),
+    provide: (field) => EditorView.decorations.from(field, (value) => value.decorations),
   });
 
   const storeBridge = ViewPlugin.fromClass(
@@ -694,18 +860,124 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
   return [...(ownDocField ? [ownDocField] : []), decorationField, storeBridge];
 }
 
+const READING_ROUND_PREFIX_RE = /^(?:[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t])/;
+
+function isInsideNestedEmbedEl(node: HTMLElement, root: HTMLElement): boolean {
+  let cur = node.parentElement;
+  while (cur && cur !== root) {
+    if (
+      cur.classList?.contains("internal-embed")
+      || cur.classList?.contains("markdown-embed")
+    ) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function leadingTextOfLi(li: Element): string {
+  const parts: string[] = [];
+  for (const child of Array.from(li.childNodes ?? [])) {
+    if (child.nodeType === 3) {
+      parts.push(child.textContent ?? "");
+    } else if (child.nodeType === 1) {
+      const el = child as HTMLElement;
+      const tag = el.tagName?.toUpperCase?.() ?? "";
+      if (el.classList?.contains("list-bullet") || el.classList?.contains("list-collapse-indicator")) {
+        continue;
+      }
+      if (tag === "UL" || tag === "OL" || tag === "DIV") break;
+      parts.push(el.textContent ?? "");
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function findMatchingRecordTaskLi(
+  root: HTMLElement,
+  task: JournalTaskNode,
+  lineStart: number,
+  usedLis: Set<HTMLElement>,
+): HTMLElement | undefined {
+  if (typeof root.querySelectorAll !== "function") return undefined;
+  const listItems = Array.from(root.querySelectorAll("li")).filter(
+    (li) => !usedLis.has(li) && !isInsideNestedEmbedEl(li, root),
+  );
+  if (listItems.length === 0) return undefined;
+
+  for (const li of listItems) {
+    if (typeof li.getAttribute !== "function") break;
+    const dataLine = li.getAttribute("data-line");
+    if (dataLine === null) continue;
+    const parsedLine = Number.parseInt(dataLine, 10);
+    if (parsedLine === task.lineNumber || parsedLine === task.lineNumber - lineStart) {
+      usedLis.add(li);
+      return li;
+    }
+  }
+
+  const needle = task.title.trim().toLowerCase();
+  if (!needle) return undefined;
+  for (const li of listItems) {
+    const leading = leadingTextOfLi(li).toLowerCase();
+    if (leading.includes(needle)) {
+      usedLis.add(li);
+      return li;
+    }
+  }
+  return undefined;
+}
+
+function findRoundListItems(parentLi: HTMLElement | undefined): {
+  readonly childList?: Element;
+  readonly firstRoundLi?: Element;
+  readonly roundLis: readonly Element[];
+} {
+  if (!parentLi) return { roundLis: [] };
+  const roundLis: Element[] = [];
+  let childList: Element | undefined;
+  let firstRoundLi: Element | undefined;
+  for (const child of Array.from(parentLi.children ?? [])) {
+    if (child.tagName?.toUpperCase?.() !== "UL") continue;
+    for (const li of Array.from(child.children ?? [])) {
+      if (li.tagName?.toUpperCase?.() !== "LI") continue;
+      if (READING_ROUND_PREFIX_RE.test(leadingTextOfLi(li))) {
+        if (!childList) childList = child;
+        if (!firstRoundLi) firstRoundLi = li;
+        roundLis.push(li);
+      }
+    }
+  }
+  return {
+    ...(childList ? { childList } : {}),
+    ...(firstRoundLi ? { firstRoundLi } : {}),
+    roundLis,
+  };
+}
+
+function setRecordHostChild(host: HTMLElement, nextChild: HTMLElement): void {
+  for (const existing of Array.from(host.childNodes ?? [])) {
+    (existing as unknown as { remove?: () => void }).remove?.();
+  }
+  host.append(nextChild);
+}
+
 /**
- * Reading View MarkdownPostProcessor rendering read-only 4-View record widgets strictly
- * for tasks whose source line lies within the rendered section `[lineStart, lineEnd]`.
+ * Reading View MarkdownPostProcessor rendering live-interactive 4-View record widgets
+ * anchored directly inside each owning task `<li>` (above its round bullets, below `⏱`/`🔗`).
  */
 export function createRecordViewsPostProcessor(
   stateStore: RecordViewStateStore,
   getLocale: () => string,
+  createRenderChild?: ReadingViewRenderChildFactory,
+  onExport?: (format: RecordExportFormat, content: string, task: JournalTaskNode) => void | Promise<void>,
+  subscribeLocale?: (listener: () => void) => () => void,
 ): MarkdownPostProcessor {
   return (element, ctx) => {
     const section = ctx.getSectionInfo(element);
     if (!section) return;
-    const doc = parseJournalDocument(ctx.sourcePath, section.text);
+    const doc = parseJournalDocumentCached(ctx.sourcePath, section.text);
     const allTasksWithRounds: JournalTaskNode[] = [];
     walkTasksWithRounds(doc.tasks, allTasksWithRounds);
     const hasBounds = Number.isInteger(section.lineStart) && Number.isInteger(section.lineEnd);
@@ -713,16 +985,73 @@ export function createRecordViewsPostProcessor(
       (task) => !hasBounds || (task.lineNumber >= section.lineStart && task.lineNumber <= section.lineEnd),
     );
     if (matchedTasks.length === 0) return;
-    const locale = getLocale();
+
+    const usedLis = new Set<HTMLElement>();
     for (const task of matchedTasks) {
-      const widget = renderRecordViewWidget(element.ownerDocument, {
-        path: ctx.sourcePath,
-        task,
-        stateStore,
-        locale,
-        readOnly: true,
-      });
-      element.append(widget);
+      const matchedLi = findMatchingRecordTaskLi(element, task, section.lineStart ?? 0, usedLis);
+      const { childList, firstRoundLi, roundLis } = findRoundListItems(matchedLi);
+      const host = element.ownerDocument.createElement("div");
+      host.className = "spiral-day-rv-records-host";
+
+      if (childList && firstRoundLi && typeof childList.insertBefore === "function") {
+        childList.insertBefore(host, firstRoundLi);
+      } else if (matchedLi) {
+        matchedLi.append(host);
+      } else {
+        element.append(host);
+      }
+
+      const key = RecordViewStateStore.keyFor(ctx.sourcePath, task);
+      const renderIntoHost = (): void => {
+        const st = stateStore.get(key);
+        const hasRawRoundLis = roundLis.length > 0;
+        const toolbarOnly = hasRawRoundLis && !st.collapsed && st.mode === "outline";
+        const widget = renderRecordViewWidget(element.ownerDocument, {
+          path: ctx.sourcePath,
+          task,
+          stateStore,
+          locale: getLocale(),
+          readOnly: true,
+          ...(toolbarOnly ? { toolbarOnly: true } : {}),
+          ...(onExport ? { onExport } : {}),
+        });
+        setRecordHostChild(host, widget);
+        const hideRawRounds = !toolbarOnly;
+        for (const rLi of roundLis) {
+          if (hideRawRounds) rLi.classList?.add("spiral-day-rv-hidden");
+          else rLi.classList?.remove("spiral-day-rv-hidden");
+        }
+      };
+
+      renderIntoHost();
+      if (typeof ctx.addChild === "function") {
+        let unsubStore: (() => void) | undefined;
+        let unsubLocale: (() => void) | undefined;
+        const onLoad = (): void => {
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = stateStore.subscribe(renderIntoHost);
+          unsubLocale = subscribeLocale?.(renderIntoHost);
+        };
+        const onUnload = (): void => {
+          unsubStore?.();
+          unsubLocale?.();
+          unsubStore = undefined;
+          unsubLocale = undefined;
+        };
+        if (createRenderChild) {
+          ctx.addChild(createRenderChild(host, onLoad, onUnload));
+        } else {
+          onLoad();
+          ctx.addChild({
+            containerEl: host,
+            onload: onLoad,
+            onunload: onUnload,
+            load: onLoad,
+            unload: onUnload,
+          } as unknown as MarkdownRenderChild);
+        }
+      }
     }
   };
 }

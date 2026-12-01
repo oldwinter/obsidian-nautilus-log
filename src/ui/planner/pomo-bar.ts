@@ -80,6 +80,7 @@ export interface V2HeaderStackOptions {
   readonly pomodoro: PomodoroProjection;
   readonly defaultCustomMinutes: number;
   readonly onStartPomodoro?: (preset: PomodoroPreset, customMinutes?: number) => void;
+  readonly onTogglePausePomodoro?: () => void;
   readonly onStopPomodoro?: () => void;
   readonly onJumpToLine?: (path: string, lineNumber: number) => void;
   readonly onSelectSession?: (span: PackedInnerTrackSpan) => void;
@@ -88,6 +89,7 @@ export interface V2HeaderStackOptions {
 export interface RenderedV2HeaderStack {
   readonly element: HTMLElement;
   updateHoveredSpan(span: PackedInnerTrackSpan | null): void;
+  updatePomodoroCountdown?(projection: PomodoroProjection): void;
   readonly cleanup: () => void;
 }
 
@@ -129,7 +131,9 @@ export function renderV2HeaderStack(
   if (nextMainline) {
     const nextBtn = el(doc, "button", "spiral-day-v2__mainline-next");
     nextBtn.type = "button";
-    nextBtn.textContent = messages.t("planner", "v2.mainlineNext", { title: nextMainline.title });
+    const nextLabel = messages.t("planner", "v2.mainlineNext", { title: nextMainline.title });
+    nextBtn.textContent = nextLabel;
+    nextBtn.title = nextLabel;
     const onNextClick = (): void => {
       options.onJumpToLine?.(nextMainline.path, nextMainline.lineNumber);
     };
@@ -179,14 +183,21 @@ export function renderV2HeaderStack(
   // 3. Compact Pomodoro Preset / Active Countdown Bar
   const pomoBar = el(doc, "div", "spiral-day-v2__pomo-bar");
   pomoBar.dataset.active = String(options.pomodoro.active);
+  pomoBar.dataset.paused = String(Boolean(options.pomodoro.paused));
+  let activeCountdownEl: HTMLSpanElement | undefined;
+  const formatActiveCountdownText = (pomo: PomodoroProjection): string => {
+    const endLabel = pomo.plannedEndMinutesOfDay !== null
+      ? formatClockHHMM(pomo.plannedEndMinutesOfDay)
+      : "--:--";
+    const taskPart = pomo.boundTask ? ` · ${pomo.boundTask.title}` : "";
+    const prefix = pomo.paused ? "⏸" : "🍅";
+    return `${prefix} ${pomo.countdownLabel} → ${endLabel}${taskPart}`;
+  };
 
   if (options.pomodoro.active) {
     const status = el(doc, "span", "spiral-day-v2__pomo-countdown");
-    const endLabel = options.pomodoro.plannedEndMinutesOfDay !== null
-      ? formatClockHHMM(options.pomodoro.plannedEndMinutesOfDay)
-      : "--:--";
-    const taskPart = options.pomodoro.boundTask ? ` · ${options.pomodoro.boundTask.title}` : "";
-    status.textContent = `🍅 ${options.pomodoro.countdownLabel} → ${endLabel}${taskPart}`;
+    status.textContent = formatActiveCountdownText(options.pomodoro);
+    activeCountdownEl = status;
     pomoBar.append(status);
 
     if (options.pomodoro.overlappingFixedEvents.length > 0) {
@@ -197,6 +208,21 @@ export function renderV2HeaderStack(
       pomoBar.append(overlap);
     }
 
+    const actions = el(doc, "div", "spiral-day-v2__pomo-actions");
+    if (options.onTogglePausePomodoro) {
+      const pauseBtn = el(doc, "button", "spiral-day-v2__pomo-btn spiral-day-v2__pomo-btn--pause");
+      pauseBtn.type = "button";
+      pauseBtn.dataset.pomoAction = options.pomodoro.paused ? "resume" : "pause";
+      pauseBtn.textContent = messages.t(
+        "planner",
+        options.pomodoro.paused ? "v2.pomoResume" : "v2.pomoPause",
+      );
+      const onPauseToggle = (): void => options.onTogglePausePomodoro?.();
+      pauseBtn.addEventListener("click", onPauseToggle);
+      cleanups.push(() => pauseBtn.removeEventListener("click", onPauseToggle));
+      actions.append(pauseBtn);
+    }
+
     const stopBtn = el(doc, "button", "spiral-day-v2__pomo-btn spiral-day-v2__pomo-btn--stop");
     stopBtn.type = "button";
     stopBtn.dataset.pomoAction = "stop";
@@ -204,7 +230,8 @@ export function renderV2HeaderStack(
     const onStop = (): void => options.onStopPomodoro?.();
     stopBtn.addEventListener("click", onStop);
     cleanups.push(() => stopBtn.removeEventListener("click", onStop));
-    pomoBar.append(stopBtn);
+    actions.append(stopBtn);
+    pomoBar.append(actions);
   } else {
     let selectedPreset: PomodoroPreset = 25;
     let customMinutes = options.defaultCustomMinutes;
@@ -238,6 +265,7 @@ export function renderV2HeaderStack(
       const onClick = (): void => {
         selectedPreset = preset;
         syncPresetSelection();
+        if (preset === "custom") customInput.focus();
       };
       btn.addEventListener("click", onClick);
       cleanups.push(() => btn.removeEventListener("click", onClick));
@@ -254,17 +282,28 @@ export function renderV2HeaderStack(
       const parsed = Number.parseInt(customInput.value, 10);
       if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 180) customMinutes = parsed;
     };
+    const onStart = (): void => {
+      onInput();
+      options.onStartPomodoro?.(selectedPreset, selectedPreset === "custom" ? customMinutes : undefined);
+    };
+    const onCustomKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        onStart();
+      }
+    };
     customInput.addEventListener("input", onInput);
-    cleanups.push(() => customInput.removeEventListener("input", onInput));
+    customInput.addEventListener("keydown", onCustomKeyDown);
+    cleanups.push(() => {
+      customInput.removeEventListener("input", onInput);
+      customInput.removeEventListener("keydown", onCustomKeyDown);
+    });
 
     const startBtn = el(doc, "button", "spiral-day-v2__pomo-btn spiral-day-v2__pomo-btn--start");
     startBtn.type = "button";
     startBtn.dataset.pomoAction = "start";
     startBtn.textContent = "▶";
     startBtn.setAttribute("aria-label", messages.t("planner", "v2.pomoStart"));
-    const onStart = (): void => {
-      options.onStartPomodoro?.(selectedPreset, selectedPreset === "custom" ? customMinutes : undefined);
-    };
     startBtn.addEventListener("click", onStart);
     cleanups.push(() => startBtn.removeEventListener("click", onStart));
     pomoBar.append(startBtn);
@@ -307,6 +346,11 @@ export function renderV2HeaderStack(
   return Object.freeze({
     element: stack,
     updateHoveredSpan,
+    updatePomodoroCountdown: (nextPomo: PomodoroProjection) => {
+      if (activeCountdownEl) {
+        activeCountdownEl.textContent = formatActiveCountdownText(nextPomo);
+      }
+    },
     cleanup: () => {
       detailCleanup?.();
       detailCleanup = undefined;

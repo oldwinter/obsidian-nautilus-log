@@ -94,10 +94,11 @@ test("normalizeLineOnLeave atomically normalizes fuzzy priorities on line blur v
   const port = new MemoryJournalTextPort({
     "2026-12-01.md": [
       "## todos:",
-      "- todo a Fix parser edge case",
+      "- todo A Fix parser edge case",
       "- todoa Write release notes",
-      "- [ ] b Review PR",
-      "- c Clean temp files",
+      "- [ ] B Review PR",
+      "- C Clean temp files",
+      "- [ ] a quick follow-up",
     ].join("\n"),
   });
   const queue = new BlockWriteQueue();
@@ -106,12 +107,14 @@ test("normalizeLineOnLeave atomically normalizes fuzzy priorities on line blur v
   assert.equal((await normalizeLineOnLeave(queue, port, "2026-12-01.md", 2, true)).ok, true);
   assert.equal((await normalizeLineOnLeave(queue, port, "2026-12-01.md", 3, true)).ok, true);
   assert.equal((await normalizeLineOnLeave(queue, port, "2026-12-01.md", 4, true)).ok, true);
+  assert.equal((await normalizeLineOnLeave(queue, port, "2026-12-01.md", 5, true)).ok, true);
 
   const updated = port.snapshot("2026-12-01.md")!.split("\n");
   assert.equal(updated[1], "- TODO [#A] Fix parser edge case");
   assert.equal(updated[2], "- TODO [#A] Write release notes");
   assert.equal(updated[3], "- [ ] [#B] Review PR");
   assert.equal(updated[4], "- TODO [#C] Clean temp files");
+  assert.equal(updated[5], "- [ ] a quick follow-up");
 });
 
 test("collectInlineDecorationsModel builds 10-state badges, priority squares, row-end handles, and ASCII progress strips", () => {

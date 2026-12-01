@@ -62,6 +62,11 @@ const DEFAULT_MAX_DEPTH = 6;
 const DEFAULT_MAX_FILES = 2_000;
 
 interface ZlibModuleLike {
+  readonly zstdDecompress?: (
+    buffer: Uint8Array,
+    options: Readonly<{ readonly maxOutputLength?: number }>,
+    callback: (error: Error | null, result: Buffer) => void,
+  ) => void;
   readonly zstdDecompressSync?: (
     buffer: Uint8Array,
     options?: Readonly<{ readonly maxOutputLength?: number }>,
@@ -74,14 +79,60 @@ interface SqliteStatementLike {
 
 interface SqliteDatabaseLike {
   prepare(sql: string): SqliteStatementLike;
+  exec?(sql: string): void;
   close(): void;
 }
 
 interface SqliteModuleLike {
   readonly DatabaseSync?: new (
     location: string,
-    options?: Readonly<{ readonly readOnly?: boolean; readonly open?: boolean }>,
+    options?: Readonly<{ readonly readOnly?: boolean; readonly open?: boolean; readonly timeout?: number }>,
   ) => SqliteDatabaseLike;
+}
+
+let cachedZlibModPromise: Promise<ZlibModuleLike | undefined> | undefined;
+function loadZlibModule(): Promise<ZlibModuleLike | undefined> {
+  if (!cachedZlibModPromise) {
+    cachedZlibModPromise = (import("node:zlib") as Promise<unknown>)
+      .then((mod) => mod as ZlibModuleLike)
+      .catch(() => undefined);
+  }
+  return cachedZlibModPromise;
+}
+
+let cachedSqliteModPromise: Promise<SqliteModuleLike | undefined> | undefined;
+function loadSqliteModule(): Promise<SqliteModuleLike | undefined> {
+  if (!cachedSqliteModPromise) {
+    cachedSqliteModPromise = (import("node:sqlite") as Promise<unknown>)
+      .then((mod) => mod as SqliteModuleLike)
+      .catch(() => undefined);
+  }
+  return cachedSqliteModPromise;
+}
+
+/**
+ * Returns a byte length <= `length` that does not split a trailing incomplete multi-byte
+ * UTF-8 sequence when reading a non-EOF slice of a file (`P1-9`).
+ */
+export function trimIncompleteTrailingUtf8(
+  buffer: Uint8Array,
+  length: number,
+  isEof: boolean,
+): number {
+  if (isEof || length <= 0) return Math.max(0, length);
+  let leadIdx = length - 1;
+  while (leadIdx >= 0 && length - leadIdx < 4 && (buffer[leadIdx]! & 0xc0) === 0x80) {
+    leadIdx -= 1;
+  }
+  if (leadIdx <= 0) return length;
+  const lead = buffer[leadIdx]!;
+  let expectedLen = 1;
+  if ((lead & 0x80) === 0x00) expectedLen = 1;
+  else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  const available = length - leadIdx;
+  return available < expectedLen ? leadIdx : length;
 }
 
 function detectPlatform(): HostPlatform {
@@ -244,11 +295,17 @@ export function createDesktopHostPort(): LocalHostPort {
       try {
         const info = await fsp.stat(targetPath);
         if (!info.isFile() || info.size > safeMaxBytes) return undefined;
-        let zlibMod: ZlibModuleLike | undefined;
-        try {
-          zlibMod = (await import("node:zlib")) as unknown as ZlibModuleLike;
-        } catch {
-          zlibMod = undefined;
+        const zlibMod = await loadZlibModule();
+        if (typeof zlibMod?.zstdDecompress === "function") {
+          const compressed = await fsp.readFile(targetPath);
+          if (compressed.length > safeMaxBytes) return undefined;
+          const out = await new Promise<Buffer>((resolve, reject) => {
+            zlibMod.zstdDecompress!(compressed, { maxOutputLength: safeMaxBytes }, (err, result) => {
+              if (err) reject(err);
+              else resolve(result);
+            });
+          });
+          return out.toString("utf8");
         }
         if (typeof zlibMod?.zstdDecompressSync === "function") {
           const compressed = await fsp.readFile(targetPath);
@@ -294,10 +351,12 @@ export function createDesktopHostPort(): LocalHostPort {
         }
         const buffer = Buffer.allocUnsafe(toRead);
         const { bytesRead } = await handle.read(buffer, 0, toRead, startOffset);
+        const reachedEof = startOffset + bytesRead >= info.size;
+        const safeBytesRead = trimIncompleteTrailingUtf8(buffer, bytesRead, reachedEof);
         return Object.freeze({
-          text: buffer.subarray(0, bytesRead).toString("utf8"),
-          bytesRead,
-          nextOffsetBytes: startOffset + bytesRead,
+          text: buffer.subarray(0, safeBytesRead).toString("utf8"),
+          bytesRead: safeBytesRead,
+          nextOffsetBytes: startOffset + safeBytesRead,
           totalSizeBytes: info.size,
           mtimeMs: info.mtimeMs,
           truncated,
@@ -329,14 +388,30 @@ export function createDesktopHostPort(): LocalHostPort {
     async readdir(dirPath: string): Promise<readonly HostDirEntry[]> {
       try {
         const entries = await fsp.readdir(dirPath, { withFileTypes: true });
-        const result: HostDirEntry[] = entries.map((entry) =>
-          Object.freeze({
-            name: entry.name,
-            path: path.join(dirPath, entry.name),
-            isFile: entry.isFile(),
-            isDirectory: entry.isDirectory(),
-          }),
-        );
+        const result: HostDirEntry[] = [];
+        for (const entry of entries) {
+          const fullPath = path.join(dirPath, entry.name);
+          let isFile = entry.isFile();
+          let isDirectory = entry.isDirectory();
+          if (entry.isSymbolicLink()) {
+            try {
+              const targetStat = await fsp.stat(fullPath);
+              isFile = targetStat.isFile();
+              isDirectory = targetStat.isDirectory();
+            } catch {
+              // Broken symlink or symlink loop — skip safely
+              continue;
+            }
+          }
+          result.push(
+            Object.freeze({
+              name: entry.name,
+              path: fullPath,
+              isFile,
+              isDirectory,
+            }),
+          );
+        }
         result.sort((a, b) => a.name.localeCompare(b.name));
         return Object.freeze(result);
       } catch {
@@ -352,9 +427,22 @@ export function createDesktopHostPort(): LocalHostPort {
       const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
       const extFilter = normalizeExtensions(options.extensions);
       const collected: string[] = [];
+      const visitedDirs = new Set<string>();
 
       const walk = async (currentDir: string, depth: number): Promise<void> => {
         if (depth > maxDepth || collected.length >= maxFiles) return;
+        try {
+          const dirStat = await fsp.stat(currentDir);
+          if (!dirStat.isDirectory()) return;
+          const dirKey =
+            dirStat.ino !== 0
+              ? `${dirStat.dev}:${dirStat.ino}`
+              : await fsp.realpath(currentDir).catch(() => path.resolve(currentDir));
+          if (visitedDirs.has(dirKey)) return;
+          visitedDirs.add(dirKey);
+        } catch {
+          return;
+        }
         const entries = await port.readdir(currentDir);
         for (const entry of entries) {
           if (collected.length >= maxFiles) break;
@@ -383,18 +471,20 @@ export function createDesktopHostPort(): LocalHostPort {
       const exists = await port.pathExists(dbPath);
       if (!exists) return Object.freeze({ ok: false, reason: "file-missing" });
 
-      let sqliteMod: SqliteModuleLike | undefined;
-      try {
-        sqliteMod = (await import("node:sqlite")) as unknown as SqliteModuleLike;
-      } catch {
-        sqliteMod = undefined;
-      }
+      const sqliteMod = await loadSqliteModule();
 
       const DatabaseCtor = sqliteMod?.DatabaseSync;
       if (typeof DatabaseCtor === "function") {
         let db: SqliteDatabaseLike | undefined;
         try {
-          db = new DatabaseCtor(dbPath, { readOnly: true });
+          db = new DatabaseCtor(dbPath, { readOnly: true, timeout: 1_500 });
+          if (typeof db.exec === "function") {
+            try {
+              db.exec("PRAGMA busy_timeout = 1500");
+            } catch {
+              // Ignore if read-only build disallows PRAGMA exec
+            }
+          }
           const statement = db.prepare(sql);
           const rows = statement.all(...params).map((row) => Object.freeze({ ...row }));
           return Object.freeze({ ok: true, rows: Object.freeze(rows) });
@@ -414,7 +504,7 @@ export function createDesktopHostPort(): LocalHostPort {
       }
 
       // Fallback when running inside Electron builds without Node 22.5+ `node:sqlite`:
-      // invoke system `sqlite3 -readonly -json` with `shell: false` (P2-13).
+      // invoke system `sqlite3 -readonly -cmd ".timeout 1500" -json` with `shell: false` (P2-13, P1-10).
       const finalSql = interpolateSqliteParamsReadOnly(sql, params);
       if (!finalSql) {
         return Object.freeze({
@@ -425,7 +515,7 @@ export function createDesktopHostPort(): LocalHostPort {
       }
       const cli = await port.spawnLocal(
         "sqlite3",
-        ["-readonly", "-json", dbPath, finalSql],
+        ["-readonly", "-cmd", ".timeout 1500", "-json", dbPath, finalSql],
         { timeoutMs: 5_000, maxOutputBytes: 8 * 1024 * 1024 },
       );
       if (!cli.ok) {

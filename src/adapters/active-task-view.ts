@@ -71,27 +71,46 @@ export class SpiralDayActiveTaskView extends ItemView {
   }
 
   protected override async onOpen(): Promise<void> {
+    this.#teardown();
     this.contentEl.classList.add("spiral-day-active-task-view");
     this.#unsubscribe = this.#dependencies.subscribe((snapshot) => {
       this.#snapshot = snapshot;
+      this.#syncTimer();
       this.#render();
     });
     this.#unsubscribeLocale = this.#dependencies.subscribeLocale?.(() => this.#render());
-    this.#timer = this.contentEl.ownerDocument.defaultView?.setInterval(() => this.#tick(), 1_000);
+    this.#syncTimer();
     this.#render();
   }
 
   protected override async onClose(): Promise<void> {
+    this.#teardown();
+  }
+
+  #teardown(): void {
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
     this.#unsubscribeLocale?.();
     this.#unsubscribeLocale = undefined;
+    this.#clearTimer();
+    this.contentEl.replaceChildren();
+    this.contentEl.classList.remove("spiral-day-active-task-view");
+  }
+
+  #clearTimer(): void {
     if (this.#timer !== undefined) {
       this.contentEl.ownerDocument.defaultView?.clearInterval(this.#timer);
       this.#timer = undefined;
     }
-    this.contentEl.replaceChildren();
-    this.contentEl.classList.remove("spiral-day-active-task-view");
+  }
+
+  #syncTimer(): void {
+    const needsTick = this.#snapshot.focused !== null;
+    if (needsTick && this.#timer === undefined) {
+      this.#timer = this.contentEl.ownerDocument.defaultView?.setInterval(() => this.#tick(), 1_000);
+    } else if (!needsTick) {
+      this.#clearTimer();
+    }
   }
 
   #render(): void {

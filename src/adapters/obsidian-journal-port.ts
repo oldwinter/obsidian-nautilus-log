@@ -15,10 +15,107 @@ export interface VaultAdapterLike {
   createFolder(path: string): Promise<unknown>;
 }
 
+export interface JournalEditorPosition {
+  line: number;
+  ch: number;
+}
+
+export interface JournalEditorChange {
+  from: JournalEditorPosition;
+  to?: JournalEditorPosition;
+  text: string;
+}
+
+export interface JournalEditorTransaction {
+  changes?: JournalEditorChange[];
+}
+
+export interface JournalEditorLike {
+  getValue(): string;
+  transaction?(tx: JournalEditorTransaction, origin?: string): void;
+  setValue?(value: string): void;
+}
+
 export interface ObsidianJournalPortDependencies {
   readonly vault: VaultAdapterLike;
   readonly isFile: (entry: unknown) => entry is VaultFileLike;
-  readonly editorForPath: (path: string) => { getValue(): string; setValue?(value: string): void } | undefined;
+  readonly editorForPath: (path: string) => JournalEditorLike | undefined;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+export function editorPositionAtOffset(text: string, targetOffset: number): JournalEditorPosition {
+  if (!Number.isSafeInteger(targetOffset) || targetOffset < 0 || targetOffset > text.length) {
+    throw new RangeError("Editor edit offset is outside the source text");
+  }
+  let line = 0;
+  let ch = 0;
+  for (let index = 0; index < targetOffset; index += 1) {
+    if (text[index] === "\r") {
+      if (text[index + 1] === "\n" && index + 1 < targetOffset) index += 1;
+      line += 1;
+      ch = 0;
+    } else if (text[index] === "\n") {
+      line += 1;
+      ch = 0;
+    } else {
+      ch += 1;
+    }
+  }
+  return { line, ch };
+}
+
+export function computeMinimalTextDiff(
+  before: string,
+  after: string,
+): Readonly<{ readonly fromOffset: number; readonly toOffset: number; readonly text: string }> | undefined {
+  if (before === after) return undefined;
+  const minLen = Math.min(before.length, after.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && before.charCodeAt(prefixLen) === after.charCodeAt(prefixLen)) {
+    prefixLen += 1;
+  }
+  while (
+    prefixLen > 0
+    && ((before[prefixLen - 1] === "\r" && (before[prefixLen] === "\n" || after[prefixLen] === "\n"))
+      || isHighSurrogate(before.charCodeAt(prefixLen - 1)))
+  ) {
+    prefixLen -= 1;
+  }
+
+  let beforeEnd = before.length;
+  let afterEnd = after.length;
+  while (
+    beforeEnd > prefixLen
+    && afterEnd > prefixLen
+    && before.charCodeAt(beforeEnd - 1) === after.charCodeAt(afterEnd - 1)
+  ) {
+    beforeEnd -= 1;
+    afterEnd -= 1;
+  }
+  while (
+    beforeEnd < before.length
+    && afterEnd < after.length
+    && ((before[beforeEnd] === "\n"
+      && ((beforeEnd > 0 && before[beforeEnd - 1] === "\r")
+        || (afterEnd > 0 && after[afterEnd - 1] === "\r")))
+      || isLowSurrogate(before.charCodeAt(beforeEnd)))
+  ) {
+    beforeEnd += 1;
+    afterEnd += 1;
+  }
+
+  return Object.freeze({
+    fromOffset: prefixLen,
+    toOffset: beforeEnd,
+    text: after.slice(prefixLen, afterEnd),
+  });
 }
 
 function normalizeVaultPath(rawPath: string): string {
@@ -91,12 +188,44 @@ export class ObsidianJournalTextPort implements JournalTextPort {
   ): Promise<JournalPortWriteOutcome> {
     const normalized = normalizeVaultPath(path);
     const editor = this.#deps.editorForPath(normalized) ?? this.#deps.editorForPath(path);
-    if (editor?.setValue) {
+    if (editor) {
       if (editor.getValue() !== expectedBefore) {
         return Object.freeze({ ok: false, code: "source-changed" });
       }
-      editor.setValue(nextContent);
-      return Object.freeze({ ok: true });
+      if (nextContent === expectedBefore) {
+        return Object.freeze({ ok: true });
+      }
+      if (editor.transaction) {
+        try {
+          const diff = computeMinimalTextDiff(expectedBefore, nextContent);
+          if (diff) {
+            editor.transaction(
+              {
+                changes: [
+                  {
+                    from: editorPositionAtOffset(expectedBefore, diff.fromOffset),
+                    to: editorPositionAtOffset(expectedBefore, diff.toOffset),
+                    text: diff.text,
+                  },
+                ],
+              },
+              "spiral-day",
+            );
+          }
+          return Object.freeze({ ok: true });
+        } catch (error) {
+          return Object.freeze({
+            ok: false,
+            code: "write-failed",
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (editor.setValue) {
+        editor.setValue(nextContent);
+        return Object.freeze({ ok: true });
+      }
+      return Object.freeze({ ok: false, code: "source-changed" });
     }
     const entry = this.#deps.vault.getAbstractFileByPath(normalized);
     if (!isSupportedTextFile(entry, this.#deps.isFile)) {

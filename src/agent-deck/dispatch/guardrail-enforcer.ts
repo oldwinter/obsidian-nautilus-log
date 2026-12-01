@@ -2,6 +2,7 @@ import {
   classifyToolInvocationRisk,
   isSecurityMatchAllowlisted,
   parseAllowlistFromMarkdown,
+  type SecurityRuleMatch,
 } from "../../core/security-rules";
 import type { AllowlistRule } from "../../core/v2-types";
 import type { JournalTextPort } from "../../workspace/block-write-queue";
@@ -13,12 +14,32 @@ export interface GuardrailEnforcerOptions {
   readonly getLocale?: () => string;
 }
 
+function splitPromptLogicalLines(prompt: string): readonly string[] {
+  const rawLines = prompt.split(/\r?\n/);
+  const logicalLines: string[] = [];
+  let buffer = "";
+  for (const rawLine of rawLines) {
+    const trimmedRight = rawLine.trimEnd();
+    if (trimmedRight.endsWith("\\")) {
+      buffer = buffer ? `${buffer} ${trimmedRight.slice(0, -1).trimEnd()}` : trimmedRight.slice(0, -1).trimEnd();
+      continue;
+    }
+    const combined = buffer ? `${buffer} ${rawLine}` : rawLine;
+    buffer = "";
+    const trimmed = combined.trim();
+    if (trimmed.length > 0) logicalLines.push(trimmed);
+  }
+  if (buffer.trim().length > 0) logicalLines.push(buffer.trim());
+  return logicalLines;
+}
+
 /**
  * Live ACP Pre-Dispatch Guardrail Enforcer (`M16`), implementing Wave 3's `GuardrailCheckPort`.
  * - Loads & caches frontmatter `allowlist` rules (`path:<glob>`, `cmd:<pattern>`) from `Agent Deck/安全审计.md`.
  * - Recomputes cache on demand via `recomputeAllowlistCache()` (wired to command `重算 ACP 护栏缓存`).
- * - Evaluates CLI invocation and prompt strictly without letting unrelated `path:` substrings or
- *   compound shell chains (`&&`, `||`, `;`, `|`, `$(...)`, newlines) bypass high-risk blocks.
+ * - Evaluates CLI invocation strictly and evaluates multiline Markdown prompt drafts line-by-line
+ *   (joining backslash continuations and still checking cross-line remote-exec/secret exploits) so
+ *   allowlisted paths work on multiline prompts while compound shell chains remain strictly blocked.
  */
 export class AcpGuardrailEnforcer implements GuardrailCheckPort {
   readonly #options: GuardrailEnforcerOptions;
@@ -73,21 +94,42 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
     const promptOnly = request.prompt.trim();
 
     const cmdClassified = classifyToolInvocationRisk("dispatch", commandOnly, request.cwd);
-    const promptClassified = classifyToolInvocationRisk("dispatch", promptOnly, request.cwd);
-
     const cmdHighRisks = cmdClassified.matches.filter((m) => m.severity === "high");
-    const promptHighRisks = promptClassified.matches.filter((m) => m.severity === "high");
-
-    if (cmdHighRisks.length === 0 && promptHighRisks.length === 0) {
-      return Object.freeze({ allowed: true });
-    }
-
     const blockedCmdRisks = cmdHighRisks.filter(
       (match) => !isSecurityMatchAllowlisted(this.#cachedRules, commandOnly, match, request.cwd),
     );
-    const blockedPromptRisks = promptHighRisks.filter(
-      (match) => !isSecurityMatchAllowlisted(this.#cachedRules, promptOnly, match, request.cwd),
-    );
+
+    // Evaluate multiline Markdown prompts line-by-line (preserving compound shell checks on every line)
+    // and then re-scan the residual prompt (excluding ONLY lines that matched high-risk rules and were
+    // explicitly allowlisted) so an allowlisted line can never mask unrelated cross-line exploits.
+    const blockedPromptRisks: SecurityRuleMatch[] = [];
+    const promptLines = splitPromptLogicalLines(promptOnly);
+    const residualLines: string[] = [];
+    for (const line of promptLines) {
+      const lineClassified = classifyToolInvocationRisk("dispatch", line, request.cwd);
+      const lineHighRisks = lineClassified.matches.filter((m) => m.severity === "high");
+      let lineBlockedCount = 0;
+      for (const match of lineHighRisks) {
+        if (!isSecurityMatchAllowlisted(this.#cachedRules, line, match, request.cwd)) {
+          blockedPromptRisks.push(match);
+          lineBlockedCount += 1;
+        }
+      }
+      // Omit lines whose high-risk matches were ALL explicitly allowlisted; keep everything else
+      // for the full-text cross-line scan.
+      if (lineHighRisks.length === 0 || lineBlockedCount > 0) {
+        residualLines.push(line);
+      }
+    }
+
+    if (residualLines.length > 1) {
+      const residualPrompt = residualLines.join("\n");
+      const fullClassified = classifyToolInvocationRisk("dispatch", residualPrompt, request.cwd);
+      for (const match of fullClassified.matches) {
+        if (match.severity !== "high") continue;
+        blockedPromptRisks.push(match);
+      }
+    }
 
     if (blockedCmdRisks.length === 0 && blockedPromptRisks.length === 0) {
       return Object.freeze({ allowed: true });

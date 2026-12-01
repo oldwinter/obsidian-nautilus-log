@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { LogicalDate } from "../../../src/core/day.ts";
-import { createIdlePomodoroState, startPomodoro } from "../../../src/core/pomo-rail.ts";
+import {
+  createIdlePomodoroState,
+  pausePomodoro,
+  projectPomodoro,
+  resumePomodoro,
+  settlePomodoro,
+  startPomodoro,
+} from "../../../src/core/pomo-rail.ts";
 import {
   resolveDayCutoffConfig,
   resolveEffectiveLogicalDate,
@@ -130,8 +137,19 @@ class MiniNode {
   removeAttribute(k: string): void {
     this.attributes.delete(k);
   }
-  addEventListener(): void {}
-  removeEventListener(): void {}
+  readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+  addEventListener(type: string, fn: (event: unknown) => void): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(fn);
+    this.listeners.set(type, set);
+  }
+  removeEventListener(type: string, fn: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(fn);
+  }
+  dispatch(type: string, event: Record<string, unknown> = {}): void {
+    const payload = { preventDefault() {}, stopPropagation() {}, ...event };
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn(payload);
+  }
   getClientRects(): readonly object[] {
     return [{}];
   }
@@ -192,8 +210,19 @@ class MiniDocument {
   querySelectorAll(): MiniNode[] {
     return [];
   }
-  addEventListener(): void {}
-  removeEventListener(): void {}
+  readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+  addEventListener(type: string, fn: (event: unknown) => void): void {
+    const set = this.listeners.get(type) ?? new Set();
+    set.add(fn);
+    this.listeners.set(type, set);
+  }
+  removeEventListener(type: string, fn: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(fn);
+  }
+  dispatch(type: string, event: Record<string, unknown> = {}): void {
+    const payload = { preventDefault() {}, stopPropagation() {}, ...event };
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn(payload);
+  }
 }
 
 test("P1-8: Pure v2 Daily Note renders full Spiral V2 without legacy plan markers, applies 5-color semantic fills, matches by blockId, and isolates historical dates", () => {
@@ -578,4 +607,343 @@ test("NEW-P1-1 & P2 #6: night-owl (10:00–26:00) renders without RangeError, cu
   assert.doesNotMatch(dotTooltip, /[\u4e00-\u9fff]/, "EN Pomodoro overlap tooltip must not leak Chinese text");
 
   surface.destroy();
+});
+
+test("Wave 3 incremental v2 patching skips full SVG rebuild on unchanged notifies and patches active Pomodoro 1s ticks in place", () => {
+  const doc = new MiniDocument();
+  const root = doc.createElement("div");
+  const date: LogicalDate = { year: 2026, month: 12, day: 1 };
+  const bounds = validatePlannerTimeBounds({ startMinutes: 6 * 60, endMinutes: 23 * 60 });
+  const nowMs = new Date(2026, 11, 1, 14, 0, 0).getTime();
+  const journal = parseJournalDocument(
+    "2026-12-01.md",
+    [
+      "# 2026-12-01",
+      "- TODO 14:10-14:40 Architecture sync ^blk-sync",
+      "- TODO Deep work 45m ^blk-deep",
+    ].join("\n"),
+  );
+  const activePomo = startPomodoro(createIdlePomodoroState(), {
+    preset: 25,
+    startedAtEpochMs: nowMs,
+    startMinutesOfDay: 14 * 60,
+  });
+
+  let currentNowMs = nowMs + 60_000; // 24:00 remaining
+  let triggerV2: (() => void) | undefined;
+  const runtime: PlannerRuntimePort = {
+    state: "ready",
+    connect(ctx, listener) {
+      const rev = createProjectionRevision({
+        generation: 1,
+        path: "2026-12-01.md",
+        sourceFingerprint: "missing",
+        settingsVersion: 1,
+        logicalDate: ctx.logicalDate,
+        minuteBucket: 1,
+        timeZone: "UTC",
+        grammarVersion: "v1",
+      });
+      listener(missingSnapshot(rev));
+      return {
+        setContext() {},
+        setVisible() {},
+        refresh() {},
+        disconnect() {},
+      };
+    },
+  };
+
+  const surface = mountPlannerSurface(
+    root as unknown as HTMLElement,
+    runtime,
+    { logicalDate: date, bounds, hostContext: "main" },
+    {
+      locale: "en",
+      v2: {
+        getSnapshot: (): PlannerV2Snapshot => ({
+          journal,
+          innerTracks: [],
+          pomodoroState: activePomo,
+          nowEpochMs: currentNowMs,
+          defaultDurationMinutes: 25,
+          defaultCustomPomodoroMinutes: 25,
+          journalModeEnabled: true,
+        }),
+        subscribe: (listener) => {
+          triggerV2 = listener;
+          return () => {
+            triggerV2 = undefined;
+          };
+        },
+      },
+    },
+  );
+
+  const initialSvg = root.findAll((n) => n.tagName === "svg")[0];
+  assert.ok(initialSvg, "Expected initial SVG");
+  const countdownEl = root.findAll((n) => n.className.includes("spiral-day-v2__pomo-countdown"))[0];
+  assert.ok(countdownEl, "Expected Pomodoro countdown element");
+  assert.match(countdownEl.textContent, /24:00/);
+
+  // 1. Unchanged notify must NOT rebuild the SVG
+  triggerV2?.();
+  assert.equal(root.findAll((n) => n.tagName === "svg")[0], initialSvg);
+  assert.match(countdownEl.textContent, /24:00/);
+
+  // 2. 1-second Pomodoro tick patches countdown in place without tearing down SVG
+  currentNowMs = nowMs + 61_000;
+  triggerV2?.();
+  assert.equal(root.findAll((n) => n.tagName === "svg")[0], initialSvg, "SVG instance must stay intact across 1s tick");
+  assert.match(countdownEl.textContent, /23:59/);
+
+  surface.destroy();
+});
+
+test("Wave 4: Pomodoro pause/resume freezes countdown and excludes paused duration on settle", () => {
+  const t0 = new Date(2026, 11, 1, 14, 0, 0).getTime();
+  const active = startPomodoro(createIdlePomodoroState(), {
+    preset: 25,
+    startedAtEpochMs: t0,
+    startMinutesOfDay: 14 * 60,
+  });
+
+  // Pause after 5 minutes (20:00 remaining)
+  const paused = pausePomodoro(active, t0 + 5 * 60_000);
+  assert.equal(paused.paused, true);
+  // 10 minutes pass while paused -> remaining must STILL be 20:00!
+  const duringPause = projectPomodoro(paused, t0 + 15 * 60_000);
+  assert.equal(duringPause.paused, true);
+  assert.equal(duringPause.countdownLabel, "20:00");
+  assert.equal(duringPause.elapsedMinutes, 5);
+
+  // Resume at t0 + 15m, then work 7 more minutes (total active = 12m) and settle
+  const resumed = resumePomodoro(paused, t0 + 15 * 60_000);
+  assert.equal(resumed.paused, false);
+  const settled = settlePomodoro(resumed, t0 + 22 * 60_000);
+  assert.equal(settled.elapsedMinutes, 12);
+  assert.equal((settled.endMinutes ?? 0) - (settled.startMinutes ?? 0), 12);
+});
+
+test("Wave 4: V2 planner uses single-source collaborationSummary, suppresses legacy v1 schedule disclosure, and exposes Pause/Resume button", () => {
+  const doc = new MiniDocument();
+  const root = doc.createElement("div");
+  const date: LogicalDate = { year: 2026, month: 12, day: 1 };
+  const bounds = { startMinutes: 8 * 60, endMinutes: 23 * 60 };
+  const t0 = new Date(2026, 11, 1, 14, 0, 0).getTime();
+
+  const journal = parseJournalDocument(
+    "2026-12-01.md",
+    [
+      "# 2026-12-01",
+      "- DOING Focus work 25m ^blk-focus",
+    ].join("\n"),
+  );
+  let pomo = startPomodoro(createIdlePomodoroState(), {
+    preset: 25,
+    startedAtEpochMs: t0,
+    startMinutesOfDay: 14 * 60,
+  });
+  let pauseToggled = 0;
+
+  const runtime: PlannerRuntimePort = {
+    state: "ready",
+    connect(ctx, listener) {
+      const rev = createProjectionRevision({
+        generation: 1,
+        path: "2026-12-01.md",
+        sourceFingerprint: "missing",
+        settingsVersion: 1,
+        logicalDate: ctx.logicalDate,
+        minuteBucket: 1,
+        timeZone: "UTC",
+        grammarVersion: "v1",
+      });
+      listener(missingSnapshot(rev));
+      return { setContext() {}, setVisible() {}, refresh() {}, disconnect() {} };
+    },
+  };
+
+  const surface = mountPlannerSurface(
+    root as unknown as HTMLElement,
+    runtime,
+    { logicalDate: date, bounds, hostContext: "main" },
+    {
+      locale: "en",
+      v2: {
+        getSnapshot: (): PlannerV2Snapshot => ({
+          journal,
+          innerTracks: [],
+          collaborationSummary: {
+            dedupActiveMinutes: 137,
+            totalTokens: 2_450_000,
+            maxConcurrency: 2,
+            agents: [],
+          },
+          pomodoroState: pomo,
+          nowEpochMs: t0 + 60_000,
+          defaultDurationMinutes: 25,
+          defaultCustomPomodoroMinutes: 25,
+          journalModeEnabled: true,
+        }),
+        onTogglePausePomodoro: () => {
+          pauseToggled += 1;
+          pomo = pausePomodoro(pomo, t0 + 60_000);
+        },
+      },
+    },
+  );
+
+  // Single-source collaboration summary values appear in the compact strip
+  const allText = root.findAll(() => true).map((n) => n.textContent).join(" ");
+  assert.match(allText, /2h17m/);
+  assert.match(allText, /2\.5M|2\.45M/);
+  // Legacy v1 schedule disclosure must NOT render in v2 journal mode
+  assert.equal(root.findAll((n) => n.className.includes("spiral-day-planner__schedule")).length, 0);
+  // Pause button is wired
+  const pauseBtn = root.findAll((n) => n.dataset.pomoAction === "pause")[0];
+  assert.ok(pauseBtn, "Expected Pause Pomodoro button when active");
+  pauseBtn.dispatch("click");
+  assert.equal(pauseToggled, 1);
+
+  surface.destroy();
+});
+
+test("Wave 5C (5A P1-4 & P2-4): minute rollover advances center clock & needle, late-night 00:30 overlap stays consistent, and paused reservedArc stays remainingMinutes", () => {
+  // 1. 5A P2-4: Pausing a 25m Pomodoro for 10m after 5m work keeps reservedArc at exact 20m ([605..625]), NOT 30m
+  const tStart = new Date(2026, 11, 1, 10, 0, 0).getTime();
+  const active = startPomodoro(createIdlePomodoroState(), {
+    preset: 25,
+    startedAtEpochMs: tStart,
+    startMinutesOfDay: 10 * 60,
+  });
+  const paused = pausePomodoro(active, tStart + 5 * 60_000);
+  const pausedProj = projectPomodoro(paused, tStart + 15 * 60_000, [], { startMinutes: 8 * 60, endMinutes: 23 * 60 });
+  assert.equal(pausedProj.elapsedArc?.startMinutes, 600);
+  assert.equal(pausedProj.elapsedArc?.endMinutes, 605);
+  assert.equal(pausedProj.reservedArc?.startMinutes, 605);
+  assert.equal(pausedProj.reservedArc?.endMinutes, 625, "Paused reservedArc must match remaining 20m, not stretch to 30m");
+
+  // 2. 5A P1-4: Active Pomodoro + Idle v2 Journal Mode advance center clock & needle on minute rollover
+  const doc = new MiniDocument();
+  const root = doc.createElement("div");
+  const date: LogicalDate = { year: 2026, month: 12, day: 1 };
+  const bounds = { startMinutes: 8 * 60, endMinutes: 23 * 60 };
+  const journal = parseJournalDocument("2026-12-01.md", "# 2026-12-01\n- DOING Focus work 25m ^blk-f\n");
+
+  let nowMs = tStart;
+  let pomoState = active;
+  let notifyV2: (() => void) | undefined;
+  const runtime: PlannerRuntimePort = {
+    state: "ready",
+    connect(ctx, listener) {
+      const rev = createProjectionRevision({
+        generation: 1,
+        path: "2026-12-01.md",
+        sourceFingerprint: "missing",
+        settingsVersion: 1,
+        logicalDate: ctx.logicalDate,
+        minuteBucket: 1,
+        timeZone: "UTC",
+        grammarVersion: "v1",
+      });
+      listener(missingSnapshot(rev));
+      return { setContext() {}, setVisible() {}, refresh() {}, disconnect() {} };
+    },
+  };
+
+  const surface = mountPlannerSurface(
+    root as unknown as HTMLElement,
+    runtime,
+    { logicalDate: date, bounds, hostContext: "main" },
+    {
+      locale: "en",
+      v2: {
+        getSnapshot: (): PlannerV2Snapshot => ({
+          journal,
+          innerTracks: [],
+          pomodoroState: pomoState,
+          nowEpochMs: nowMs,
+          defaultDurationMinutes: 25,
+          defaultCustomPomodoroMinutes: 25,
+          journalModeEnabled: true,
+        }),
+        subscribe: (fn) => {
+          notifyV2 = fn;
+          return () => {
+            notifyV2 = undefined;
+          };
+        },
+      },
+    },
+  );
+
+  const clockText = () => root.findAll((n) => n.className.includes("spiral-day-planner__center-time"))[0]?.textContent;
+  assert.equal(clockText(), "10:00");
+  // Same-minute +1s tick stays zero-teardown
+  const svgAt1000 = root.findAll((n) => n.tagName === "svg")[0];
+  nowMs = tStart + 1_000;
+  notifyV2?.();
+  assert.equal(root.findAll((n) => n.tagName === "svg")[0], svgAt1000);
+  // Minute rollover +10m refreshes center clock to 10:10
+  nowMs = tStart + 10 * 60_000;
+  notifyV2?.();
+  assert.equal(clockText(), "10:10");
+
+  // Idle pure-v2 Journal Mode also advances across minute rollover (10:10 -> 10:20)
+  pomoState = createIdlePomodoroState();
+  notifyV2?.();
+  nowMs = tStart + 20 * 60_000;
+  notifyV2?.();
+  assert.equal(clockText(), "10:20");
+  surface.destroy();
+
+  // 3. 5A P2-4: Late-night 00:30 Pomodoro under night-owl keeps overlap badge across initial render AND 1s tick
+  const nightDoc = new MiniDocument();
+  const nightRoot = nightDoc.createElement("div");
+  const nightJournal = parseJournalDocument("2026-12-01.md", "# 2026-12-01\n- 00:40-01:00 Late deploy\n");
+  const nightT0 = new Date(2026, 11, 2, 0, 30, 0).getTime();
+  let nightNow = nightT0;
+  const nightPomo = startPomodoro(createIdlePomodoroState(), {
+    preset: 25,
+    startedAtEpochMs: nightT0,
+    startMinutesOfDay: 30,
+  });
+  let notifyNight: (() => void) | undefined;
+  const nightSurface = mountPlannerSurface(
+    nightRoot as unknown as HTMLElement,
+    runtime,
+    { logicalDate: date, bounds: { startMinutes: 10 * 60, endMinutes: 26 * 60 }, hostContext: "main" },
+    {
+      locale: "en",
+      v2: {
+        getSnapshot: (): PlannerV2Snapshot => ({
+          journal: nightJournal,
+          innerTracks: [],
+          pomodoroState: nightPomo,
+          nowEpochMs: nightNow,
+          defaultDurationMinutes: 25,
+          defaultCustomPomodoroMinutes: 25,
+          journalModeEnabled: true,
+          schedulePreset: "night-owl",
+          dayCutoffHour: 5,
+        }),
+        subscribe: (fn) => {
+          notifyNight = fn;
+          return () => {
+            notifyNight = undefined;
+          };
+        },
+      },
+    },
+  );
+  assert.ok(
+    nightRoot.findAll((n) => n.className.includes("spiral-day-v2__pomo-overlap-badge")).length >= 1,
+    "Expected late-night 00:30 overlap warning on initial render",
+  );
+  nightNow = nightT0 + 1_000;
+  notifyNight?.();
+  const allNightText = nightRoot.findAll(() => true).map((n) => n.textContent).join(" ");
+  assert.match(allNightText, /Late deploy/, "Expected late-night overlap warning to survive 1s tick");
+  nightSurface.destroy();
 });

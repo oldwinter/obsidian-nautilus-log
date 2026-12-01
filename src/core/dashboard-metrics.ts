@@ -1,8 +1,11 @@
 import type { CollectedSession } from "../agent-deck/collectors/collector-types";
 import {
+  accumulateDayHourlyConcurrency,
   combineTaskSessionMetrics,
-  computeHourlyConcurrencyBuckets,
+  extractSessionIntervals,
   formatMetricTokens,
+  summarizeSingleSessionWindow,
+  summarizeWindowMetrics,
   type HourlyConcurrencyBucket,
   type TimeRangeInterval,
 } from "./metrics";
@@ -10,7 +13,7 @@ import { formatDurationCompact } from "./pomo-rail";
 import { resolveEffectiveLogicalDate } from "./spiral-v2";
 import type { AgentProviderId } from "./v2-types";
 
-export type DashboardRangePreset = "7d" | "30d" | "90d" | "365d" | "custom";
+export type DashboardRangePreset = "today" | "7d" | "30d" | "90d" | "365d" | "custom";
 
 export type ProjectSortField = "tokens" | "duration" | "sessions" | "name";
 export type SortDirection = "asc" | "desc";
@@ -190,6 +193,36 @@ function computeIntensityLevel(
   return 4;
 }
 
+interface DashboardDaySlot {
+  readonly dateKey: string;
+  readonly dayStartEpochMs: number;
+  readonly dayEndEpochMs: number;
+}
+
+/** First slot index `i` where `daySlots[i].dayEndEpochMs > startedAtEpochMs`, or `daySlots.length`. */
+function findFirstSlotIndex(slots: readonly DashboardDaySlot[], startedAtEpochMs: number): number {
+  let lo = 0;
+  let hi = slots.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (slots[mid]!.dayEndEpochMs > startedAtEpochMs) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+/** Last slot index `i` where `daySlots[i].dayStartEpochMs <= lastActiveAtEpochMs`, or `-1`. */
+function findLastSlotIndex(slots: readonly DashboardDaySlot[], lastActiveAtEpochMs: number): number {
+  let lo = 0;
+  let hi = slots.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (slots[mid]!.dayStartEpochMs <= lastActiveAtEpochMs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
 /**
  * Pure offline aggregation engine for the AI Collaboration Review Dashboard (`M15`).
  * - DST-safe local calendar day stepping (respecting `dayCutoffHour`).
@@ -222,32 +255,34 @@ export function buildCollaborationDashboard(
     }
   } else {
     const days =
-      options.preset === "7d"
-        ? 7
-        : options.preset === "30d"
-          ? 30
-          : options.preset === "90d"
-            ? 90
-            : 365;
+      options.preset === "today"
+        ? 1
+        : options.preset === "7d"
+          ? 7
+          : options.preset === "30d"
+            ? 30
+            : options.preset === "90d"
+              ? 90
+              : 365;
     startCal = shiftCalendarDay(todayLogical, -(days - 1));
     endCal = todayLogical;
   }
 
   // Build exact DST-safe calendar day sequence [startCal .. endCal] inclusive
-  const daySlots: Array<{
-    readonly dateKey: string;
-    readonly dayStartEpochMs: number;
-    readonly dayEndEpochMs: number;
-  }> = [];
+  const daySlots: DashboardDaySlot[] = [];
+  let cur = startCal;
+  let curStartMs = dayBoundaryEpochMs(cur, cutoffHour);
   for (let offset = 0; offset < 400; offset += 1) {
-    const cur = shiftCalendarDay(startCal, offset);
     const next = shiftCalendarDay(startCal, offset + 1);
+    const nextStartMs = dayBoundaryEpochMs(next, cutoffHour);
     daySlots.push({
       dateKey: formatCalendarDateKey(cur),
-      dayStartEpochMs: dayBoundaryEpochMs(cur, cutoffHour),
-      dayEndEpochMs: dayBoundaryEpochMs(next, cutoffHour),
+      dayStartEpochMs: curStartMs,
+      dayEndEpochMs: nextStartMs,
     });
     if (compareCalendarDays(cur, endCal) >= 0) break;
+    cur = next;
+    curStartMs = nextStartMs;
   }
 
   const rangeStartMs = daySlots[0]!.dayStartEpochMs;
@@ -263,44 +298,96 @@ export function buildCollaborationDashboard(
     return true;
   });
 
+  // Precompute merged intervals once per session and bucket sessions onto overlapping DST-safe day slots.
+  const intervalCache = new Map<CollectedSession, readonly TimeRangeInterval[]>();
+  const daySessionsBySlot: Array<CollectedSession[] | undefined> = new Array(daySlots.length);
+  const sessionSlotRange = new Map<CollectedSession, readonly [number, number]>();
+
+  for (let i = 0; i < filtered.length; i += 1) {
+    const s = filtered[i]!;
+    intervalCache.set(s, extractSessionIntervals(s));
+    const firstIdx = findFirstSlotIndex(daySlots, s.startedAtEpochMs);
+    const lastIdx = findLastSlotIndex(daySlots, s.lastActiveAtEpochMs);
+    if (firstIdx <= lastIdx) {
+      sessionSlotRange.set(s, [firstIdx, lastIdx]);
+      for (let slotIdx = firstIdx; slotIdx <= lastIdx; slotIdx += 1) {
+        let bucket = daySessionsBySlot[slotIdx];
+        if (!bucket) {
+          bucket = [];
+          daySessionsBySlot[slotIdx] = bucket;
+        }
+        bucket.push(s);
+      }
+    }
+  }
+
   // 1. Headline KPIs (strictly clipped to rangeWindow)
-  const combined = combineTaskSessionMetrics(filtered, { window: rangeWindow });
+  const combined = combineTaskSessionMetrics(filtered, { window: rangeWindow, intervalCache });
   const totalTokens = combined.totalTokens;
   const tokenDataAvailable = totalTokens !== null;
 
-  // 2. Daily Token Heatmap across every DST-safe day slot (intervals clipped strictly per day!)
+  // 2 & 3. Single pass over DST-safe day slots for both Daily Token Heatmap and 24-hour Rhythm Profile
   const rawDayCells: Array<{
     dateKey: string;
     dayStartEpochMs: number;
     totalTokens: number | null;
     activeMinutes: number;
     sessionCount: number;
-  }> = [];
+  }> = new Array(daySlots.length);
+  const aggHours = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    activeMinutes: 0,
+    concurrentMinutes: 0,
+    peakConcurrency: 0,
+    providers: new Set<AgentProviderId>(),
+  }));
+  let maxDailyTokens = 0;
+  let maxDailyMinutes = 0;
+  let activeDays = 0;
 
-  for (const slot of daySlots) {
-    const daySessions = filtered.filter(
-      (s) => s.lastActiveAtEpochMs >= slot.dayStartEpochMs && s.startedAtEpochMs < slot.dayEndEpochMs,
-    );
-    const dayMetrics = combineTaskSessionMetrics(daySessions, {
-      window: { startMs: slot.dayStartEpochMs, endMs: slot.dayEndEpochMs },
-    });
-    rawDayCells.push({
+  for (let slotIdx = 0; slotIdx < daySlots.length; slotIdx += 1) {
+    const slot = daySlots[slotIdx]!;
+    const daySessions = daySessionsBySlot[slotIdx];
+    if (!daySessions || daySessions.length === 0) {
+      rawDayCells[slotIdx] = {
+        dateKey: slot.dateKey,
+        dayStartEpochMs: slot.dayStartEpochMs,
+        totalTokens: null,
+        activeMinutes: 0,
+        sessionCount: 0,
+      };
+      continue;
+    }
+
+    activeDays += 1;
+    const dayWindow: TimeRangeInterval = { startMs: slot.dayStartEpochMs, endMs: slot.dayEndEpochMs };
+    const dayMetrics = summarizeWindowMetrics(daySessions, dayWindow, intervalCache);
+    if (dayMetrics.totalTokens !== null && dayMetrics.totalTokens > maxDailyTokens) {
+      maxDailyTokens = dayMetrics.totalTokens;
+    }
+    if (dayMetrics.dedupActiveMinutes > maxDailyMinutes) {
+      maxDailyMinutes = dayMetrics.dedupActiveMinutes;
+    }
+    rawDayCells[slotIdx] = {
       dateKey: slot.dateKey,
       dayStartEpochMs: slot.dayStartEpochMs,
       totalTokens: dayMetrics.totalTokens,
       activeMinutes: dayMetrics.dedupActiveMinutes,
       sessionCount: daySessions.length,
-    });
+    };
+
+    accumulateDayHourlyConcurrency(
+      daySessions,
+      slot.dayStartEpochMs,
+      slot.dayEndEpochMs,
+      aggHours,
+      undefined,
+      intervalCache,
+    );
   }
 
   // Uniform unit normalization (P1-11): NEVER mix tokens & activeMinutes on the same denominator!
-  const maxDailyTokens = rawDayCells.reduce(
-    (max, c) => (c.totalTokens !== null && c.totalTokens > 0 ? Math.max(max, c.totalTokens) : max),
-    0,
-  );
-  const maxDailyMinutes = rawDayCells.reduce((max, c) => Math.max(max, c.activeMinutes), 0);
   const useTokenScale = maxDailyTokens > 0;
-
   const heatmap: DailyTokenHeatmapCell[] = rawDayCells.map((c) => {
     const score = useTokenScale ? (c.totalTokens ?? 0) : c.activeMinutes;
     const denominator = useTokenScale ? maxDailyTokens : maxDailyMinutes;
@@ -315,30 +402,6 @@ export function buildCollaborationDashboard(
     });
   });
 
-  const activeDays = heatmap.filter((c) => c.sessionCount > 0).length;
-
-  // 3. 24-hour rhythm & concurrency profile aggregated across all DST-safe day slots
-  const aggHours = Array.from({ length: 24 }, (_, hour) => ({
-    hour,
-    activeMinutes: 0,
-    concurrentMinutes: 0,
-    peakConcurrency: 0,
-    providers: new Set<AgentProviderId>(),
-  }));
-  for (const slot of daySlots) {
-    const daySessions = filtered.filter(
-      (s) => s.lastActiveAtEpochMs >= slot.dayStartEpochMs && s.startedAtEpochMs < slot.dayEndEpochMs,
-    );
-    if (daySessions.length === 0) continue;
-    const dayBuckets = computeHourlyConcurrencyBuckets(daySessions, slot.dayStartEpochMs);
-    for (const b of dayBuckets) {
-      const target = aggHours[b.hour]!;
-      target.activeMinutes += b.activeMinutes;
-      target.concurrentMinutes += b.concurrentMinutes;
-      if (b.peakConcurrency > target.peakConcurrency) target.peakConcurrency = b.peakConcurrency;
-      for (const p of b.providers) target.providers.add(p);
-    }
-  }
   const hourlyBuckets: HourlyConcurrencyBucket[] = aggHours.map((h) =>
     Object.freeze({
       hour: h.hour,
@@ -391,14 +454,18 @@ export function buildCollaborationDashboard(
   const byModel = new Map<string, CollectedSession[]>();
   for (const s of filtered) {
     const modelKey = s.model?.trim() || unknownModelLabel;
-    const list = byModel.get(modelKey) ?? [];
+    let list = byModel.get(modelKey);
+    if (!list) {
+      list = [];
+      byModel.set(modelKey, list);
+    }
     list.push(s);
-    byModel.set(modelKey, list);
   }
   const models: DashboardModelDistributionRow[] = [...byModel.entries()]
     .map(([model, list]) => {
-      const m = combineTaskSessionMetrics(list, { window: rangeWindow });
-      const roundCount = list.reduce((sum, s) => sum + s.rounds.length, 0);
+      const m = combineTaskSessionMetrics(list, { window: rangeWindow, intervalCache });
+      let roundCount = 0;
+      for (let i = 0; i < list.length; i += 1) roundCount += list[i]!.rounds.length;
       return Object.freeze({
         model,
         totalTokens: m.totalTokens,
@@ -415,56 +482,89 @@ export function buildCollaborationDashboard(
   const byProject = new Map<string, CollectedSession[]>();
   for (const s of filtered) {
     const proj = resolveProjectName(s, options.projectAttributionOverrides, unassignedLabel);
-    const list = byProject.get(proj) ?? [];
+    let list = byProject.get(proj);
+    if (!list) {
+      list = [];
+      byProject.set(proj, list);
+    }
     list.push(s);
-    byProject.set(proj, list);
   }
 
   const projectsRaw: DashboardProjectDistributionRow[] = [...byProject.entries()].map(
     ([projectName, list]) => {
-      const m = combineTaskSessionMetrics(list, { window: rangeWindow });
+      const m = summarizeWindowMetrics(list, rangeWindow, intervalCache);
       const workspacePath = list.find((s) => s.workspacePath)?.workspacePath;
 
-      const byDate = new Map<string, CollectedSession[]>();
-      for (const s of list) {
-        const key = formatCalendarDateKey(effectiveLogicalDayAt(s.startedAtEpochMs, cutoffHour));
-        const group = byDate.get(key) ?? [];
-        group.push(s);
-        byDate.set(key, group);
+      // Bucket project sessions directly onto their overlapping day slots instead of scanning all 365 days × list.
+      const projectBySlot = new Map<number, CollectedSession[]>();
+      for (let i = 0; i < list.length; i += 1) {
+        const s = list[i]!;
+        const range = sessionSlotRange.get(s);
+        if (!range) continue;
+        for (let slotIdx = range[0]; slotIdx <= range[1]; slotIdx += 1) {
+          let bucket = projectBySlot.get(slotIdx);
+          if (!bucket) {
+            bucket = [];
+            projectBySlot.set(slotIdx, bucket);
+          }
+          bucket.push(s);
+        }
       }
 
-      const dayGroups: ProjectDrilldownDayGroup[] = [...byDate.entries()]
-        .sort((a, b) => b[0].localeCompare(a[0]))
-        .map(([dateKey, dayList]) => {
-          const parsedDay = parseCalendarDateKey(dateKey);
-          const dayWin: TimeRangeInterval = parsedDay
-            ? {
-                startMs: Math.max(rangeStartMs, dayBoundaryEpochMs(parsedDay, cutoffHour)),
-                endMs: Math.min(rangeEndMs, dayBoundaryEpochMs(shiftCalendarDay(parsedDay, 1), cutoffHour)),
-              }
-            : rangeWindow;
-          const dm = combineTaskSessionMetrics(dayList, { window: dayWin });
-          const refs: ProjectDrilldownSessionRef[] = dayList.map((s) => {
-            const sm = combineTaskSessionMetrics([s], { window: dayWin });
-            return Object.freeze({
+      const sortedSlotIndices = [...projectBySlot.keys()].sort((a, b) => b - a);
+      const dayGroups: ProjectDrilldownDayGroup[] = [];
+      for (let k = 0; k < sortedSlotIndices.length; k += 1) {
+        const slotIdx = sortedSlotIndices[k]!;
+        const slot = daySlots[slotIdx]!;
+        const slotSessions = projectBySlot.get(slotIdx)!;
+        const dayWin: TimeRangeInterval = {
+          startMs: slot.dayStartEpochMs,
+          endMs: slot.dayEndEpochMs,
+        };
+        const overlappingSessions: CollectedSession[] = [];
+        const refs: ProjectDrilldownSessionRef[] = [];
+        for (let i = 0; i < slotSessions.length; i += 1) {
+          const s = slotSessions[i]!;
+          const intervals = intervalCache.get(s) ?? extractSessionIntervals(s);
+          let hasOverlap = false;
+          for (let ivIdx = 0; ivIdx < intervals.length; ivIdx += 1) {
+            const iv = intervals[ivIdx]!;
+            if (Math.min(dayWin.endMs, iv.endMs) > Math.max(dayWin.startMs, iv.startMs)) {
+              hasOverlap = true;
+              break;
+            }
+          }
+          const sm = summarizeSingleSessionWindow(s, dayWin, intervalCache);
+          if (!hasOverlap && sm.dedupActiveMinutes <= 0) continue;
+          overlappingSessions.push(s);
+          refs.push(
+            Object.freeze({
               sessionId: s.sessionId,
               provider: s.provider,
               title: s.title,
-              dateKey,
+              dateKey: slot.dateKey,
               activeMinutes: sm.dedupActiveMinutes,
               tokens: sm.totalTokens,
               ...(s.boundNotePath ? { boundNotePath: s.boundNotePath } : {}),
               ...(s.boundBlockId ? { boundBlockId: s.boundBlockId } : {}),
               ...(s.workspacePath ? { workspacePath: s.workspacePath } : {}),
-            });
-          });
-          return Object.freeze({
-            dateKey,
+            }),
+          );
+        }
+        if (refs.length === 0) continue;
+        const dm =
+          overlappingSessions.length === 1
+            ? { dedupActiveMinutes: refs[0]!.activeMinutes, totalTokens: refs[0]!.tokens }
+            : summarizeWindowMetrics(overlappingSessions, dayWin, intervalCache);
+        dayGroups.push(
+          Object.freeze({
+            dateKey: slot.dateKey,
             activeMinutes: dm.dedupActiveMinutes,
             tokens: dm.totalTokens,
             sessions: Object.freeze(refs),
-          });
-        });
+          }),
+        );
+      }
 
       return Object.freeze({
         projectName,

@@ -1,4 +1,5 @@
 import { Modal, type App } from "obsidian";
+import { isPlausibleWorkspaceDirPath } from "../../agent-deck/collectors/providers/provider-helpers";
 import type { ComposedDispatchContext } from "../../agent-deck/dispatch/context-composer";
 import type {
   AgentProviderId,
@@ -23,6 +24,7 @@ export interface DispatchModalConfirmPayload {
 
 export interface DispatchModalMountOptions {
   readonly provider: AgentProviderId;
+  readonly availableProviders?: readonly AgentProviderId[];
   readonly model?: string;
   readonly effort?: EffortLevel;
   readonly context: ComposedDispatchContext;
@@ -74,18 +76,84 @@ export function mountDispatchModalContent(
     namespaces: { kanban: kanbanNamespace },
   }) as unknown as KanbanMessages;
 
+  const safeRecentFolders = (options.recentFolders ?? []).filter((folder) =>
+    isPlausibleWorkspaceDirPath(folder),
+  );
+  let selectedProvider: AgentProviderId = options.provider;
+  let selectedModel = options.model ?? "";
   let destination: DispatchDestination = options.initialDestination ?? "background";
   let permissionMode: PermissionMode = options.initialPermissionMode ?? "plan";
-  let cwd = options.context.resolvedCwd ?? options.recentFolders?.[0] ?? "";
+  let cwd =
+    (isPlausibleWorkspaceDirPath(options.context.resolvedCwd)
+      ? options.context.resolvedCwd
+      : undefined)
+    ?? safeRecentFolders[0]
+    ?? "";
   let promptText = options.initialPrompt;
+  let submitting = false;
 
   container.replaceChildren();
   container.classList.add("spiral-day-dispatch-modal");
 
   const header = doc.createElement("h2");
   header.className = "spiral-day-dispatch-modal__title";
-  header.textContent = messages.t("kanban", "dispatch.title", { provider: options.provider });
+  header.textContent = messages.t("kanban", "dispatch.title", { provider: selectedProvider });
   container.append(header);
+
+  // Target Agent + Model selector row
+  const providerChoices: AgentProviderId[] = [
+    ...new Set<AgentProviderId>([
+      selectedProvider,
+      ...(options.availableProviders ?? []),
+      "claude",
+      "codex",
+      "antigravity",
+      "gemini-cli",
+      "deepseek-harness",
+    ]),
+  ];
+  const agentRow = doc.createElement("div");
+  agentRow.className = "spiral-day-dispatch-modal__agent-row";
+
+  const provGroup = doc.createElement("div");
+  provGroup.className = "spiral-day-dispatch-modal__group";
+  const provLabel = doc.createElement("label");
+  provLabel.className = "spiral-day-dispatch-modal__label";
+  provLabel.textContent = messages.t("kanban", "dispatch.providerLabel");
+  const provSelect = doc.createElement("select");
+  provSelect.className = "spiral-day-dispatch-modal__select";
+  provSelect.dataset.dispatchField = "provider";
+  for (const pid of providerChoices) {
+    const opt = doc.createElement("option");
+    opt.value = pid;
+    opt.textContent = `@${pid}`;
+    provSelect.append(opt);
+  }
+  provSelect.value = selectedProvider;
+  provSelect.addEventListener("change", () => {
+    selectedProvider = provSelect.value as AgentProviderId;
+    header.textContent = messages.t("kanban", "dispatch.title", { provider: selectedProvider });
+  });
+  provGroup.append(provLabel, provSelect);
+
+  const modelGroup = doc.createElement("div");
+  modelGroup.className = "spiral-day-dispatch-modal__group";
+  const modelLabel = doc.createElement("label");
+  modelLabel.className = "spiral-day-dispatch-modal__label";
+  modelLabel.textContent = messages.t("kanban", "dispatch.modelLabel");
+  const modelInput = doc.createElement("input");
+  modelInput.type = "text";
+  modelInput.className = "spiral-day-dispatch-modal__input";
+  modelInput.dataset.dispatchField = "model";
+  modelInput.value = selectedModel;
+  modelInput.placeholder = messages.t("kanban", "dispatch.modelPlaceholder");
+  modelInput.addEventListener("input", () => {
+    selectedModel = modelInput.value.trim();
+  });
+  modelGroup.append(modelLabel, modelInput);
+
+  agentRow.append(provGroup, modelGroup);
+  container.append(agentRow);
 
   // Destination selector
   const destGroup = doc.createElement("div");
@@ -154,10 +222,10 @@ export function mountDispatchModalContent(
     cwd = folderInput.value.trim();
   });
   folderGroup.append(folderLabel, folderInput);
-  if (options.recentFolders && options.recentFolders.length > 0) {
+  if (safeRecentFolders.length > 0) {
     const chips = doc.createElement("div");
     chips.className = "spiral-day-dispatch-modal__folder-chips";
-    for (const recent of options.recentFolders.slice(0, 4)) {
+    for (const recent of safeRecentFolders.slice(0, 4)) {
       const chip = doc.createElement("button");
       chip.type = "button";
       chip.className = "spiral-day-dispatch-modal__chip";
@@ -197,16 +265,39 @@ export function mountDispatchModalContent(
   // Editable prompt preview
   const previewGroup = doc.createElement("div");
   previewGroup.className = "spiral-day-dispatch-modal__group";
+  const previewHeader = doc.createElement("div");
+  previewHeader.className = "spiral-day-dispatch-modal__preview-head";
   const previewLabel = doc.createElement("label");
   previewLabel.className = "spiral-day-dispatch-modal__label";
   previewLabel.textContent = messages.t("kanban", "dispatch.previewLabel");
+  previewHeader.append(previewLabel);
+
+  const badgeStrip = doc.createElement("div");
+  badgeStrip.className = "spiral-day-dispatch-modal__context-badges";
+  const skillsCount = options.context.mountedSkills?.length ?? 0;
+  if (skillsCount > 0) {
+    const skillChip = doc.createElement("span");
+    skillChip.className = "spiral-day-dispatch-modal__ctx-chip";
+    skillChip.textContent = messages.t("kanban", "dispatch.skillsMounted", { count: skillsCount });
+    badgeStrip.append(skillChip);
+  }
+  if (options.context.skippedPrivateCount > 0) {
+    const privChip = doc.createElement("span");
+    privChip.className = "spiral-day-dispatch-modal__ctx-chip spiral-day-dispatch-modal__ctx-chip--privacy";
+    privChip.textContent = messages.t("kanban", "dispatch.privateExcluded", {
+      count: options.context.skippedPrivateCount,
+    });
+    badgeStrip.append(privChip);
+  }
+  if (badgeStrip.children.length > 0) previewHeader.append(badgeStrip);
+
   const textarea = doc.createElement("textarea");
   textarea.className = "spiral-day-dispatch-modal__textarea";
   textarea.value = promptText;
   textarea.addEventListener("input", () => {
     promptText = textarea.value;
   });
-  previewGroup.append(previewLabel, textarea);
+  previewGroup.append(previewHeader, textarea);
   container.append(previewGroup);
 
   // Footer
@@ -231,23 +322,28 @@ export function mountDispatchModalContent(
 
   const sendBtn = doc.createElement("button");
   sendBtn.type = "button";
-  sendBtn.className = "spiral-day-dispatch-modal__btn spiral-day-dispatch-modal__btn--primary";
+  sendBtn.className = "spiral-day-dispatch-modal__btn spiral-day-dispatch-modal__btn--primary mod-cta";
   sendBtn.dataset.modalAction = "send";
   sendBtn.textContent = messages.t("kanban", "dispatch.send");
   sendBtn.addEventListener("click", () => {
-    void options.onConfirm(
-      Object.freeze({
-        provider: options.provider,
-        ...(options.model ? { model: options.model } : {}),
-        ...(options.effort ? { effort: options.effort } : {}),
-        destination,
-        permissionMode,
-        ...(cwd ? { cwd } : {}),
-        prompt: promptText,
-        promptModified: promptText !== options.initialPrompt,
-        ...(options.draftPath ? { draftPath: options.draftPath } : {}),
-      }),
-    );
+    if (submitting) return;
+    submitting = true;
+    sendBtn.disabled = true;
+    const payload = Object.freeze({
+      provider: selectedProvider,
+      ...(selectedModel ? { model: selectedModel } : {}),
+      ...(options.effort ? { effort: options.effort } : {}),
+      destination,
+      permissionMode,
+      ...(cwd ? { cwd } : {}),
+      prompt: promptText,
+      promptModified: promptText !== options.initialPrompt,
+      ...(options.draftPath ? { draftPath: options.draftPath } : {}),
+    });
+    void Promise.resolve(options.onConfirm(payload)).catch(() => {
+      submitting = false;
+      sendBtn.disabled = false;
+    });
   });
 
   actions.append(cancelBtn, sendBtn);
@@ -278,9 +374,9 @@ export class DispatchModal extends Modal {
         this.#options.onCancel?.();
         this.close();
       },
-      onConfirm: async (payload) => {
-        await this.#options.onConfirm(payload);
+      onConfirm: (payload) => {
         this.close();
+        void Promise.resolve(this.#options.onConfirm(payload));
       },
     });
   }

@@ -27,6 +27,11 @@ const coreRegistration = Object.freeze({
   planner: LocaleNamespace<typeof enPlanner>;
 }>;
 
+const VALIDATED_NAMESPACES = new WeakSet<object>([
+  coreRegistration.shared,
+  coreRegistration.planner,
+]);
+
 export class MessageContractError extends Error {
   constructor(message: string) {
     super(message);
@@ -65,21 +70,30 @@ export function defineLocaleNamespace<CatalogType extends object>(
   if (namespace.trim() === "") throw new MessageContractError("Message namespace must not be empty");
   const catalogs = snapshotNamespace({ en: english, "zh-CN": chinese }) as LocaleNamespace<CatalogType>;
   assertEqualLocaleKeys(namespace, catalogs);
+  VALIDATED_NAMESPACES.add(catalogs);
   return catalogs;
 }
 
 function runtimeRegistration(extras: NamespaceRegistration): RuntimeRegistration {
-  const registration: Record<string, RuntimeNamespace> = {};
-  for (const namespace of Object.keys(extras)) {
+  const extraKeys = Object.keys(extras);
+  if (extraKeys.length === 0) return coreRegistration;
+  const registration: Record<string, RuntimeNamespace> = {
+    shared: coreRegistration.shared,
+    planner: coreRegistration.planner,
+  };
+  for (const namespace of extraKeys) {
     if (Object.prototype.hasOwnProperty.call(coreRegistration, namespace)) {
       throw new MessageContractError(`${namespace}: core message namespace cannot be replaced`);
     }
-  }
-  for (const [namespace, catalogs] of Object.entries({ ...coreRegistration, ...extras })) {
     if (namespace.trim() === "") throw new MessageContractError("Message namespace must not be empty");
-    const snapshot = snapshotNamespace(catalogs);
-    assertEqualLocaleKeys(namespace, snapshot);
-    registration[namespace] = snapshot;
+    const catalogs = extras[namespace]!;
+    if (VALIDATED_NAMESPACES.has(catalogs)) {
+      registration[namespace] = catalogs as RuntimeNamespace;
+    } else {
+      const snapshot = snapshotNamespace(catalogs);
+      assertEqualLocaleKeys(namespace, snapshot);
+      registration[namespace] = snapshot;
+    }
   }
   return Object.freeze(registration);
 }

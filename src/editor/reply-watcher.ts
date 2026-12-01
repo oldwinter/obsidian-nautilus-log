@@ -1,5 +1,26 @@
 import type { AgentProviderId, JournalTaskNode } from "../core/v2-types";
-import { parseJournalDocument } from "../workspace/journal-parser";
+import { parseJournalDocumentCached } from "../workspace/journal-parser";
+
+const MAX_SEEDED_PATHS = 200;
+const MAX_TRACKED_REPLY_KEYS = 1_000;
+
+function addBoundedSet(set: Set<string>, value: string, maxSize: number): void {
+  if (set.has(value)) set.delete(value);
+  else if (set.size >= maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function setBoundedMap(map: Map<string, string>, key: string, value: string, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 export interface DetectedManualReply {
   /** Stable per-question deduplication key (`path::blockOrLine::question`). */
@@ -34,10 +55,31 @@ export function buildManualReplyQuestionKey(
   return `${path}::${taskAnchor}::${question.trim()}`;
 }
 
+export function buildManualReplyContentKey(
+  path: string,
+  title: string,
+  question: string,
+  answer: string,
+): string {
+  return `${path}::title:${title.trim()}::q:${question.trim()}::a:${answer.trim()}`;
+}
+
+export function buildManualReplySlotKey(
+  path: string,
+  blockId: string | undefined,
+  title: string,
+  question: string,
+): string {
+  return blockId
+    ? `${path}::${blockId}::${question.trim()}`
+    : `${path}::title:${title.trim()}::q:${question.trim()}`;
+}
+
 export interface HandledQuestionTarget {
   readonly sourcePath?: string;
   readonly blockId?: string;
   readonly lineNumber?: number;
+  readonly title?: string;
   readonly question: string;
 }
 
@@ -49,7 +91,11 @@ export function detectManualRepliesInMarkdown(
   path: string,
   markdown: string,
 ): readonly DetectedManualReply[] {
-  const doc = parseJournalDocument(path, markdown);
+  // Fast substring gate: skip parsing completely unless both question & answer glyphs appear
+  if (!markdown.includes("❓") || !markdown.includes("✍️")) {
+    return Object.freeze([]);
+  }
+  const doc = parseJournalDocumentCached(path, markdown);
   const detected: DetectedManualReply[] = [];
 
   walkTasks(doc.tasks, (task) => {
@@ -71,7 +117,9 @@ export function detectManualRepliesInMarkdown(
       if (!latestAnswer) continue;
 
       const cleanAnswer = latestAnswer.answer.trim();
-      const key = buildManualReplyQuestionKey(path, task.blockId ?? task.lineNumber, q.question);
+      const key = task.blockId
+        ? buildManualReplyQuestionKey(path, task.blockId, q.question)
+        : buildManualReplyContentKey(path, task.title, q.question, cleanAnswer);
       detected.push(
         Object.freeze({
           key,
@@ -94,7 +142,7 @@ export function detectManualRepliesInMarkdown(
 }
 
 export interface ManualReplyWatcherOptions {
-  readonly onNewManualReply: (reply: DetectedManualReply) => void | Promise<void>;
+  readonly onNewManualReply: (reply: DetectedManualReply) => void | boolean | Promise<void | boolean>;
   /**
    * Optional settle delay before dispatching a completed manual reply after the cursor
    * leaves the answer line (defaults to `0` for deterministic unit tests; set e.g. `800` in live UI).
@@ -105,15 +153,21 @@ export interface ManualReplyWatcherOptions {
 /**
  * Watches Daily Note edits for newly typed manual `✍️ 答: ...` lines beneath `❓` questions (`M07`).
  * - First observation of a note seeds existing answered questions so historical replies never re-route.
- * - Deduplicates by stable question key `(path, taskAnchor, question)` so edits never spawn duplicate runs.
+ * - Uses `^block-id` when present and stable content identity (`path::title::q::a`) when absent so
+ *   inserting/deleting lines above an answered task never causes spurious re-dispatch.
+ * - Tracks `#inFlightKeys` separately from `#seenQuestionKeys` and commits to `#seenQuestionKeys`
+ *   only after `onNewManualReply` succeeds, allowing transient failures to be retried by editing.
  * - Buffers any reply while the user's cursor is still on `answerLineNumber` (never fires mid-keystroke!).
  * - Dispatches once the cursor leaves the answer line (or `flushPending()` is called) after debounce settles.
  */
 export class ManualReplyWatcher {
-  readonly #onNewManualReply: (reply: DetectedManualReply) => void | Promise<void>;
+  readonly #onNewManualReply: (reply: DetectedManualReply) => void | boolean | Promise<void | boolean>;
   readonly #debounceMs: number;
   readonly #seededPaths = new Set<string>();
   readonly #seenQuestionKeys = new Set<string>();
+  readonly #handledSlotKeys = new Set<string>();
+  readonly #inFlightKeys = new Set<string>();
+  readonly #failedAnswerBySlot = new Map<string, string>();
   readonly #pendingByKey = new Map<string, DetectedManualReply>();
   readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
   #disposed = false;
@@ -123,13 +177,25 @@ export class ManualReplyWatcher {
     this.#debounceMs = Math.max(0, options.debounceMs ?? 0);
   }
 
+  #slotKeyFor(reply: DetectedManualReply): string {
+    return buildManualReplySlotKey(reply.path, reply.parentBlockId, reply.parentTaskTitle, reply.question);
+  }
+
+  #isSuppressed(reply: DetectedManualReply): boolean {
+    if (this.#seenQuestionKeys.has(reply.key)) return true;
+    const slotKey = this.#slotKeyFor(reply);
+    if (this.#handledSlotKeys.has(slotKey)) return true;
+    if (this.#inFlightKeys.has(reply.key) || this.#inFlightKeys.has(slotKey)) return true;
+    return false;
+  }
+
   seedDocument(path: string, markdown: string): void {
     if (this.#disposed) return;
-    this.#seededPaths.add(path);
+    addBoundedSet(this.#seededPaths, path, MAX_SEEDED_PATHS);
     for (const item of detectManualRepliesInMarkdown(path, markdown)) {
       this.#clearTimer(item.key);
       this.#pendingByKey.delete(item.key);
-      this.#seenQuestionKeys.add(item.key);
+      addBoundedSet(this.#seenQuestionKeys, item.key, MAX_TRACKED_REPLY_KEYS);
     }
   }
 
@@ -147,14 +213,25 @@ export class ManualReplyWatcher {
     if (target.lineNumber !== undefined) {
       candidateKeys.push(buildManualReplyQuestionKey(target.sourcePath, target.lineNumber, target.question));
     }
+    const slotKey =
+      target.blockId
+        ? buildManualReplyQuestionKey(target.sourcePath, target.blockId, target.question)
+        : target.title !== undefined
+          ? buildManualReplySlotKey(target.sourcePath, undefined, target.title, target.question)
+          : undefined;
+
     const newlyAdded: string[] = [];
     for (const key of candidateKeys) {
       this.#clearTimer(key);
       this.#pendingByKey.delete(key);
       if (!this.#seenQuestionKeys.has(key)) {
-        this.#seenQuestionKeys.add(key);
+        addBoundedSet(this.#seenQuestionKeys, key, MAX_TRACKED_REPLY_KEYS);
         newlyAdded.push(key);
       }
+    }
+    if (slotKey && !this.#handledSlotKeys.has(slotKey)) {
+      addBoundedSet(this.#handledSlotKeys, slotKey, MAX_TRACKED_REPLY_KEYS);
+      newlyAdded.push(`slot::${slotKey}`);
     }
     return Object.freeze(newlyAdded);
   }
@@ -162,7 +239,36 @@ export class ManualReplyWatcher {
   unmarkQuestionKeys(keys: readonly string[]): void {
     if (this.#disposed) return;
     for (const key of keys) {
-      this.#seenQuestionKeys.delete(key);
+      if (key.startsWith("slot::")) {
+        this.#handledSlotKeys.delete(key.slice("slot::".length));
+      } else {
+        this.#seenQuestionKeys.delete(key);
+      }
+    }
+  }
+
+  async #dispatchReply(reply: DetectedManualReply): Promise<boolean> {
+    if (this.#disposed) return false;
+    const slotKey = this.#slotKeyFor(reply);
+    if (this.#isSuppressed(reply)) return false;
+
+    this.#inFlightKeys.add(reply.key);
+    this.#inFlightKeys.add(slotKey);
+    try {
+      const result = await this.#onNewManualReply(reply);
+      if (result === false) {
+        setBoundedMap(this.#failedAnswerBySlot, slotKey, reply.answer, MAX_TRACKED_REPLY_KEYS);
+        return false;
+      }
+      this.#failedAnswerBySlot.delete(slotKey);
+      addBoundedSet(this.#seenQuestionKeys, reply.key, MAX_TRACKED_REPLY_KEYS);
+      return true;
+    } catch {
+      setBoundedMap(this.#failedAnswerBySlot, slotKey, reply.answer, MAX_TRACKED_REPLY_KEYS);
+      return false;
+    } finally {
+      this.#inFlightKeys.delete(reply.key);
+      this.#inFlightKeys.delete(slotKey);
     }
   }
 
@@ -175,22 +281,36 @@ export class ManualReplyWatcher {
     const found = detectManualRepliesInMarkdown(path, markdown);
 
     if (!this.#seededPaths.has(path)) {
-      this.#seededPaths.add(path);
-      for (const item of found) this.#seenQuestionKeys.add(item.key);
+      addBoundedSet(this.#seededPaths, path, MAX_SEEDED_PATHS);
+      for (const item of found) addBoundedSet(this.#seenQuestionKeys, item.key, MAX_TRACKED_REPLY_KEYS);
       return Object.freeze([]);
     }
 
     const foundKeys = new Set(found.map((item) => item.key));
+    const foundSlots = new Set(found.map((item) => this.#slotKeyFor(item)));
     for (const [pendingKey, pendingReply] of [...this.#pendingByKey.entries()]) {
       if (pendingReply.path === path && !foundKeys.has(pendingKey)) {
         this.#clearTimer(pendingKey);
         this.#pendingByKey.delete(pendingKey);
       }
     }
+    for (const [slotKey] of [...this.#failedAnswerBySlot.entries()]) {
+      if (slotKey.startsWith(`${path}::`) && !foundSlots.has(slotKey)) {
+        this.#failedAnswerBySlot.delete(slotKey);
+      }
+    }
 
     const emittedNow: DetectedManualReply[] = [];
     for (const item of found) {
-      if (this.#seenQuestionKeys.has(item.key)) continue;
+      if (this.#isSuppressed(item)) continue;
+      const slotKey = this.#slotKeyFor(item);
+      const lastFailedAnswer = this.#failedAnswerBySlot.get(slotKey);
+      if (lastFailedAnswer !== undefined && lastFailedAnswer === item.answer) {
+        continue;
+      }
+      if (lastFailedAnswer !== undefined && lastFailedAnswer !== item.answer) {
+        this.#failedAnswerBySlot.delete(slotKey);
+      }
 
       if (cursorLine !== undefined && cursorLine === item.answerLineNumber) {
         // User is still typing on this answer line: buffer latest text and cancel any pending fire
@@ -205,9 +325,8 @@ export class ManualReplyWatcher {
       } else {
         this.#pendingByKey.delete(item.key);
         this.#clearTimer(item.key);
-        this.#seenQuestionKeys.add(item.key);
-        emittedNow.push(item);
-        await this.#onNewManualReply(item);
+        const ok = await this.#dispatchReply(item);
+        if (ok) emittedNow.push(item);
       }
     }
     return Object.freeze(emittedNow);
@@ -222,7 +341,7 @@ export class ManualReplyWatcher {
 
     for (const [key, reply] of [...this.#pendingByKey.entries()]) {
       if (reply.path !== path) continue;
-      if (this.#seenQuestionKeys.has(key)) {
+      if (this.#isSuppressed(reply)) {
         this.#pendingByKey.delete(key);
         this.#clearTimer(key);
         continue;
@@ -236,9 +355,8 @@ export class ManualReplyWatcher {
       } else {
         this.#pendingByKey.delete(key);
         this.#clearTimer(key);
-        this.#seenQuestionKeys.add(key);
-        emittedNow.push(reply);
-        await this.#onNewManualReply(reply);
+        const ok = await this.#dispatchReply(reply);
+        if (ok) emittedNow.push(reply);
       }
     }
     return Object.freeze(emittedNow);
@@ -252,10 +370,9 @@ export class ManualReplyWatcher {
       if (path !== undefined && reply.path !== path) continue;
       this.#clearTimer(key);
       this.#pendingByKey.delete(key);
-      if (this.#seenQuestionKeys.has(key)) continue;
-      this.#seenQuestionKeys.add(key);
-      emittedNow.push(reply);
-      await this.#onNewManualReply(reply);
+      if (this.#isSuppressed(reply)) continue;
+      const ok = await this.#dispatchReply(reply);
+      if (ok) emittedNow.push(reply);
     }
     return Object.freeze(emittedNow);
   }
@@ -271,6 +388,9 @@ export class ManualReplyWatcher {
     this.#pendingByKey.clear();
     this.#seededPaths.clear();
     this.#seenQuestionKeys.clear();
+    this.#handledSlotKeys.clear();
+    this.#inFlightKeys.clear();
+    this.#failedAnswerBySlot.clear();
   }
 
   #clearTimer(key: string): void {
@@ -289,9 +409,8 @@ export class ManualReplyWatcher {
       const reply = this.#pendingByKey.get(key);
       if (!reply) return;
       this.#pendingByKey.delete(key);
-      if (this.#seenQuestionKeys.has(key)) return;
-      this.#seenQuestionKeys.add(key);
-      void Promise.resolve(this.#onNewManualReply(reply)).catch(() => undefined);
+      if (this.#isSuppressed(reply)) return;
+      void this.#dispatchReply(reply).catch(() => undefined);
     }, this.#debounceMs);
     this.#timers.set(key, timer);
   }

@@ -319,6 +319,7 @@ export class AgentDeckRuntime {
       const metrics = computeAgentDeckDayMetrics(sessions, {
         dayStartEpochMs: dayStart,
         dayEndEpochMs: dayEnd,
+        includeHourlyBuckets: false,
       });
       days.push(
         Object.freeze({
@@ -344,7 +345,7 @@ export class AgentDeckRuntime {
       endHour: settings.customEndHour,
       cutoffHour: settings.dayCutoffHour,
     });
-    const maxDayMinute = Math.max(1440, cutoffConfig.endHour * 60);
+    const dayEndMinute = 1440 + cutoffConfig.cutoffHour * 60;
 
     const spans: InnerTrackSpan[] = [];
     for (const session of sessions) {
@@ -380,18 +381,13 @@ export class AgentDeckRuntime {
         const iv = clippedIntervals[idx]!;
         const rawStartMin = this.#minutesOfDay(iv.startMs);
         const rawEndMin = this.#minutesOfDay(iv.endMs);
-        const startMinutes =
-          cutoffConfig.endHour > 24
-            ? mapToExtendedDayMinute(rawStartMin, cutoffConfig)
-            : rawStartMin;
+        const startMinutes = mapToExtendedDayMinute(rawStartMin, cutoffConfig);
         let endMinutes =
           iv.endMs >= dayEndEpochMs
-            ? maxDayMinute
-            : cutoffConfig.endHour > 24
-              ? mapToExtendedDayMinute(rawEndMin, cutoffConfig)
-              : rawEndMin;
+            ? dayEndMinute
+            : mapToExtendedDayMinute(rawEndMin, cutoffConfig);
         if (endMinutes <= startMinutes) {
-          endMinutes = Math.min(maxDayMinute, startMinutes + Math.max(1, Math.round((iv.endMs - iv.startMs) / 60_000)));
+          endMinutes = Math.min(dayEndMinute, startMinutes + Math.max(1, Math.round((iv.endMs - iv.startMs) / 60_000)));
         }
         if (endMinutes <= startMinutes) continue;
 
@@ -474,6 +470,10 @@ export class AgentDeckRuntime {
 
     if (this.#disposed) return this.#snapshot;
 
+    // Prune cursor/session entries older than the active history window to keep long-lived heap bounded
+    const pruneCutoffMs = this.#shiftDay(todayStartEpochMs, -(effectiveHistoryWindow + 1));
+    this.#cursorStore.pruneStale(pruneCutoffMs);
+
     const rawSessions = results.flatMap((r) => [...r.sessions]);
     const warnings = results
       .map((r) => r.warning)
@@ -488,6 +488,7 @@ export class AgentDeckRuntime {
       dayStartEpochMs: todayStartEpochMs,
       dayEndEpochMs: todayEndEpochMs,
       previousSevenDayDailyMinutes: previousSevenFullDays,
+      hourOfEpochMs: (ms) => Math.floor(this.#minutesOfDay(ms) / 60),
     });
     const todaySessions = Object.freeze(
       dedup.sessions.filter(

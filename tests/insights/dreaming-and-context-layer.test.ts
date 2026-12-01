@@ -196,10 +196,10 @@ test("Dreaming MemoryLookupPort ranks Top 5 valid memories, Health Check flags i
       decisions.push({ slug: entry.slug, decision });
     },
   });
-  const sel = revRoot.findAll((n) => n.dataset.memoryField === "decision")[0]!;
-  sel.value = "拒绝";
-  sel.dispatch("change");
-  revRoot.findAll((n) => n.dataset.memoryAction === "save-next")[0]!.dispatch("click");
+  const rejectBtn = revRoot.findAll(
+    (n) => n.dataset.memoryAction === "decide" && n.dataset.memoryDecision === "拒绝",
+  )[0]!;
+  rejectBtn.dispatch("click");
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(decisions, [{ slug: "mem-7", decision: "拒绝" }]);
   revHandle.destroy();

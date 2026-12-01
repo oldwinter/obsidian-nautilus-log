@@ -454,7 +454,8 @@
 .spiral-day-planner__disclosure-row[data-tone="urgent"] .spiral-day-planner__row-title { color: var(--spiral-day-urgent); }
 .spiral-day-planner__disclosure-row[data-tone="event"] .spiral-day-planner__row-title { color: var(--spiral-day-event); }
 .spiral-day-planner__disclosure-row[data-tone="task"] .spiral-day-planner__row-title { color: var(--spiral-day-task); }
-.spiral-day-planner__disclosure-row[data-tone="completed"] { color: var(--spiral-day-completed); text-decoration: line-through; }
+.spiral-day-planner__disclosure-row[data-tone="completed"] { color: var(--spiral-day-completed); }
+.spiral-day-planner__disclosure-row[data-tone="completed"] .spiral-day-planner__row-title { text-decoration: line-through; }
 .spiral-day-planner__disclosure-row[data-tone="warning"] { color: var(--spiral-day-warning); }
 
 .spiral-day-planner__overflow,

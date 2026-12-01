@@ -44,51 +44,11 @@ function isContainerSession(session: CollectedSession): boolean {
   return session.isContainerAggregator === true || CONTAINER_PROVIDERS.has(session.provider);
 }
 
-function timeWindowsOverlap(
-  left: CollectedSession,
-  right: CollectedSession,
-  toleranceMs = DEFAULT_OVERLAP_TOLERANCE_MS,
-): boolean {
-  const leftStart = Math.min(left.startedAtEpochMs, left.lastActiveAtEpochMs);
-  const leftEnd = Math.max(left.startedAtEpochMs, left.lastActiveAtEpochMs);
-  const rightStart = Math.min(right.startedAtEpochMs, right.lastActiveAtEpochMs);
-  const rightEnd = Math.max(right.startedAtEpochMs, right.lastActiveAtEpochMs);
-  return leftStart <= rightEnd + toleranceMs && rightStart <= leftEnd + toleranceMs;
-}
-
-function sameNativeIdentity(nativeSession: CollectedSession, containerSession: CollectedSession): boolean {
-  const nativeIds = new Set(
-    [nativeSession.sessionId, nativeSession.nativeSessionId, nativeSession.sessionUuid].filter(
-      (id): id is string => typeof id === "string" && id.trim().length > 0,
-    ),
-  );
-  const containerRefs = [
-    containerSession.nativeSessionId,
-    containerSession.sessionUuid,
-  ].filter((id): id is string => typeof id === "string" && id.trim().length > 0);
-  return containerRefs.some((ref) => nativeIds.has(ref));
-}
-
-function fuzzyMatchContainerToNative(
-  nativeSession: CollectedSession,
-  containerSession: CollectedSession,
-): boolean {
-  if (!timeWindowsOverlap(nativeSession, containerSession)) return false;
-  const nativeCwd = normalizeWorkspacePath(nativeSession.workspacePath);
-  const containerCwd = normalizeWorkspacePath(containerSession.workspacePath);
-  if (!nativeCwd || !containerCwd || nativeCwd !== containerCwd) return false;
-
-  const nativeFp = normalizePromptFingerprint(
-    nativeSession.firstPrompt ?? nativeSession.rounds[0]?.userPrompt ?? nativeSession.title,
-  );
-  const containerFp = normalizePromptFingerprint(
-    containerSession.firstPrompt ?? containerSession.rounds[0]?.userPrompt ?? containerSession.title,
-  );
-  if (!nativeFp || !containerFp) return false;
-  if (nativeFp === containerFp) return true;
-  // Require at least 16 chars before allowing prefix matching so short generic titles ("fix", "test") never false-merge
-  if (Math.min(nativeFp.length, containerFp.length) < 16) return false;
-  return nativeFp.startsWith(containerFp) || containerFp.startsWith(nativeFp);
+interface IndexedNativeFuzzy {
+  readonly nIdx: number;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly fp: string;
 }
 
 function mergeNativeWithContainer(
@@ -194,36 +154,113 @@ export function deduplicateCollectedSessions(
   const matchedContainers = new Set<number>();
   let containerDupes = 0;
 
-  // Pass 2a: Exact nativeSessionId / sessionUuid match
-  for (let cIdx = 0; cIdx < containerSessions.length; cIdx += 1) {
-    const container = containerSessions[cIdx]!;
-    const nIdx = nativeSessions.findIndex((native) => sameNativeIdentity(native, container));
-    if (nIdx >= 0) {
-      const prior = mergedNative.get(nIdx);
-      const base = nativeSessions[nIdx]!;
-      mergedNative.set(
-        nIdx,
-        mergeNativeWithContainer(base, container, prior),
-      );
-      matchedContainers.add(cIdx);
-      containerDupes += 1;
+  // Pass 2a: Exact nativeSessionId / sessionUuid match (O(N + M) via ID index)
+  if (containerSessions.length > 0 && nativeSessions.length > 0) {
+    const nativeIndexById = new Map<string, number>();
+    for (let nIdx = 0; nIdx < nativeSessions.length; nIdx += 1) {
+      const native = nativeSessions[nIdx]!;
+      if (typeof native.sessionId === "string" && native.sessionId.trim().length > 0 && !nativeIndexById.has(native.sessionId)) {
+        nativeIndexById.set(native.sessionId, nIdx);
+      }
+      if (typeof native.nativeSessionId === "string" && native.nativeSessionId.trim().length > 0 && !nativeIndexById.has(native.nativeSessionId)) {
+        nativeIndexById.set(native.nativeSessionId, nIdx);
+      }
+      if (typeof native.sessionUuid === "string" && native.sessionUuid.trim().length > 0 && !nativeIndexById.has(native.sessionUuid)) {
+        nativeIndexById.set(native.sessionUuid, nIdx);
+      }
+    }
+
+    for (let cIdx = 0; cIdx < containerSessions.length; cIdx += 1) {
+      const container = containerSessions[cIdx]!;
+      let nIdx = -1;
+      const refA = container.nativeSessionId;
+      if (typeof refA === "string" && refA.trim().length > 0) {
+        const hit = nativeIndexById.get(refA);
+        if (hit !== undefined) nIdx = hit;
+      }
+      const refB = container.sessionUuid;
+      if (typeof refB === "string" && refB.trim().length > 0) {
+        const hit = nativeIndexById.get(refB);
+        if (hit !== undefined && (nIdx < 0 || hit < nIdx)) nIdx = hit;
+      }
+      if (nIdx >= 0) {
+        const prior = mergedNative.get(nIdx);
+        const base = nativeSessions[nIdx]!;
+        mergedNative.set(
+          nIdx,
+          mergeNativeWithContainer(base, container, prior),
+        );
+        matchedContainers.add(cIdx);
+        containerDupes += 1;
+      }
     }
   }
 
-  // Pass 2b: Fuzzy `(normalizedCwd + overlappingTimeWindow + normalizedFirstPromptFingerprint)`
-  for (let cIdx = 0; cIdx < containerSessions.length; cIdx += 1) {
-    if (matchedContainers.has(cIdx)) continue;
-    const container = containerSessions[cIdx]!;
-    const nIdx = nativeSessions.findIndex((native) => fuzzyMatchContainerToNative(native, container));
-    if (nIdx >= 0) {
-      const prior = mergedNative.get(nIdx);
-      const base = nativeSessions[nIdx]!;
-      mergedNative.set(
-        nIdx,
-        mergeNativeWithContainer(base, container, prior),
+  // Pass 2b: Fuzzy `(normalizedCwd + overlappingTimeWindow + normalizedFirstPromptFingerprint)`.
+  // Both exact equality and `>= 16`-char prefix matching share `fp.slice(0, 16)`, so bucketing
+  // by `${cwd}\0${fp.slice(0, 16)}` preserves exact `findIndex` tie-breaking in O(N + M).
+  if (matchedContainers.size < containerSessions.length && nativeSessions.length > 0) {
+    const nativesByCwdAndPrefix = new Map<string, IndexedNativeFuzzy[]>();
+    for (let nIdx = 0; nIdx < nativeSessions.length; nIdx += 1) {
+      const native = nativeSessions[nIdx]!;
+      const cwd = normalizeWorkspacePath(native.workspacePath);
+      if (!cwd) continue;
+      const fp = normalizePromptFingerprint(
+        native.firstPrompt ?? native.rounds[0]?.userPrompt ?? native.title,
       );
-      matchedContainers.add(cIdx);
-      containerDupes += 1;
+      if (!fp) continue;
+      const key = `${cwd}\0${fp.slice(0, 16)}`;
+      let bucket = nativesByCwdAndPrefix.get(key);
+      if (!bucket) {
+        bucket = [];
+        nativesByCwdAndPrefix.set(key, bucket);
+      }
+      bucket.push({
+        nIdx,
+        startMs: Math.min(native.startedAtEpochMs, native.lastActiveAtEpochMs),
+        endMs: Math.max(native.startedAtEpochMs, native.lastActiveAtEpochMs),
+        fp,
+      });
+    }
+
+    for (let cIdx = 0; cIdx < containerSessions.length; cIdx += 1) {
+      if (matchedContainers.has(cIdx)) continue;
+      const container = containerSessions[cIdx]!;
+      const containerCwd = normalizeWorkspacePath(container.workspacePath);
+      if (!containerCwd) continue;
+      const containerFp = normalizePromptFingerprint(
+        container.firstPrompt ?? container.rounds[0]?.userPrompt ?? container.title,
+      );
+      if (!containerFp) continue;
+      const bucket = nativesByCwdAndPrefix.get(`${containerCwd}\0${containerFp.slice(0, 16)}`);
+      if (!bucket) continue;
+
+      const cStart = Math.min(container.startedAtEpochMs, container.lastActiveAtEpochMs);
+      const cEnd = Math.max(container.startedAtEpochMs, container.lastActiveAtEpochMs);
+      let nIdx = -1;
+      for (let i = 0; i < bucket.length; i += 1) {
+        const candidate = bucket[i]!;
+        if (candidate.startMs > cEnd + DEFAULT_OVERLAP_TOLERANCE_MS) continue;
+        if (cStart > candidate.endMs + DEFAULT_OVERLAP_TOLERANCE_MS) continue;
+        if (
+          candidate.fp === containerFp
+          || (Math.min(candidate.fp.length, containerFp.length) >= 16
+            && (candidate.fp.startsWith(containerFp) || containerFp.startsWith(candidate.fp)))
+        ) {
+          nIdx = candidate.nIdx;
+          break;
+        }
+      }
+      if (nIdx >= 0) {
+        const prior = mergedNative.get(nIdx);
+        const base = nativeSessions[nIdx]!;
+        mergedNative.set(
+          nIdx,
+          mergeNativeWithContainer(base, container, prior),
+        );
+        matchedContainers.add(cIdx);
+        containerDupes += 1;
+      }
     }
   }
 
@@ -256,26 +293,40 @@ export function deduplicateCollectedSessions(
     );
   }
 
-  // Step 3: Compute accurate subsessionCount per parentSessionId
+  // Step 3: Compute accurate subsessionCount across native + merged container parentSessionIds (`P2-6`)
   const childCounts = new Map<string, number>();
   for (const session of provisional) {
-    if (session.parentSessionId) {
-      childCounts.set(session.parentSessionId, (childCounts.get(session.parentSessionId) ?? 0) + 1);
+    const pid = session.parentSessionId;
+    if (pid && pid !== session.sessionId && !session.mergedSourceSessionIds.includes(pid)) {
+      childCounts.set(pid, (childCounts.get(pid) ?? 0) + 1);
     }
   }
 
-  const finalSessions = provisional
-    .map((session) => {
-      const count = childCounts.get(session.sessionId) ?? 0;
-      if (count === session.subsessionCount) return session;
-      return Object.freeze({ ...session, subsessionCount: count });
-    })
-    .sort(
-      (a, b) =>
-        b.lastActiveAtEpochMs - a.lastActiveAtEpochMs
-        || a.provider.localeCompare(b.provider)
-        || a.sessionId.localeCompare(b.sessionId),
-    );
+  const finalSessions = (
+    childCounts.size === 0
+      ? provisional
+      : provisional.map((session) => {
+          let count = 0;
+          if (
+            session.mergedSourceSessionIds.length === 1
+            && session.mergedSourceSessionIds[0] === session.sessionId
+          ) {
+            count = childCounts.get(session.sessionId) ?? 0;
+          } else {
+            const uniqueIds = new Set<string>([session.sessionId, ...session.mergedSourceSessionIds]);
+            for (const id of uniqueIds) {
+              count += childCounts.get(id) ?? 0;
+            }
+          }
+          if (count === session.subsessionCount) return session;
+          return Object.freeze({ ...session, subsessionCount: count });
+        })
+  ).sort(
+    (a, b) =>
+      b.lastActiveAtEpochMs - a.lastActiveAtEpochMs
+      || a.provider.localeCompare(b.provider)
+      || a.sessionId.localeCompare(b.sessionId),
+  );
 
   return Object.freeze({
     sessions: Object.freeze(finalSessions),

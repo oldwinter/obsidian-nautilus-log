@@ -64,10 +64,34 @@ const ICONS: Readonly<Record<PlannerIconName, IconName>> = Object.freeze({
 
 const COLLAPSE_STORAGE_PREFIX = "spiral-day:planner-collapsed:";
 const COMPLETED_VISIBILITY_STORAGE_PREFIX = "spiral-day:planner-show-completed:";
+const MAX_STORED_PLANNER_KEYS_PER_PREFIX = 16;
 const ADAPTER_CLEANUP_DRAIN_ATTEMPTS = 3;
 const transientCollapseStore = createMemoryPlannerCollapseStore();
 const transientCompletedVisibilityStore = createMemoryPlannerCompletedVisibilityStore();
 let plannerInstanceSequence = 0;
+
+function prunePrefixedStorageKeys(storage: Storage, prefix: string, keepKey?: string): void {
+  try {
+    if (typeof storage.length !== "number" || typeof storage.key !== "function" || typeof storage.removeItem !== "function") {
+      return;
+    }
+    const matched: string[] = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i);
+      if (k && k.startsWith(prefix)) matched.push(k);
+    }
+    if (matched.length <= MAX_STORED_PLANNER_KEYS_PER_PREFIX) return;
+    let toRemove = matched.length - MAX_STORED_PLANNER_KEYS_PER_PREFIX;
+    for (const key of matched) {
+      if (toRemove <= 0) break;
+      if (key === keepKey) continue;
+      storage.removeItem(key);
+      toRemove -= 1;
+    }
+  } catch {
+    // Ignore restricted/synthetic Storage implementations
+  }
+}
 
 function createPlannerInstanceId(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
@@ -93,7 +117,9 @@ function collapseStore(storage: Storage | undefined): PlannerCollapseStore {
       }
     },
     save(instanceId: string, collapsed: boolean) {
-      storage.setItem(`${COLLAPSE_STORAGE_PREFIX}${instanceId}`, String(collapsed));
+      const key = `${COLLAPSE_STORAGE_PREFIX}${instanceId}`;
+      storage.setItem(key, String(collapsed));
+      prunePrefixedStorageKeys(storage, COLLAPSE_STORAGE_PREFIX, key);
     },
   });
 }
@@ -110,7 +136,9 @@ function completedVisibilityStore(storage: Storage | undefined): PlannerComplete
       }
     },
     save(instanceId: string, showCompleted: boolean) {
-      storage.setItem(`${COMPLETED_VISIBILITY_STORAGE_PREFIX}${instanceId}`, String(showCompleted));
+      const key = `${COMPLETED_VISIBILITY_STORAGE_PREFIX}${instanceId}`;
+      storage.setItem(key, String(showCompleted));
+      prunePrefixedStorageKeys(storage, COMPLETED_VISIBILITY_STORAGE_PREFIX, key);
     },
   });
 }

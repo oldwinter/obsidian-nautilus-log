@@ -39,12 +39,22 @@ function slugify(raw: string): string {
   return cleaned || "dispatch";
 }
 
+function formatLocalDraftStamp(epochMs: number): string {
+  const d = new Date(epochMs);
+  const yyyy = String(d.getFullYear()).padStart(4, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}T${hh}-${min}`;
+}
+
 export function buildPromptDraftPath(
   title: string,
   draftFolder = DEFAULT_DISPATCH_DRAFT_FOLDER,
   nowEpochMs = Date.now(),
 ): string {
-  const stamp = new Date(nowEpochMs).toISOString().replace(/[:.]/g, "-").slice(0, 16);
+  const stamp = formatLocalDraftStamp(nowEpochMs);
   return `${draftFolder.replace(/\/+$/, "")}/${stamp}-${slugify(title)}.md`;
 }
 

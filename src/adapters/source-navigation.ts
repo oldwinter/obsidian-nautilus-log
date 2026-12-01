@@ -53,6 +53,7 @@ async function openLeaf(
 export class ObsidianSourceNavigator {
   readonly #dependencies: SourceNavigationDependencies;
   readonly #flashTimers = new Set<{ window: Window; handle: number }>();
+  readonly #scrollFrames = new Set<{ window: Window; handle: number }>();
   #disposed = false;
 
   constructor(dependencies: SourceNavigationDependencies) {
@@ -88,6 +89,7 @@ export class ObsidianSourceNavigator {
       }, true);
       view.editor.focus();
       this.#flash(view, leaf, openedLine);
+      this.#ensureCentered(view, leaf, openedLine);
     }
     return Object.freeze({ kind: "opened", path: resolved.path, line: openedLine, location });
   }
@@ -105,6 +107,7 @@ export class ObsidianSourceNavigator {
       leaf.view.editor.scrollIntoView({ from: { line: 0, ch: 0 }, to: { line: 0, ch: 0 } }, true);
       leaf.view.editor.focus();
       this.#flash(leaf.view, leaf, 0);
+      this.#ensureCentered(leaf.view, leaf, 0);
     }
     return Object.freeze({ kind: "opened", path, line: 0, location: "main" });
   }
@@ -130,6 +133,7 @@ export class ObsidianSourceNavigator {
       );
       leaf.view.editor.focus();
       this.#flash(leaf.view, leaf, openedLine);
+      this.#ensureCentered(leaf.view, leaf, openedLine);
     }
     return Object.freeze({ kind: "opened", path, line: openedLine, location });
   }
@@ -149,6 +153,52 @@ export class ObsidianSourceNavigator {
     this.#disposed = true;
     for (const timer of this.#flashTimers) timer.window.clearTimeout(timer.handle);
     this.#flashTimers.clear();
+    for (const frame of this.#scrollFrames) frame.window.cancelAnimationFrame?.(frame.handle);
+    this.#scrollFrames.clear();
+  }
+
+  #ensureCentered(view: MarkdownView, leaf: WorkspaceLeaf, requestedLine: number): void {
+    if (this.#disposed) return;
+    const ownerWindow = view.containerEl?.ownerDocument?.defaultView;
+    if (!ownerWindow || typeof ownerWindow.requestAnimationFrame !== "function") return;
+    const recenter = (): void => {
+      if (this.#disposed || leaf.view !== view) return;
+      const line = Math.min(requestedLine, Math.max(0, view.editor.lineCount() - 1));
+      view.editor.scrollIntoView(
+        { from: { line, ch: 0 }, to: { line, ch: 0 } },
+        true,
+      );
+      const cm = (view.editor as unknown as {
+        cm?: {
+          scrollDOM?: HTMLElement;
+          state?: { doc?: { lines: number; line(n: number): { from: number } } };
+          coordsAtPos?: (pos: number) => { top: number; bottom: number } | null;
+        };
+      }).cm;
+      if (cm?.scrollDOM && cm.state?.doc && typeof cm.coordsAtPos === "function") {
+        const cmLineNo = Math.max(1, Math.min(cm.state.doc.lines, line + 1));
+        const coords = cm.coordsAtPos(cm.state.doc.line(cmLineNo).from);
+        if (coords) {
+          const rect = cm.scrollDOM.getBoundingClientRect();
+          if (coords.top < rect.top + 24 || coords.bottom > rect.bottom - 24) {
+            const delta = (coords.top + coords.bottom) / 2 - (rect.top + rect.bottom) / 2;
+            cm.scrollDOM.scrollTop = Math.max(0, cm.scrollDOM.scrollTop + delta);
+          }
+        }
+      }
+    };
+    const entry = { window: ownerWindow, handle: 0 };
+    entry.handle = ownerWindow.requestAnimationFrame(() => {
+      this.#scrollFrames.delete(entry);
+      recenter();
+      const followTimer = { window: ownerWindow, handle: 0 };
+      followTimer.handle = ownerWindow.setTimeout(() => {
+        this.#flashTimers.delete(followTimer);
+        recenter();
+      }, 80);
+      this.#flashTimers.add(followTimer);
+    });
+    this.#scrollFrames.add(entry);
   }
 
   #flash(view: MarkdownView, leaf: WorkspaceLeaf, requestedLine: number): void {
