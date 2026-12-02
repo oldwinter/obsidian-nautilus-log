@@ -180,6 +180,8 @@ export type PlannerCatalog = Readonly<{
   "v2.mainlineOverLimit": string;
   "v2.mainlineProgress": MessageFunction<{ done: number; total: number }>;
   "v2.menuClearPriority": string;
+  "v2.menuSelectStatus": string;
+  "v2.menuArchiveCompleted": string;
   "v2.menuPomo15": string;
   "v2.menuPomo25": string;
   "v2.menuPomoByEstimate": MessageFunction<{ minutes: number }>;
@@ -200,6 +202,10 @@ export type PlannerCatalog = Readonly<{
   "v2.noticePomodoroStarted": MessageFunction<{ minutes: number }>;
   "v2.noticePomodoroStopped": MessageFunction<{ minutes: number }>;
   "v2.noticeReviewConfirmed": string;
+  "v2.dateNext": string;
+  "v2.datePrevious": string;
+  "v2.dateToday": string;
+  "v2.innerStatusLabel": MessageFunction<{ status: string }>;
   "v2.noticeReviewNotFound": string;
   "v2.noticeWriteConflict": string;
   "v2.playbackPause": string;

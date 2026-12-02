@@ -8,6 +8,8 @@ import type {
 
 export interface MenubarAgentPill {
   readonly provider: AgentProviderId;
+  readonly displayName?: string;
+  readonly colorHex?: string;
   readonly activeMinutes: number;
   readonly doingCount: number;
   readonly waitingCount: number;
@@ -23,6 +25,9 @@ export interface MenubarSessionEntry {
   readonly activeMinutes: number;
   readonly tokens: number | null;
   readonly deepLink: string;
+  readonly currentAction?: string;
+  readonly pendingApprovalTool?: string;
+  readonly isBound?: boolean;
 }
 
 export interface MenubarBridgePayload {
@@ -35,8 +40,78 @@ export interface MenubarBridgePayload {
   readonly delta7dPercent: number | null;
   readonly doingCount: number;
   readonly waitingCount: number;
+  readonly hitLimitCount?: number;
+  readonly locale?: "zh-CN" | "en";
   readonly agentPills: readonly MenubarAgentPill[];
   readonly sessions: readonly MenubarSessionEntry[];
+}
+
+export const MENUBAR_MAX_SESSIONS = 20;
+/** Refresh `updatedAt` at least this often so the companion's 90 s freshness check stays green. */
+export const MENUBAR_HEARTBEAT_INTERVAL_MS = 60_000;
+
+const DEFAULT_PROVIDER_COLOR_HEX = "#64748B";
+
+const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  "gemini-cli": "Gemini",
+  opencode: "OpenCode",
+  hermes: "Hermes",
+  openclaw: "OpenClaw",
+  goose: "Goose",
+  "grok-bot": "Grok Bot",
+  "t3-code": "T3 Code",
+  muse: "Muse",
+  "deepseek-harness": "DeepSeek Harness",
+  "minimax-code": "MiniMax",
+  qwenwork: "QwenWork",
+  qoder: "Qoder",
+  workbuddy: "WorkBuddy",
+  "kimi-code": "Kimi Code",
+  "doubao-work": "Doubao",
+  teleagent: "TeleAgent",
+  cindy: "Cindy",
+  orca: "Orca",
+  trae: "Trae",
+});
+
+const PROVIDER_COLOR_HEX: Readonly<Record<string, string>> = Object.freeze({
+  claude: "#EA6A3B",
+  codex: "#3B82F6",
+  workbuddy: "#10B981",
+  "deepseek-harness": "#6366F1",
+  qoder: "#8B5CF6",
+  opencode: "#06B6D4",
+});
+
+/** Action urgency for menu bar ordering: needs-attention first, then live, then the rest. */
+const SESSION_URGENCY_RANK: Readonly<Record<SessionStatus, number>> = Object.freeze({
+  "waiting-reply": 0,
+  "rate-limited": 0,
+  running: 1,
+  unclaimed: 2,
+  completed: 2,
+  error: 2,
+});
+
+function menubarDisplayName(provider: AgentProviderId): string {
+  const known = PROVIDER_DISPLAY_NAMES[provider];
+  if (known) return known;
+  const label = provider.startsWith("acp:") ? provider.slice(4) : provider;
+  if (!label) return "Agent";
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+export function menubarProviderColorHex(provider: AgentProviderId): string {
+  return PROVIDER_COLOR_HEX[provider] ?? DEFAULT_PROVIDER_COLOR_HEX;
+}
+
+function trimmedOrUndefined(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 export interface MenubarBridgeDependencies {
@@ -56,16 +131,32 @@ export interface MenubarBridgeBuildOptions {
   readonly resolvedLines?: ReadonlyMap<string, number>;
 }
 
+export interface MenubarBridgeFlushOptions {
+  /**
+   * Write even when the semantic payload is unchanged. Used when the setting is
+   * toggled ON so the companion sees a snapshot immediately instead of waiting
+   * for the next scan.
+   */
+  readonly force?: boolean;
+}
+
 export function buildObsidianDeepLink(
   vaultName: string,
-  action: "open-deck" | "rescan" | "open-dashboard" | "open-workbench" | "jump",
-  extra: Readonly<{ readonly file?: string; readonly line?: number }> = {},
+  action:
+    | "open-deck"
+    | "rescan"
+    | "open-dashboard"
+    | "open-workbench"
+    | "jump"
+    | "focus-session",
+  extra: Readonly<{ readonly file?: string; readonly line?: number; readonly sessionId?: string }> = {},
 ): string {
   const params = new URLSearchParams();
   if (vaultName) params.set("vault", vaultName);
   params.set("action", action);
   if (extra.file) params.set("file", extra.file);
   if (extra.line !== undefined) params.set("line", String(extra.line));
+  if (extra.sessionId) params.set("sessionId", extra.sessionId);
   return `obsidian://spiral-day?${params.toString()}`;
 }
 
@@ -83,20 +174,36 @@ export function buildMenubarBridgePayload(
   const agentPills: MenubarAgentPill[] = snapshot.dayMetrics.providers.map((p) =>
     Object.freeze({
       provider: p.provider,
+      displayName: menubarDisplayName(p.provider),
+      colorHex: menubarProviderColorHex(p.provider),
       activeMinutes: p.dedupActiveMinutes,
       doingCount: p.runningCount,
       waitingCount: p.waitingCount,
     }),
   );
 
-  const sessions: MenubarSessionEntry[] = snapshot.todaySessions.map((s: DeduplicatedSession) => {
+  const orderedSessions = [...snapshot.todaySessions]
+    .sort((a, b) => {
+      const byUrgency = SESSION_URGENCY_RANK[a.status] - SESSION_URGENCY_RANK[b.status];
+      if (byUrgency !== 0) return byUrgency;
+      return b.lastActiveAtEpochMs - a.lastActiveAtEpochMs;
+    })
+    .slice(0, MENUBAR_MAX_SESSIONS);
+
+  const sessions: MenubarSessionEntry[] = orderedSessions.map((s: DeduplicatedSession) => {
     const lastRound = s.rounds[s.rounds.length - 1];
     const summary = lastRound?.conclusion || lastRound?.taskSummary || s.firstPrompt || s.title;
-    const lineKey = s.boundNotePath ? `${s.boundNotePath}#${s.boundBlockId ?? ""}` : "";
+    const boundNotePath = s.boundNotePath;
+    const lineKey = boundNotePath ? `${boundNotePath}#${s.boundBlockId ?? ""}` : "";
     const resolvedLine = lineKey ? (options.resolvedLines?.get(lineKey) ?? 0) : 0;
-    const deepLink = s.boundNotePath
-      ? buildObsidianDeepLink(vaultName, "jump", { file: s.boundNotePath, line: resolvedLine })
-      : buildObsidianDeepLink(vaultName, "open-deck");
+    const isBound = Boolean(boundNotePath);
+    const deepLink = boundNotePath
+      ? buildObsidianDeepLink(vaultName, "jump", { file: boundNotePath, line: resolvedLine })
+      : s.sessionId
+        ? buildObsidianDeepLink(vaultName, "focus-session", { sessionId: s.sessionId })
+        : buildObsidianDeepLink(vaultName, "open-deck");
+    const currentAction = trimmedOrUndefined(s.progress?.currentAction);
+    const pendingApprovalTool = trimmedOrUndefined(s.progress?.pendingApprovalTool);
     return Object.freeze({
       sessionId: s.sessionId,
       provider: s.provider,
@@ -107,6 +214,9 @@ export function buildMenubarBridgePayload(
       activeMinutes: s.activeMinutes,
       tokens: s.usage.totalTokens ?? null,
       deepLink,
+      ...(currentAction ? { currentAction } : {}),
+      ...(pendingApprovalTool ? { pendingApprovalTool } : {}),
+      isBound,
     });
   });
 
@@ -120,6 +230,8 @@ export function buildMenubarBridgePayload(
     delta7dPercent: snapshot.dayMetrics.sevenDayDeltaPercent,
     doingCount: snapshot.dayMetrics.runningCount,
     waitingCount: snapshot.dayMetrics.waitingCount,
+    hitLimitCount: snapshot.dayMetrics.hitLimitCount,
+    locale: isZh ? "zh-CN" : "en",
     agentPills: Object.freeze(agentPills),
     sessions: Object.freeze(sessions),
   });
@@ -140,6 +252,7 @@ export class MenubarBridge {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
   #lastSemanticSignature = "";
+  #lastWriteEpochMs = 0;
 
   constructor(deps: MenubarBridgeDependencies) {
     this.#deps = deps;
@@ -167,7 +280,10 @@ export class MenubarBridge {
     this.#unsubscribe = undefined;
   }
 
-  async flushNow(snapshot = this.#deps.runtime.snapshot): Promise<boolean> {
+  async flushNow(
+    snapshot = this.#deps.runtime.snapshot,
+    options: MenubarBridgeFlushOptions = {},
+  ): Promise<boolean> {
     if (this.#disposed || !this.#deps.host.isDesktop || !this.#deps.isEnabled()) return false;
     this.#clearTimer();
     const now = this.#deps.now ? this.#deps.now() : Date.now();
@@ -190,13 +306,20 @@ export class MenubarBridge {
       ...(locale ? { locale } : {}),
       resolvedLines,
     });
-    // Exclude volatile `updatedAt` timestamp so identical idle polls perform zero disk writes
+    // Exclude volatile `updatedAt` timestamp so identical idle polls perform zero disk writes,
+    // but refresh it at least every 60 s while enabled: the Swift companion treats snapshots
+    // older than 90 s as "Obsidian not running".
     const { updatedAt: _ignoredUpdatedAt, ...semanticBody } = payload;
     const semanticSignature = JSON.stringify(semanticBody);
-    if (semanticSignature === this.#lastSemanticSignature) return false;
+    const heartbeatDue =
+      this.#lastWriteEpochMs > 0 && now - this.#lastWriteEpochMs >= MENUBAR_HEARTBEAT_INTERVAL_MS;
+    if (!options.force && !heartbeatDue && semanticSignature === this.#lastSemanticSignature) return false;
     const json = `${JSON.stringify(payload, null, 2)}\n`;
     const written = await this.#deps.host.writeTextAtomic(this.#statePath, json);
-    if (written) this.#lastSemanticSignature = semanticSignature;
+    if (written) {
+      this.#lastSemanticSignature = semanticSignature;
+      this.#lastWriteEpochMs = now;
+    }
     return written;
   }
 

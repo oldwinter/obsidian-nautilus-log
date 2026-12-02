@@ -376,3 +376,115 @@ test("P0-4, P1-3 & P2-16: SSH quoting & host validation, reply-router guardrails
   assert.equal(parseSpiralDayProtocolParams({ action: "jump", file: "2026-12-01.md", line: "10abc" }), undefined);
   assert.equal(parseSpiralDayProtocolParams({ action: "jump", file: "2026-12-01.md", line: "-5" }), undefined);
 });
+
+test("Wave 5 R-P2-13: leading-dash prompts cannot become CLI options and permission-bypass flags are blocked", async () => {
+  const claude = buildAgentCliInvocation({
+    provider: "claude",
+    permissionMode: "plan",
+    destination: "background",
+    prompt: "--version",
+    title: "flag prompt",
+  });
+  assert.deepEqual([...claude.args].slice(0, 2), ["-p", " --version"]);
+  assert.equal([...claude.args].includes("--version"), false);
+
+  const codex = buildAgentCliInvocation({
+    provider: "codex",
+    permissionMode: "plan",
+    destination: "background",
+    prompt: "--dangerously-skip-permissions",
+    title: "bypass prompt",
+  });
+  assert.equal([...codex.args].at(-1), " --dangerously-skip-permissions");
+
+  const resume = buildAgentResumeInvocation("claude", "sess-1", "-p");
+  assert.deepEqual([...resume.args], ["--resume", "sess-1", "-p", " -p"]);
+
+  // Plain Markdown prompts (bullets, horizontal rules, prose) are untouched.
+  const plain = buildAgentCliInvocation({
+    provider: "claude",
+    permissionMode: "plan",
+    destination: "background",
+    prompt: "- bullet\n---\nbody",
+    title: "plain",
+  });
+  assert.equal([...plain.args][1], "- bullet\n---\nbody");
+
+  const port = new MemoryJournalTextPort({});
+  const enforcer = new AcpGuardrailEnforcer({
+    textPort: port,
+    getAuditNotePath: () => "Agent Deck/安全审计.md",
+  });
+  const blocked = await enforcer.evaluateDispatch({
+    provider: "claude",
+    command: "claude",
+    args: ["-p", "--dangerously-skip-permissions"],
+    permissionMode: "plan",
+    prompt: "--dangerously-skip-permissions",
+  });
+  assert.equal(blocked.allowed, false);
+  assert.match(blocked.reason ?? "", /permission-bypass|权限绕过/);
+
+  const versionPrompt = await enforcer.evaluateDispatch({
+    provider: "claude",
+    command: "claude",
+    args: ["-p", " --version"],
+    permissionMode: "plan",
+    prompt: "--version",
+  });
+  assert.equal(versionPrompt.allowed, true);
+
+  const host = new MemoryHostPort();
+  let spawns = 0;
+  host.setSpawnHandler(() => {
+    spawns += 1;
+    return { ok: true, exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+  });
+  const dispatcher = new AcpDispatcher({
+    host,
+    queue: new BlockWriteQueue(),
+    textPort: port,
+    guardrails: enforcer,
+  });
+  const mismatch = await dispatcher.dispatch({
+    provider: "claude",
+    permissionMode: "plan",
+    destination: "background",
+    prompt: "continue",
+    title: "cross-provider",
+    dispatchMode: "continue",
+    resumeSessionId: "codex-abc123",
+    resumeSessionProvider: "codex",
+  });
+  assert.equal(mismatch.ok, false);
+  if (!mismatch.ok) assert.equal(mismatch.code, "guardrail-blocked");
+  assert.equal(spawns, 0, "fail-closed before spawning or writing a journal link");
+  dispatcher.dispose();
+});
+
+test("Wave 7 R2-Obs #4: non-plain-object state JSON is rejected like Swift's JSONDecoder", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "spiral-menubar-w7-"));
+  try {
+    const tmpState = path.join(tmpDir, "menubar-state.json");
+    writeFileSync(tmpState, JSON.stringify(["a", { secret: 1 }]));
+    const arrayOut = execFileSync(
+      process.execPath,
+      ["companion/macos/spiral-day-menubar.mjs", "--state", tmpState, "--json"],
+      { encoding: "utf8" },
+    );
+    const arrayParsed = JSON.parse(arrayOut) as { status?: string; statePath?: string };
+    assert.equal(arrayParsed.status, "missing");
+    assert.equal(arrayParsed.statePath, tmpState);
+    assert.doesNotMatch(arrayOut, /secret/);
+
+    writeFileSync(tmpState, JSON.stringify("just a string"));
+    const scalarOut = execFileSync(
+      process.execPath,
+      ["companion/macos/spiral-day-menubar.mjs", "--state", tmpState, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal((JSON.parse(scalarOut) as { status?: string }).status, "missing");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

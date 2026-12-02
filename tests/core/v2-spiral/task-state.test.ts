@@ -22,12 +22,22 @@ import {
 } from "../../../src/core/task-state.ts";
 import type { JournalTaskNode } from "../../../src/core/v2-types.ts";
 
-test("v2 task state defines all 10 semantic statuses and human-settable subset", () => {
-  assert.equal(V2_TASK_STATUSES.length, 10);
+test("v2 task state defines all 11 semantic statuses (including HITLIMIT) and human-settable subset", () => {
+  assert.equal(V2_TASK_STATUSES.length, 11);
   for (const status of V2_TASK_STATUSES) {
     assert.equal(isV2TaskStatus(status), true);
     assert.equal(V2_STATUS_META[status].status, status);
   }
+  assert.equal(isV2TaskStatus("HITLIMIT"), true);
+  assert.equal(V2_STATUS_META.HITLIMIT.icon, "◔");
+  assert.equal(V2_STATUS_META.HITLIMIT.cssTone, "hitlimit");
+  assert.equal(V2_STATUS_META.HITLIMIT.spiralColorVar, "--sd-status-hitlimit");
+  assert.equal(V2_STATUS_META.HITLIMIT.kanbanLane, "REVIEW");
+  assert.equal(V2_STATUS_META.HITLIMIT.organizerSection, "doing");
+  assert.equal(V2_STATUS_META.HITLIMIT.isActive, true);
+  assert.equal(V2_STATUS_META.HITLIMIT.isTerminal, false);
+  assert.equal(V2_STATUS_META.HITLIMIT.isSchedulable, false);
+
   assert.equal(isV2TaskStatus("UNKNOWN"), false);
   assert.equal(HUMAN_SETTABLE_STATUSES.includes("DELEGATED"), false);
   assert.equal(HUMAN_SETTABLE_STATUSES.includes("NEEDOK?"), false);
@@ -41,6 +51,7 @@ test("v2 task state defines all 10 semantic statuses and human-settable subset",
   assert.equal(planItemStatusFromV2("CANCELLED"), "done");
   assert.equal(planItemStatusFromV2("SUSPENDED"), "done");
   assert.equal(planItemStatusFromV2("TOREVIEW"), "open");
+  assert.equal(planItemStatusFromV2("HITLIMIT"), "open");
 });
 
 test("priority parsing and ranking orders A < B < C < none", () => {
@@ -190,4 +201,22 @@ test("status dot cycling and line rewriters preserve titles, manual progress, an
     rewriteLinePriority("- TODO [#A] Ship it 30m ^x1", null),
     "- TODO Ship it 30m ^x1",
   );
+
+  // HITLIMIT status cycling, fuzzy priority, and line rewriters
+  assert.equal(cycleTaskStatus("HITLIMIT"), "DONE");
+  assert.equal(
+    rewriteLineStatus("- HITLIMIT [#A] 额度耗尽任务 ^h1", "DOING"),
+    "- DOING [#A] 额度耗尽任务 ^h1",
+  );
+  assert.equal(
+    rewriteLinePriority("- HITLIMIT 额度耗尽任务 ^h1", "A"),
+    "- HITLIMIT [#A] 额度耗尽任务 ^h1",
+  );
+  assert.equal(
+    transitionLineToDoneWithRange("- HITLIMIT 19:52 🤖 额度耗尽任务 ^h1", 19 * 60 + 50, 20 * 60 + 40),
+    "- DONE 19:50-20:40 🤖 额度耗尽任务 ^h1",
+  );
+  const fuzzyHitlimit = normalizeFuzzyPriorityLine("- hitlimit A 恢复任务");
+  assert.equal(fuzzyHitlimit.changed, true);
+  assert.equal(fuzzyHitlimit.line, "- HITLIMIT [#A] 恢复任务");
 });

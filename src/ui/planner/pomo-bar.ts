@@ -149,8 +149,9 @@ export function renderV2HeaderStack(
   }
   stack.append(mainlineStrip);
 
-  // 2. AI Collaboration Summary Row (only when agent collaboration exists)
-  if (options.collaboration.dedupActiveMinutes > 0) {
+  // 2. AI Collaboration Summary Row (visible whenever minutes OR tokens exist — a token-only
+  // session must not hide the strip)
+  if (options.collaboration.dedupActiveMinutes > 0 || (options.collaboration.totalTokens ?? 0) > 0) {
     const collab = el(doc, "div", "spiral-day-v2__collab-strip");
     const summaryText = el(doc, "span", "spiral-day-v2__collab-summary");
     const durationText = formatDurationCompact(options.collaboration.dedupActiveMinutes);

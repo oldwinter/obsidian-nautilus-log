@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { builtinModules } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
@@ -102,6 +103,32 @@ test("DesktopHostPort executes atomic writes, byte-sliced reads, recursive walks
     const proc = await host.spawnLocal(process.execPath, ["-e", "process.stdout.write('bridge-ok')"]);
     assert.equal(proc.ok, true);
     assert.equal(proc.stdout, "bridge-ok");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 5 QA-P2-2: node:sqlite is loaded through CJS require gated on builtinModules", async () => {
+  const source = await readFile("src/agent-deck/host/desktop-bridge.ts", "utf8");
+  assert.doesNotMatch(source, /import\(\s*["']node:sqlite["']\s*\)/);
+  assert.match(source, /builtinModules\.includes\(["']sqlite["']\)/);
+  assert.match(source, /requireFn\(["']node:sqlite["']\)/);
+
+  if (!builtinModules.includes("sqlite") && !builtinModules.includes("node:sqlite")) return;
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "spiral-day-sqlite-"));
+  try {
+    const dbPath = path.join(tmpDir, "opencode.db");
+    const sqlite = await import("node:sqlite");
+    const db = new sqlite.DatabaseSync(dbPath);
+    db.exec("CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT); INSERT INTO session VALUES ('s1', 'demo');");
+    db.close();
+    const host = createDesktopHostPort();
+    const result = await host.querySqliteReadOnly(dbPath, "SELECT id, title FROM session");
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.rows.length, 1);
+      assert.equal(result.rows[0]!.title, "demo");
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

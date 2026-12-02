@@ -1,4 +1,9 @@
-import { indentationWidth, parseWikiLinks } from "../../core/grammar-v2";
+import {
+  indentationWidth,
+  parseConclusionChild,
+  parseV2ListLine,
+  parseWikiLinks,
+} from "../../core/grammar-v2";
 import { redactText } from "../../core/redactor";
 import type { JournalTaskNode, MemoryEntry } from "../../core/v2-types";
 import { parseJournalDocument } from "../../workspace/journal-parser";
@@ -12,6 +17,16 @@ import {
 } from "../../workspace/privacy-filter";
 
 export const MAX_INJECTED_MEMORIES = 5;
+export const MAX_PARENT_CONTEXT_CHARS = 2_400;
+export const MAX_PARENT_CONTEXT_BLOCKS = 16;
+
+export type ParentContextBlockKind = "note" | "conclusion" | "session";
+
+export interface ParentContextBlock {
+  readonly kind: ParentContextBlockKind;
+  readonly label: string;
+  readonly content: string;
+}
 
 export interface VaultNoteLookupPort {
   readNoteByLink(linkTarget: string): Promise<Readonly<{ path: string; content: string }> | undefined>;
@@ -41,6 +56,7 @@ export interface ComposedDispatchContext {
   readonly projectName?: string;
   readonly resolvedCwd?: string;
   readonly parentBreadcrumbs: readonly string[];
+  readonly parentContextBlocks?: readonly ParentContextBlock[];
   readonly childBlocks: readonly string[];
   readonly inlineProgressHint?: string;
   readonly mountedSkills: readonly MountedSkill[];
@@ -239,6 +255,79 @@ export async function composeDispatchContext(
     }
   }
 
+  // Rich subtask parent context: bounded, non-private ancestor notes, latest round conclusions,
+  // and linked parent sessions (never leaks `#private` lines or subtrees).
+  const parentContextBlocks: ParentContextBlock[] = [];
+  let parentContextChars = 0;
+  const pushParentBlock = (block: ParentContextBlock): boolean => {
+    if (parentContextBlocks.length >= MAX_PARENT_CONTEXT_BLOCKS) return false;
+    const content =
+      block.content.length > MAX_PARENT_CONTEXT_CHARS
+        ? `${block.content.slice(0, MAX_PARENT_CONTEXT_CHARS - 1)}…`
+        : block.content;
+    const cost = content.length + block.label.length + 8;
+    if (parentContextBlocks.length > 0 && parentContextChars + cost > MAX_PARENT_CONTEXT_CHARS) {
+      return false;
+    }
+    parentContextBlocks.push(Object.freeze({ ...block, content }));
+    parentContextChars += cost;
+    return true;
+  };
+
+  if (!sourceIsPrivate && task && task.indent > 0 && ancestors.length > 0) {
+    for (const ancestor of ancestors) {
+      if (isPrivateLine(ancestor.rawFirstLine)) continue;
+      const label = ancestor.title;
+
+      let skipIndent: number | null = null;
+      for (let i = ancestor.lineNumber + 1; i <= ancestor.endLineNumber; i += 1) {
+        const line = lines[i]!;
+        if (line.trim().length === 0) continue;
+        const indent = indentationWidth(/^([ \t]*)/.exec(line)![1]!);
+        if (skipIndent !== null) {
+          if (indent > skipIndent) continue;
+          skipIndent = null;
+        }
+        const parsedBullet = parseV2ListLine(line);
+        const isStructuredTaskLine =
+          parsedBullet !== undefined && (parsedBullet.status !== undefined || parsedBullet.isCheckbox);
+        if (
+          isPrivateLine(line)
+          || isAiChildMarkerLine(line)
+          || parseConclusionChild(line, i) !== undefined
+          || isStructuredTaskLine
+        ) {
+          skipIndent = indent;
+          continue;
+        }
+        const content = line.trim().replace(/^[-+*][ \t]+/, "");
+        if (content.length > 0 && !pushParentBlock({ kind: "note", label, content })) break;
+      }
+
+      const conclusions = [
+        ...ancestor.rounds.map((round) => ({ lineNumber: round.lineNumber, text: round.conclusion })),
+        ...(ancestor.conclusions ?? []).map((conclusion) => ({
+          lineNumber: conclusion.lineNumber,
+          text: conclusion.summary,
+        })),
+      ]
+        .filter((entry) => entry.text.trim().length > 0)
+        .sort((a, b) => a.lineNumber - b.lineNumber)
+        .slice(-2);
+      for (const conclusion of conclusions) {
+        pushParentBlock({ kind: "conclusion", label, content: conclusion.text.trim() });
+      }
+
+      for (const link of ancestor.sessionLinks.slice(0, 2)) {
+        pushParentBlock({
+          kind: "session",
+          label,
+          content: `${link.label}${link.sessionId ? ` · ${link.sessionId}` : ""}`,
+        });
+      }
+    }
+  }
+
   // Combine project & skill wikilinks across task + ancestors (withheld when source note is private)
   const allLinksRaw = sourceIsPrivate
     ? ""
@@ -337,6 +426,7 @@ export async function composeDispatchContext(
     ...(projectName ? { projectName } : {}),
     ...(resolvedCwd ? { resolvedCwd } : {}),
     parentBreadcrumbs: Object.freeze(parentBreadcrumbs),
+    parentContextBlocks: Object.freeze(parentContextBlocks),
     childBlocks: Object.freeze(childBlocks),
     ...(inlineProgressHint ? { inlineProgressHint } : {}),
     mountedSkills: Object.freeze(mountedSkills),

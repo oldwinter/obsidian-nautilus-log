@@ -1,6 +1,11 @@
 import { mergeTimeIntervals, sumUnionMinutes, type TimeRangeInterval } from "../../../core/metrics";
 import { redactText } from "../../../core/redactor";
-import type { AgentProviderId, SessionStatus, TokenUsage } from "../../../core/v2-types";
+import type {
+  AgentProviderId,
+  SessionProgressSnapshot,
+  SessionStatus,
+  TokenUsage,
+} from "../../../core/v2-types";
 import type { HostFileStat, LocalHostPort } from "../../host/host-port";
 import type {
   AgentCollector,
@@ -22,6 +27,141 @@ const MAX_TOOL_REDACT_INPUT_CHARS = 1_024;
 const MAX_RETAINED_PROMPT_CHARS = 512;
 const MAX_RETAINED_REPLY_CHARS = 2_048;
 const MAX_RETAINED_REPLIES_PER_SESSION = 12;
+const MAX_CURRENT_ACTION_CHARS = 96;
+
+/**
+ * Detects provider rate-limit / quota exhaustion messages (`429`, `rate_limit_error`,
+ * `usage limit`, `quota exceeded`, `too many requests`, `hit limit`, `限额`).
+ */
+export function isRateLimitErrorText(raw: string | undefined): boolean {
+  if (!raw) return false;
+  return /\b429\b|rate[\s_-]?limit|usage[\s_-]?limit|quota[\s_-]?(?:exceeded|exhausted|limit)|too many requests|hit[\s_-]+(?:the[\s_-]+)?limit|limit[\s_-]+(?:reached|exceeded)|overloaded_error|限额|额度[^\n]{0,6}(?:用完|耗尽|超限|不足)/i.test(
+    raw,
+  );
+}
+
+const APPROVAL_REQUEST_RE =
+  /(?:^|[./_-])(?:permission[/_]request|approval[/_]request(?:ed)?|exec[/_]approval[/_]request|apply[/_]patch[/_]approval[/_]request|tool[/_]approval[/_]request|request[/_](?:permission|approval)|needs[/_]approval)(?:$|[./_-])/i;
+const PENDING_APPROVAL_STATUS_RE =
+  /(?:^|[._-])(?:pending|waiting|needs|requested)[._-]?(?:approval|permission|input)(?:$|[._-])/i;
+const TOOL_RESULT_TYPE_RE =
+  /(?:^|[./_-])(?:tool_result|toolresult|function_call_output|function_result|exec_command_output|tool\/result)(?:$|[./_-])/i;
+const ERROR_RECORD_TYPE_RE = /(?:^|[./_-])(?:error|turn_error|session_error|turn\/error|error\/message)(?:$|[./_-])/i;
+const COMPLETED_STEP_STATUS_RE = /^(?:completed?|done|finished|resolved)$/i;
+const ACTIVE_STEP_STATUS_RE = /^(?:in[_-]?progress|active|running|doing|started)$/i;
+
+function parseToolInputRecord(raw: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) return undefined;
+    try {
+      return asRecord(JSON.parse(trimmed) as unknown);
+    } catch {
+      return undefined;
+    }
+  }
+  return asRecord(raw);
+}
+
+function formatCurrentAction(toolName: string, summary?: string): string {
+  const combined = summary ? `${toolName} ${summary}` : toolName;
+  const oneLine = combined.replace(/\s+/g, " ").trim();
+  return oneLine.length > MAX_CURRENT_ACTION_CHARS
+    ? `${oneLine.slice(0, MAX_CURRENT_ACTION_CHARS - 1)}…`
+    : oneLine;
+}
+
+function planStepLabel(step: Readonly<Record<string, unknown>>): string | undefined {
+  return asString(step.activeForm) ?? asString(step.active_form) ?? asString(step.step) ?? asString(step.content) ?? asString(step.title) ?? asString(step.text);
+}
+
+function applyTodoSnapshot(
+  acc: TranscriptSessionAccumulator,
+  steps: readonly unknown[],
+): void {
+  let completed = 0;
+  let activeLabel: string | undefined;
+  let fallbackLabel: string | undefined;
+  for (const rawStep of steps) {
+    const step = asRecord(rawStep);
+    if (!step) continue;
+    const status = asString(step.status) ?? "";
+    if (COMPLETED_STEP_STATUS_RE.test(status)) completed += 1;
+    if (ACTIVE_STEP_STATUS_RE.test(status)) activeLabel = activeLabel ?? planStepLabel(step);
+    fallbackLabel = planStepLabel(step) ?? fallbackLabel;
+  }
+  acc.totalSteps = steps.length;
+  acc.completedSteps = Math.min(completed, steps.length);
+  const actionLabel = activeLabel ?? fallbackLabel;
+  if (actionLabel) acc.currentAction = formatCurrentAction("", actionLabel).trim();
+}
+
+function recomputeTaskToolProgress(acc: TranscriptSessionAccumulator): void {
+  if (acc.taskStatusById.size === 0) return;
+  let completed = 0;
+  for (const done of acc.taskStatusById.values()) {
+    if (done) completed += 1;
+  }
+  acc.totalSteps = acc.taskStatusById.size;
+  acc.completedSteps = Math.min(completed, acc.taskStatusById.size);
+}
+
+/**
+ * Folds TodoWrite / update_plan / TaskCreate / TaskUpdate tool usage into live step progress.
+ */
+function applyToolProgress(
+  acc: TranscriptSessionAccumulator,
+  toolName: string,
+  rawInput: unknown,
+): void {
+  const normalizedName = toolName.toLowerCase().replace(/[\s_-]+/g, "");
+  const input = parseToolInputRecord(rawInput);
+
+  if (normalizedName === "todowrite" || normalizedName === "updatetodos" || normalizedName === "writetodos") {
+    const steps = Array.isArray(input?.todos)
+      ? input.todos
+      : Array.isArray(input?.items)
+        ? input.items
+        : Array.isArray(input?.steps)
+          ? input.steps
+          : undefined;
+    if (steps) applyTodoSnapshot(acc, steps);
+    return;
+  }
+
+  if (normalizedName === "updateplan") {
+    const steps = Array.isArray(input?.plan)
+      ? input.plan
+      : Array.isArray(input?.steps)
+        ? input.steps
+        : Array.isArray(input?.todos)
+          ? input.todos
+          : undefined;
+    if (steps) applyTodoSnapshot(acc, steps);
+    return;
+  }
+
+  if (normalizedName === "taskcreate") {
+    const taskId =
+      asString(input?.taskId)
+      ?? asString(input?.task_id)
+      ?? asString(input?.id)
+      ?? `task-${acc.taskSequence++}`;
+    const status = asString(input?.status) ?? "pending";
+    acc.taskStatusById.set(taskId, COMPLETED_STEP_STATUS_RE.test(status));
+    recomputeTaskToolProgress(acc);
+    return;
+  }
+
+  if (normalizedName === "taskupdate") {
+    const taskId = asString(input?.taskId) ?? asString(input?.task_id) ?? asString(input?.id);
+    if (!taskId) return;
+    const status = asString(input?.status) ?? "";
+    acc.taskStatusById.set(taskId, COMPLETED_STEP_STATUS_RE.test(status));
+    recomputeTaskToolProgress(acc);
+  }
+}
 
 /**
  * Copies a bounded substring into an independent flat JS string so V8 `SlicedString`
@@ -405,6 +545,16 @@ export function normalizeSessionStatus(
     return "waiting-reply";
   }
   if (lower === "unclaimed") return "unclaimed";
+  if (
+    lower === "rate-limited"
+    || lower === "rate_limited"
+    || lower === "ratelimited"
+    || lower === "rate_limit"
+    || lower === "hitlimit"
+    || lower === "hit-limit"
+  ) {
+    return "rate-limited";
+  }
   if (lower === "completed" || lower === "done" || lower === "idle" || lower === "finished") {
     return "completed";
   }
@@ -654,6 +804,16 @@ export interface TranscriptSessionAccumulator {
   model?: string;
   rawStatus: unknown;
   hasPendingQuestion: boolean;
+  toolCallCount: number;
+  userPromptCount: number;
+  currentAction: string | undefined;
+  pendingApprovalTool: string | undefined;
+  pendingApprovalTarget: string | undefined;
+  rateLimited: boolean;
+  completedSteps: number | undefined;
+  totalSteps: number | undefined;
+  readonly taskStatusById: Map<string, boolean>;
+  taskSequence: number;
   startedAtEpochMs: number;
   lastActiveAtEpochMs: number;
   // Running sums for per-turn token usages
@@ -697,6 +857,16 @@ export function createTranscriptAccumulator(
     sessionId: fallbackSessionId,
     rawStatus: undefined,
     hasPendingQuestion: false,
+    toolCallCount: 0,
+    userPromptCount: 0,
+    currentAction: undefined,
+    pendingApprovalTool: undefined,
+    pendingApprovalTarget: undefined,
+    rateLimited: false,
+    completedSteps: undefined,
+    totalSteps: undefined,
+    taskStatusById: new Map<string, boolean>(),
+    taskSequence: 0,
     startedAtEpochMs: Number.POSITIVE_INFINITY,
     lastActiveAtEpochMs: 0,
     usageCount: 0,
@@ -717,6 +887,164 @@ export function createTranscriptAccumulator(
     currentRoundStart: undefined,
     currentRoundTools: [],
   };
+}
+
+const GENERIC_ENVELOPE_TYPES = new Set(["event", "event_msg", "response_item", "message", "record"]);
+
+function recordTypeCandidates(record: Readonly<Record<string, unknown>>): readonly string[] {
+  const payload = asRecord(record.payload);
+  const data = asRecord(record.data);
+  const candidates: string[] = [];
+  for (const raw of [record.type, payload?.type, data?.type]) {
+    const type = asString(raw)?.toLowerCase();
+    if (type && !candidates.includes(type)) candidates.push(type);
+  }
+  return candidates;
+}
+
+function recordTypeOf(record: Readonly<Record<string, unknown>>): string {
+  const candidates = recordTypeCandidates(record);
+  return candidates.find((type) => !GENERIC_ENVELOPE_TYPES.has(type)) ?? candidates[0] ?? "";
+}
+
+function isApprovalRequestRecord(record: Readonly<Record<string, unknown>>): boolean {
+  if (recordTypeCandidates(record).some((type) => APPROVAL_REQUEST_RE.test(type))) return true;
+  if (record.needsApproval === true || record.waitingForUser === true) return true;
+  const status = asString(record.status);
+  return status !== undefined && PENDING_APPROVAL_STATUS_RE.test(status);
+}
+
+function defaultApprovalToolForType(type: string): string {
+  if (/exec_approval/i.test(type)) return "exec_command";
+  if (/apply_patch/i.test(type)) return "apply_patch";
+  if (/permission/i.test(type)) return "permission";
+  if (/question|input_request|ask_user/i.test(type)) return "question";
+  return "Approval";
+}
+
+function extractPendingApproval(
+  record: Readonly<Record<string, unknown>>,
+): Readonly<{ toolName: string; target?: string }> | undefined {
+  if (!isApprovalRequestRecord(record)) return undefined;
+  const payload = asRecord(record.payload);
+  const data = asRecord(record.data);
+  const permission = asRecord(record.permission);
+  const type = recordTypeOf(record);
+  const toolName =
+    asString(record.toolName)
+    ?? asString(record.tool)
+    ?? asString(record.tool_name)
+    ?? asString(payload?.toolName)
+    ?? asString(payload?.tool_name)
+    ?? asString(payload?.name)
+    ?? asString(data?.toolName)
+    ?? asString(data?.tool_name)
+    ?? asString(data?.name)
+    ?? asString(permission?.tool)
+    ?? defaultApprovalToolForType(type);
+  const targetCandidate =
+    record.toolInput
+    ?? record.tool_input
+    ?? record.arguments
+    ?? record.input
+    ?? record.target
+    ?? payload?.toolInput
+    ?? payload?.arguments
+    ?? payload?.input
+    ?? payload?.command
+    ?? payload?.cmd
+    ?? payload?.reason
+    ?? payload?.target
+    ?? payload?.path
+    ?? data?.toolInput
+    ?? data?.arguments
+    ?? data?.input
+    ?? data?.command
+    ?? data?.reason
+    ?? data?.target
+    ?? data?.path
+    ?? record.path
+    ?? permission?.target;
+  const target = summarizeToolInput(targetCandidate);
+  return Object.freeze({
+    toolName,
+    ...(target ? { target } : {}),
+  });
+}
+
+function recordClearsPendingApproval(
+  record: Readonly<Record<string, unknown>>,
+  role: string,
+  hasText: boolean,
+): boolean {
+  if (role === "user" || role === "human" || role === "prompt") return true;
+  if (role === "assistant" || role === "model" || role === "response") return hasText;
+  return recordTypeCandidates(record).some(
+    (type) => TOOL_RESULT_TYPE_RE.test(type) || ERROR_RECORD_TYPE_RE.test(type),
+  );
+}
+
+function collectRateLimitHaystack(
+  record: Readonly<Record<string, unknown>>,
+  role: string,
+  text: string,
+): string {
+  const parts: string[] = [];
+  const pushString = (value: unknown): void => {
+    if (typeof value === "string" && value.trim().length > 0) parts.push(value);
+    const num = asNumber(value);
+    if (num === 429) parts.push("429");
+  };
+  const pushNestedError = (value: unknown): void => {
+    const errorObj = asRecord(value);
+    if (!errorObj) return;
+    for (const key of ["message", "type", "code", "detail", "reason", "error"]) {
+      pushString(errorObj[key]);
+    }
+  };
+  for (const key of ["error", "errorMessage", "error_message", "errorCode", "error_code", "status", "message", "detail", "reason"]) {
+    pushString(record[key]);
+  }
+  pushNestedError(record.error);
+  for (const nested of [asRecord(record.payload), asRecord(record.data)]) {
+    if (!nested) continue;
+    for (const key of ["error", "errorMessage", "error_message", "errorCode", "error_code", "status", "message", "detail", "reason"]) {
+      pushString(nested[key]);
+    }
+    pushNestedError(nested.error);
+  }
+  const types = recordTypeCandidates(record);
+  if (types.some((type) => /error|rate.?limit|ratelimit/i.test(type))) {
+    parts.push(...types);
+    if (text) parts.push(text);
+  } else if (role === "assistant" && text) {
+    parts.push(text);
+  }
+  return parts.join("\n");
+}
+
+function applyRateLimitSignal(
+  acc: TranscriptSessionAccumulator,
+  record: Readonly<Record<string, unknown>>,
+  role: string,
+  text: string,
+  hasAssistantActivity: boolean,
+): void {
+  const haystack = collectRateLimitHaystack(record, role, text);
+  if (haystack && isRateLimitErrorText(haystack)) {
+    acc.rateLimited = true;
+    acc.hasPendingQuestion = false;
+    acc.pendingApprovalTool = undefined;
+    acc.pendingApprovalTarget = undefined;
+    return;
+  }
+  if (role === "user" || role === "assistant" || (hasAssistantActivity && role === "assistant")) {
+    acc.rateLimited = false;
+    return;
+  }
+  if (recordTypeCandidates(record).some((type) => ERROR_RECORD_TYPE_RE.test(type))) {
+    acc.rateLimited = false;
+  }
 }
 
 export function foldTranscriptRecords(
@@ -757,14 +1085,26 @@ export function foldTranscriptRecords(
     if (recModel) acc.model = recModel;
 
     if (record.status !== undefined) acc.rawStatus = record.status;
-    if (
-      record.needsApproval === true
-      || record.waitingForUser === true
-      || record.type === "permission_request"
-      || record.type === "approval_required"
-    ) {
+
+    const role = (asString(record.role) ?? asString(msgObj?.role) ?? asString(record.type) ?? "").toLowerCase();
+    const text = extractTextContent(msgObj?.content ?? record.content ?? record.text ?? record.prompt ?? record.output);
+    const hasAssistantActivity =
+      Boolean(text) || Array.isArray(msgObj?.content) || record.usage !== undefined;
+
+    const approval = extractPendingApproval(record);
+    if (approval) {
       acc.hasPendingQuestion = true;
+      acc.pendingApprovalTool = approval.toolName;
+      acc.pendingApprovalTarget = approval.target;
+    } else if (
+      acc.hasPendingQuestion
+      && recordClearsPendingApproval(record, role, Boolean(text))
+    ) {
+      acc.hasPendingQuestion = false;
+      acc.pendingApprovalTool = undefined;
+      acc.pendingApprovalTarget = undefined;
     }
+    applyRateLimitSignal(acc, record, role, text, hasAssistantActivity);
 
     const ts =
       asEpochMs(record.timestamp)
@@ -828,12 +1168,15 @@ export function foldTranscriptRecords(
     }
 
     // Extract tool calls
-    const toolName = asString(record.tool) ?? asString(record.toolName) ?? asString(record.tool_name);
+    const toolName = isApprovalRequestRecord(record)
+      ? undefined
+      : asString(record.tool) ?? asString(record.toolName) ?? asString(record.tool_name);
     if (toolName) {
       const explicitSummary = asString(record.toolSummary);
+      const rawToolInput = record.toolInput ?? record.tool_input ?? record.arguments ?? record.input;
       const summary = explicitSummary
         ? redactAndBoundSummary(explicitSummary)
-        : summarizeToolInput(record.toolInput ?? record.arguments ?? record.input);
+        : summarizeToolInput(rawToolInput);
       const tc: CollectedToolCall = Object.freeze({
         name: toolName,
         ...(summary ? { summary } : {}),
@@ -842,15 +1185,18 @@ export function foldTranscriptRecords(
       });
       acc.allToolCalls.push(tc);
       acc.currentRoundTools.push(tc);
+      acc.toolCallCount += 1;
+      acc.currentAction = formatCurrentAction(toolName, summary);
+      applyToolProgress(acc, toolName, rawToolInput);
     }
     if (Array.isArray(record.tool_calls)) {
       for (const rawTc of record.tool_calls) {
         const tcRec = asRecord(rawTc);
         const tcName = asString(tcRec?.name) ?? asString(asRecord(tcRec?.function)?.name);
         if (!tcName) continue;
-        const summary = summarizeToolInput(
-          tcRec?.args ?? tcRec?.arguments ?? tcRec?.input ?? asRecord(tcRec?.function)?.arguments,
-        );
+        const rawToolInput =
+          tcRec?.args ?? tcRec?.arguments ?? tcRec?.input ?? asRecord(tcRec?.function)?.arguments;
+        const summary = summarizeToolInput(rawToolInput);
         const tc: CollectedToolCall = Object.freeze({
           name: tcName,
           ...(summary ? { summary } : {}),
@@ -858,29 +1204,34 @@ export function foldTranscriptRecords(
         });
         acc.allToolCalls.push(tc);
         acc.currentRoundTools.push(tc);
+        acc.toolCallCount += 1;
+        acc.currentAction = formatCurrentAction(tcName, summary);
+        applyToolProgress(acc, tcName, rawToolInput);
       }
     }
     if (Array.isArray(msgObj?.content)) {
       for (const block of msgObj.content) {
         const b = asRecord(block);
         if (b?.type === "tool_use" && asString(b.name)) {
+          const blockToolName = asString(b.name)!;
           const summary = summarizeToolInput(b.input);
           const tc: CollectedToolCall = Object.freeze({
-            name: asString(b.name)!,
+            name: blockToolName,
             ...(summary ? { summary } : {}),
             ...(ts !== undefined ? { timestampEpochMs: ts } : {}),
           });
           acc.allToolCalls.push(tc);
           acc.currentRoundTools.push(tc);
+          acc.toolCallCount += 1;
+          acc.currentAction = formatCurrentAction(blockToolName, summary);
+          applyToolProgress(acc, blockToolName, b.input);
         }
       }
     }
 
-    const role = (asString(record.role) ?? asString(msgObj?.role) ?? asString(record.type) ?? "").toLowerCase();
-    const text = extractTextContent(msgObj?.content ?? record.content ?? record.text ?? record.prompt ?? record.output);
-
     if (role === "user" || role === "human" || role === "prompt") {
       if (text) {
+        acc.userPromptCount += 1;
         const rawCleanPrompt = sanitizeSessionTitle(text) || text;
         const cleanPrompt =
           rawCleanPrompt.length > MAX_RETAINED_PROMPT_CHARS
@@ -994,12 +1345,16 @@ export function finalizeTranscriptAccumulator(
       : undefined)
     ?? acc.parentSessionId;
   const effectiveRawStatus = acc.rawStatus !== undefined ? acc.rawStatus : overrides?.defaultRawStatus;
-  const status = normalizeSessionStatus(
+  const normalizedStatus = normalizeSessionStatus(
     effectiveRawStatus,
     lastActiveAtEpochMs,
     nowEpochMs,
     acc.hasPendingQuestion,
   );
+  const status: SessionStatus =
+    acc.rateLimited && normalizedStatus !== "waiting-reply" ? "rate-limited" : normalizedStatus;
+
+  const progress = buildSessionProgressSnapshot(acc);
 
   const finalUsage: TokenUsage =
     acc.usageCount > 0
@@ -1040,7 +1395,31 @@ export function finalizeTranscriptAccumulator(
     usage: finalUsage,
     rounds,
     toolCalls: Object.freeze(acc.allToolCalls.slice()),
+    ...(progress ? { progress } : {}),
+    ...(acc.toolCallCount > 0 ? { toolCallCount: acc.toolCallCount } : {}),
+    ...(acc.userPromptCount > 0 ? { userPromptCount: acc.userPromptCount } : {}),
     sourcePath: acc.filePath,
+  });
+}
+
+function buildSessionProgressSnapshot(
+  acc: TranscriptSessionAccumulator,
+): SessionProgressSnapshot | undefined {
+  const hasSteps = acc.completedSteps !== undefined || acc.totalSteps !== undefined;
+  const hasApproval = acc.pendingApprovalTool !== undefined;
+  const hasAction = acc.currentAction !== undefined && acc.currentAction.length > 0;
+  const hasCounts = acc.toolCallCount > 0 || acc.userPromptCount > 0;
+  if (!hasSteps && !hasApproval && !hasAction && !hasCounts) return undefined;
+  return Object.freeze({
+    ...(acc.completedSteps !== undefined ? { completedSteps: acc.completedSteps } : {}),
+    ...(acc.totalSteps !== undefined ? { totalSteps: acc.totalSteps } : {}),
+    ...(acc.currentAction !== undefined && acc.currentAction.length > 0
+      ? { currentAction: acc.currentAction }
+      : {}),
+    ...(acc.pendingApprovalTool !== undefined ? { pendingApprovalTool: acc.pendingApprovalTool } : {}),
+    ...(acc.pendingApprovalTarget !== undefined ? { pendingApprovalTarget: acc.pendingApprovalTarget } : {}),
+    ...(acc.toolCallCount > 0 ? { toolCallCount: acc.toolCallCount } : {}),
+    ...(acc.userPromptCount > 0 ? { userPromptCount: acc.userPromptCount } : {}),
   });
 }
 
@@ -1191,6 +1570,69 @@ export function buildSessionFromTranscriptRecords(
   return finalizeTranscriptAccumulator(acc, fileMtimeMs, nowEpochMs);
 }
 
+export interface FlatRecordProgressFields {
+  readonly progress?: SessionProgressSnapshot;
+  readonly toolCallCount?: number;
+  readonly userPromptCount?: number;
+  readonly rateLimited: boolean;
+}
+
+/**
+ * Reads live progress counters / approval fields / rate-limit state from flat JSON or SQLite rows
+ * (OpenCode message counts, Qoder/WorkBuddy session docs, Orca records) so all collectors share one
+ * normalized `SessionProgressSnapshot` shape.
+ */
+export function extractProgressFromFlatRecord(
+  rec: Readonly<Record<string, unknown>>,
+): FlatRecordProgressFields {
+  const completedSteps = asNonNegativeNumber(rec.completedSteps ?? rec.completed_steps);
+  const totalSteps = asNonNegativeNumber(rec.totalSteps ?? rec.total_steps);
+  const currentAction = asString(rec.currentAction ?? rec.current_action);
+  const pendingApprovalTool = asString(rec.pendingApprovalTool ?? rec.pending_approval_tool);
+  const pendingApprovalTarget = asString(rec.pendingApprovalTarget ?? rec.pending_approval_target);
+  const toolCallCount = asNonNegativeNumber(
+    rec.toolCallCount ?? rec.tool_call_count ?? rec.toolCallsCount ?? rec.tool_calls_count,
+  );
+  const userPromptCount = asNonNegativeNumber(
+    rec.userPromptCount ?? rec.user_prompt_count ?? rec.promptCount ?? rec.prompt_count,
+  );
+  const statusText = asString(rec.status);
+  const errorText = [statusText, asString(rec.error), asString(rec.errorMessage), asString(rec.error_message)]
+    .filter((v): v is string => v !== undefined)
+    .join(" ");
+  const rateLimited =
+    rec.rateLimited === true
+    || rec.rate_limited === true
+    || isRateLimitErrorText(errorText);
+
+  const hasProgress =
+    completedSteps !== undefined
+    || totalSteps !== undefined
+    || currentAction !== undefined
+    || pendingApprovalTool !== undefined
+    || (toolCallCount !== undefined && toolCallCount > 0)
+    || (userPromptCount !== undefined && userPromptCount > 0);
+
+  return Object.freeze({
+    ...(hasProgress
+      ? {
+          progress: Object.freeze({
+            ...(completedSteps !== undefined ? { completedSteps } : {}),
+            ...(totalSteps !== undefined ? { totalSteps } : {}),
+            ...(currentAction !== undefined ? { currentAction } : {}),
+            ...(pendingApprovalTool !== undefined ? { pendingApprovalTool } : {}),
+            ...(pendingApprovalTarget !== undefined ? { pendingApprovalTarget } : {}),
+            ...(toolCallCount !== undefined && toolCallCount > 0 ? { toolCallCount } : {}),
+            ...(userPromptCount !== undefined && userPromptCount > 0 ? { userPromptCount } : {}),
+          }),
+        }
+      : {}),
+    ...(toolCallCount !== undefined && toolCallCount > 0 ? { toolCallCount } : {}),
+    ...(userPromptCount !== undefined && userPromptCount > 0 ? { userPromptCount } : {}),
+    rateLimited,
+  });
+}
+
 export function buildSessionFromJsonDocument(
   provider: AgentProviderId,
   filePath: string,
@@ -1199,6 +1641,9 @@ export function buildSessionFromJsonDocument(
   fileMtimeMs: number,
   nowEpochMs: number,
   isContainerAggregator = false,
+  normalizeRecords?: (
+    records: readonly Readonly<Record<string, unknown>>[],
+  ) => readonly Readonly<Record<string, unknown>>[],
 ): CollectedSession | undefined {
   let parsed: unknown;
   try {
@@ -1213,7 +1658,7 @@ export function buildSessionFromJsonDocument(
       provider,
       filePath,
       fallbackSessionId,
-      records,
+      normalizeRecords ? normalizeRecords(records) : records,
       fileMtimeMs,
       nowEpochMs,
       isContainerAggregator,
@@ -1253,10 +1698,11 @@ export function buildSessionFromJsonDocument(
   };
 
   if (messagesRaw && messagesRaw.length > 0) {
-    const records: Readonly<Record<string, unknown>>[] = [
-      syntheticMeta,
-      ...messagesRaw.map(asRecord).filter((r): r is Readonly<Record<string, unknown>> => r !== undefined),
-    ];
+    const messageRecords = messagesRaw
+      .map(asRecord)
+      .filter((r): r is Readonly<Record<string, unknown>> => r !== undefined);
+    const normalizedMessages = normalizeRecords ? normalizeRecords(messageRecords) : messageRecords;
+    const records: Readonly<Record<string, unknown>>[] = [syntheticMeta, ...normalizedMessages];
     if (root.updatedAt ?? root.lastActiveAt ?? root.updated_at) {
       records.push({ timestamp: root.updatedAt ?? root.lastActiveAt ?? root.updated_at });
     }
@@ -1293,6 +1739,10 @@ export function buildSessionFromJsonDocument(
   const model = asString(root.model);
   const activeMinutes =
     asNumber(root.activeMinutes) ?? Math.max(1, Math.round((lastActiveAt - startedAt) / 60_000));
+  const flatProgress = extractProgressFromFlatRecord(root);
+  const normalizedStatus = normalizeSessionStatus(root.status, lastActiveAt, nowEpochMs);
+  const status: SessionStatus =
+    flatProgress.rateLimited && normalizedStatus !== "waiting-reply" ? "rate-limited" : normalizedStatus;
 
   return Object.freeze({
     sessionId: sid,
@@ -1306,11 +1756,14 @@ export function buildSessionFromJsonDocument(
     ...(projectName ? { projectName } : {}),
     ...(workspacePath ? { workspacePath } : {}),
     ...(model ? { model } : {}),
-    status: normalizeSessionStatus(root.status, lastActiveAt, nowEpochMs),
+    status,
     startedAtEpochMs: startedAt,
     lastActiveAtEpochMs: lastActiveAt,
     activeMinutes,
     usage,
+    ...(flatProgress.progress ? { progress: flatProgress.progress } : {}),
+    ...(flatProgress.toolCallCount !== undefined ? { toolCallCount: flatProgress.toolCallCount } : {}),
+    ...(flatProgress.userPromptCount !== undefined ? { userPromptCount: flatProgress.userPromptCount } : {}),
     rounds: firstPrompt
       ? Object.freeze([
           Object.freeze({
@@ -1356,6 +1809,10 @@ export function buildSessionFromSqliteRow(
   const usage = extractTokenUsageFromRecord(row);
   const activeMinutes =
     asNumber(row.active_minutes ?? row.activeMinutes) ?? Math.max(1, Math.round((lastActiveAt - startedAt) / 60_000));
+  const flatProgress = extractProgressFromFlatRecord(row);
+  const normalizedStatus = normalizeSessionStatus(row.status, lastActiveAt, nowEpochMs);
+  const status: SessionStatus =
+    flatProgress.rateLimited && normalizedStatus !== "waiting-reply" ? "rate-limited" : normalizedStatus;
 
   return Object.freeze({
     sessionId: sid,
@@ -1368,11 +1825,14 @@ export function buildSessionFromSqliteRow(
     ...(projectName ? { projectName } : {}),
     ...(workspacePath ? { workspacePath } : {}),
     ...(model ? { model } : {}),
-    status: normalizeSessionStatus(row.status, lastActiveAt, nowEpochMs),
+    status,
     startedAtEpochMs: startedAt,
     lastActiveAtEpochMs: lastActiveAt,
     activeMinutes,
     usage,
+    ...(flatProgress.progress ? { progress: flatProgress.progress } : {}),
+    ...(flatProgress.toolCallCount !== undefined ? { toolCallCount: flatProgress.toolCallCount } : {}),
+    ...(flatProgress.userPromptCount !== undefined ? { userPromptCount: flatProgress.userPromptCount } : {}),
     rounds: firstPrompt
       ? Object.freeze([
           Object.freeze({
@@ -1398,6 +1858,9 @@ export interface DirectoryCollectorSpec {
   readonly extensions?: readonly string[];
   readonly maxDepth?: number;
   readonly fileFilter?: (filePath: string) => boolean;
+  readonly normalizeRecords?: (
+    records: readonly Readonly<Record<string, unknown>>[],
+  ) => readonly Readonly<Record<string, unknown>>[];
 }
 
 /**
@@ -1414,6 +1877,9 @@ export async function scanJsonSessionCached(
     readonly fallbackSessionId: string;
     readonly isContainerAggregator?: boolean;
     readonly auxStamp?: string;
+    readonly normalizeRecords?: (
+      records: readonly Readonly<Record<string, unknown>>[],
+    ) => readonly Readonly<Record<string, unknown>>[];
     readonly postProcess?: (session: CollectedSession) => Promise<CollectedSession> | CollectedSession;
   }>,
 ): Promise<CollectedSession | undefined> {
@@ -1456,6 +1922,7 @@ export async function scanJsonSessionCached(
     stat.mtimeMs,
     options.nowEpochMs,
     spec.isContainerAggregator ?? false,
+    spec.normalizeRecords,
   );
   if (session && spec.postProcess) {
     session = await spec.postProcess(session);
@@ -1532,12 +1999,14 @@ export function createDirectorySessionCollector(spec: DirectoryCollectorSpec): A
             provider: spec.catalog.id,
             fallbackSessionId: base,
             isContainerAggregator: spec.catalog.isContainerAggregator,
+            ...(spec.normalizeRecords ? { normalizeRecords: spec.normalizeRecords } : {}),
           });
         }
         return scanJsonSessionCached(host, filePath, stat, options, {
           provider: spec.catalog.id,
           fallbackSessionId: base,
           isContainerAggregator: spec.catalog.isContainerAggregator,
+          ...(spec.normalizeRecords ? { normalizeRecords: spec.normalizeRecords } : {}),
         });
       });
 

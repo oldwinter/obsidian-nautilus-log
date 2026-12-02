@@ -1,8 +1,13 @@
 import { deduplicateCollectedSessions, type DeduplicatedSession } from "../../core/dedup";
 import {
   computeAgentDeckDayMetrics,
+  computeFourteenDayHistory,
+  computeSwimlaneTracks,
   extractSessionIntervals,
   type AgentDeckDayMetrics,
+  type DailyProviderHistoryPoint,
+  type SwimlaneHumanBlock,
+  type SwimlaneTrack,
 } from "../../core/metrics";
 import {
   mapToExtendedDayMinute,
@@ -41,6 +46,8 @@ export interface AgentDeckRuntimeSnapshot {
   readonly dayMetrics: AgentDeckDayMetrics;
   readonly innerTrackSpans: readonly InnerTrackSpan[];
   readonly sevenDayHistory: readonly DailyHistorySummary[];
+  readonly fourteenDayHistory: readonly DailyProviderHistoryPoint[];
+  readonly swimlaneTracks: readonly SwimlaneTrack[];
   readonly warnings: readonly string[];
 }
 
@@ -51,6 +58,7 @@ export interface AgentDeckRuntimeDependencies {
   readonly dayStartEpochMs?: (epochMs: number) => number;
   readonly formatDateKey?: (dayStartEpochMs: number) => string;
   readonly minutesOfDay?: (epochMs: number) => number;
+  readonly humanBlocks?: () => readonly SwimlaneHumanBlock[];
 }
 
 function defaultDayStart(epochMs: number, cutoffHour = 0): number {
@@ -156,6 +164,8 @@ export class AgentDeckRuntime {
       }),
       innerTrackSpans: Object.freeze([]),
       sevenDayHistory: this.#buildHistoryDays([], todayStart, 7),
+      fourteenDayHistory: this.#buildFourteenDayHistory([], todayStart),
+      swimlaneTracks: Object.freeze([]),
       warnings: Object.freeze([]),
     });
   }
@@ -207,6 +217,26 @@ export class AgentDeckRuntime {
     return this.#scanInFlight;
   }
 
+  /**
+   * Rebuilds the swimlane tracks from the current session snapshot. Used when the human-block
+   * source (today's V2 journal / Pomodoro settlement) changes without a collector rescan, so a
+   * standalone Agent Deck can show the `人类 / Human` lane immediately.
+   */
+  refreshSwimlaneTracks(): void {
+    if (this.#disposed || this.#snapshot.lastScanEpochMs === null) return;
+    const todayStart = this.#dayStart(this.#now());
+    const todayEnd = this.#nextDayStart(todayStart);
+    this.#snapshot = Object.freeze({
+      ...this.#snapshot,
+      swimlaneTracks: this.#buildSwimlaneTracks(
+        this.#snapshot.todaySessions,
+        todayStart,
+        todayEnd,
+      ),
+    });
+    this.#emit();
+  }
+
   searchSessions(
     query: string,
     windowDays: 7 | 30 | 120 = 7,
@@ -222,7 +252,9 @@ export class AgentDeckRuntime {
   }
 
   sessionsForDateKey(dateKey: string): readonly DeduplicatedSession[] {
-    const entry = this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
+    const entry =
+      this.#snapshot.fourteenDayHistory.find((day) => day.dateKey === dateKey)
+      ?? this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
     const window = entry
       ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
       : parseDateKeyWindow(dateKey, this.#cutoffHour());
@@ -235,7 +267,9 @@ export class AgentDeckRuntime {
   }
 
   innerTrackSpansForDateKey(dateKey: string): readonly InnerTrackSpan[] {
-    const entry = this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
+    const entry =
+      this.#snapshot.fourteenDayHistory.find((day) => day.dateKey === dateKey)
+      ?? this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
     const window = entry
       ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
       : parseDateKeyWindow(dateKey, this.#cutoffHour());
@@ -332,6 +366,55 @@ export class AgentDeckRuntime {
       );
     }
     return Object.freeze(days);
+  }
+
+  #buildFourteenDayHistory(
+    sessions: readonly DeduplicatedSession[],
+    todayStartEpochMs: number,
+  ): readonly DailyProviderHistoryPoint[] {
+    const todayKey = this.#dateKey(todayStartEpochMs);
+    const endLogicalDate = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(todayKey)
+      ? todayKey
+      : defaultFormatDateKey(todayStartEpochMs);
+    const [endYear, endMonth, endDay] = endLogicalDate.split("-").map((part) => Number.parseInt(part, 10));
+    const endUtcMs = Date.UTC(endYear ?? 1970, (endMonth ?? 1) - 1, endDay ?? 1);
+
+    return computeFourteenDayHistory(sessions, endLogicalDate, 14, {
+      cutoffHour: this.#cutoffHour(),
+      resolveDayWindow: (date) => {
+        const offsetDays = Math.round(
+          (Date.UTC(date.year, date.month - 1, date.day) - endUtcMs) / 86_400_000,
+        );
+        const startMs = this.#shiftDay(todayStartEpochMs, offsetDays);
+        return { startMs, endMs: this.#nextDayStart(startMs) };
+      },
+    });
+  }
+
+  #buildSwimlaneTracks(
+    sessions: readonly DeduplicatedSession[],
+    todayStartEpochMs: number,
+    todayEndEpochMs: number,
+  ): readonly SwimlaneTrack[] {
+    const settings = this.#deps.getSettings();
+    const cutoffConfig = resolveDayCutoffConfig(settings.schedulePreset, {
+      startHour: settings.customStartHour,
+      endHour: settings.customEndHour,
+      cutoffHour: settings.dayCutoffHour,
+    });
+    return computeSwimlaneTracks(
+      sessions,
+      this.#deps.humanBlocks ? this.#deps.humanBlocks() : [],
+      {
+        dayStartEpochMs: todayStartEpochMs,
+        dayEndEpochMs: todayEndEpochMs,
+        cutoffHour: cutoffConfig.cutoffHour,
+        startMinutes: cutoffConfig.cutoffHour * 60,
+        endMinutes: 1440 + cutoffConfig.cutoffHour * 60,
+        epochMsToMinute: (epochMs) =>
+          mapToExtendedDayMinute(this.#minutesOfDay(epochMs), cutoffConfig),
+      },
+    );
   }
 
   #toInnerTrackSpans(
@@ -496,6 +579,12 @@ export class AgentDeckRuntime {
       ),
     );
     const innerTrackSpans = this.#toInnerTrackSpans(todaySessions, todayStartEpochMs, todayEndEpochMs);
+    const fourteenDayHistory = this.#buildFourteenDayHistory(dedup.sessions, todayStartEpochMs);
+    const swimlaneTracks = this.#buildSwimlaneTracks(
+      todaySessions,
+      todayStartEpochMs,
+      todayEndEpochMs,
+    );
 
     this.#snapshot = Object.freeze({
       scanning: false,
@@ -507,6 +596,8 @@ export class AgentDeckRuntime {
       dayMetrics,
       innerTrackSpans,
       sevenDayHistory,
+      fourteenDayHistory,
+      swimlaneTracks,
       warnings: Object.freeze(warnings),
     });
     this.#emit();

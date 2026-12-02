@@ -5,6 +5,7 @@ import type {
   AgentProviderId,
   CustomAcpProviderEntry,
   DispatchDestination,
+  DispatchMode,
   EffortLevel,
   PermissionMode,
   V2TaskStatus,
@@ -17,6 +18,8 @@ import {
 } from "../../workspace/block-write-queue";
 import type { LocalHostPort } from "../host/host-port";
 import { buildSshInvocation, posixShellQuote } from "../host/ssh-command";
+import { neutralizeLeadingDashOption } from "./cli-argv";
+import { buildAgentResumeInvocation } from "./reply-router";
 
 export interface GuardrailEvaluation {
   readonly allowed: boolean;
@@ -58,6 +61,13 @@ export interface DispatchRequest {
   readonly sourcePath?: string;
   readonly sourceAnchor?: BlockAnchor;
   readonly customAcp?: CustomAcpProviderEntry;
+  /** `new` (default) starts a fresh session; `continue` resumes `resumeSessionId`; `redelegate` starts a fresh session and appends a second link. */
+  readonly dispatchMode?: DispatchMode;
+  readonly resumeSessionId?: string;
+  /** Provider that owns `resumeSessionId` when metadata is known; a mismatch fails closed. */
+  readonly resumeSessionProvider?: AgentProviderId;
+  /** Explicit local CLI binary override (e.g. a custom `qoder`/`workbuddy`/`opencode` install path). */
+  readonly commandOverride?: string;
 }
 
 export type BackgroundJobState = "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -70,6 +80,8 @@ export interface DispatchJobRecord {
   readonly destination: DispatchDestination;
   readonly permissionMode: PermissionMode;
   readonly cwd?: string;
+  readonly dispatchMode?: DispatchMode;
+  readonly resumedSessionId?: string;
   readonly state: BackgroundJobState;
   readonly startedAtEpochMs: number;
   readonly endedAtEpochMs?: number;
@@ -89,13 +101,40 @@ export type DispatchOutcome =
  * Always produces argv arrays for `shell: false` execution — zero shell interpolation.
  */
 export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvocationSpec {
-  const { provider, model, effort, permissionMode, prompt, cwd, customAcp } = request;
+  const {
+    provider,
+    model,
+    effort,
+    permissionMode,
+    prompt,
+    cwd,
+    customAcp,
+    dispatchMode,
+    resumeSessionId,
+    commandOverride,
+  } = request;
+
+  if (dispatchMode === "continue") {
+    if (!resumeSessionId || resumeSessionId.trim().length === 0) {
+      throw new Error("Continue dispatch requires a non-empty resumeSessionId.");
+    }
+    return buildAgentResumeInvocation(
+      provider,
+      resumeSessionId.trim(),
+      prompt,
+      cwd,
+      customAcp,
+      commandOverride,
+    );
+  }
+
+  const positionalPrompt = neutralizeLeadingDashOption(prompt);
 
   if (provider.startsWith("acp:") && customAcp?.command) {
     const baseArgs = [...(customAcp.args ?? []), "--mode", permissionMode];
     if (model) baseArgs.push("--model", model);
     if (effort) baseArgs.push("--effort", effort);
-    baseArgs.push("--prompt", prompt);
+    baseArgs.push("--prompt", positionalPrompt);
     if (customAcp.sshHost) {
       const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, baseArgs);
       return Object.freeze({
@@ -112,12 +151,12 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
   }
 
   if (provider === "claude") {
-    const args: string[] = ["-p", prompt, "--output-format", "stream-json"];
+    const args: string[] = ["-p", positionalPrompt, "--output-format", "stream-json"];
     if (model) args.push("--model", model);
     if (permissionMode === "plan") args.push("--permission-mode", "plan");
     else if (permissionMode === "accept-edits") args.push("--permission-mode", "acceptEdits");
     else if (permissionMode === "auto") args.push("--permission-mode", "bypassPermissions");
-    return Object.freeze({ command: "claude", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+    return Object.freeze({ command: commandOverride ?? "claude", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
   }
 
   if (provider === "codex") {
@@ -126,8 +165,8 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
     if (permissionMode === "plan") args.push("--sandbox", "read-only");
     else if (permissionMode === "auto") args.push("--full-auto");
     else if (permissionMode === "accept-edits") args.push("--sandbox", "workspace-write");
-    args.push(prompt);
-    return Object.freeze({ command: "codex", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+    args.push(positionalPrompt);
+    return Object.freeze({ command: commandOverride ?? "codex", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
   }
 
   if (provider === "antigravity") {
@@ -137,32 +176,54 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
     }
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
-    args.push("-p", prompt);
-    return Object.freeze({ command: "agy", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+    args.push("-p", positionalPrompt);
+    return Object.freeze({ command: commandOverride ?? "agy", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
   }
 
   if (provider === "gemini-cli") {
-    const args: string[] = ["-p", prompt];
+    const args: string[] = ["-p", positionalPrompt];
     if (model) args.push("-m", model);
-    return Object.freeze({ command: "gemini", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+    return Object.freeze({ command: commandOverride ?? "gemini", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  if (provider === "opencode") {
+    const args: string[] = ["run"];
+    if (model) args.push("-m", model);
+    args.push(positionalPrompt);
+    return Object.freeze({ command: commandOverride ?? "opencode", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  if (provider === "qoder") {
+    const args: string[] = [];
+    if (model) args.push("--model", model);
+    args.push("-p", positionalPrompt);
+    return Object.freeze({ command: commandOverride ?? "qoder", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+  }
+
+  if (provider === "workbuddy") {
+    const args: string[] = [];
+    if (model) args.push("--model", model);
+    args.push("-p", positionalPrompt);
+    return Object.freeze({ command: commandOverride ?? "workbuddy", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
   }
 
   if (provider === "deepseek-harness") {
-    const args: string[] = ["run", "--prompt", prompt];
+    const args: string[] = ["run", "--prompt", positionalPrompt];
     if (model) args.push("--model", model);
-    return Object.freeze({ command: "dsh", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
+    return Object.freeze({ command: commandOverride ?? "dsh", args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
   }
 
   // Generic local CLI fallback by normalized provider ID
-  const cmd = provider.startsWith("acp:") ? provider.slice(4) : provider;
+  const cmd = commandOverride ?? (provider.startsWith("acp:") ? provider.slice(4) : provider);
   const args: string[] = ["--mode", permissionMode];
   if (model) args.push("--model", model);
-  args.push(prompt);
+  args.push(positionalPrompt);
   return Object.freeze({ command: cmd, args: Object.freeze(args), ...(cwd ? { cwd } : {}) });
 }
 
 interface DelegationMutationMeta {
   readonly blockId: string;
+  readonly linkInserted: boolean;
   readonly previousStatus?: V2TaskStatus;
 }
 
@@ -228,6 +289,7 @@ async function markSourceTaskDelegated(
       markdown: lines.join(eol),
       meta: Object.freeze({
         blockId,
+        linkInserted: !hasLink,
         ...(previousStatus ? { previousStatus } : {}),
       }),
     });
@@ -243,6 +305,7 @@ async function rollbackSourceTaskDelegation(
   anchor: BlockAnchor,
   previousStatus: V2TaskStatus | undefined,
   sessionId: string,
+  linkInserted: boolean,
 ): Promise<void> {
   await queue.mutate(port, sourcePath, (current) => {
     const located = locateAnchoredLine(current, anchor);
@@ -259,15 +322,18 @@ async function rollbackSourceTaskDelegation(
       changed = true;
     }
 
-    // Remove the dead 🔗 session link created for the failed spawn
-    for (let i = located.lineNumber + 1; i < lines.length; i += 1) {
-      const candidate = lines[i]!;
-      if (candidate.trim() === "") break;
-      if (indentationWidth(/^([ \t]*)/.exec(candidate)![1]!) <= parsed.indent) break;
-      if (parseSessionLinkChild(candidate, i)?.sessionId === sessionId) {
-        lines.splice(i, 1);
-        changed = true;
-        break;
+    // Remove only the dead 🔗 session link created for the failed spawn;
+    // a `continue` dispatch must never remove the task's pre-existing link.
+    if (linkInserted) {
+      for (let i = located.lineNumber + 1; i < lines.length; i += 1) {
+        const candidate = lines[i]!;
+        if (candidate.trim() === "") break;
+        if (indentationWidth(/^([ \t]*)/.exec(candidate)![1]!) <= parsed.indent) break;
+        if (parseSessionLinkChild(candidate, i)?.sessionId === sessionId) {
+          lines.splice(i, 1);
+          changed = true;
+          break;
+        }
       }
     }
 
@@ -429,10 +495,35 @@ export class AcpDispatcher {
       }
     }
 
+    const dispatchMode = effectiveReq.dispatchMode ?? "new";
+    if (dispatchMode === "continue" && (!effectiveReq.resumeSessionId || effectiveReq.resumeSessionId.trim().length === 0)) {
+      return Object.freeze({
+        ok: false,
+        code: "guardrail-blocked",
+        reason: "Continue dispatch requires a non-empty resumeSessionId.",
+      });
+    }
+    // Fail closed when session metadata says the resume id belongs to another provider; this is
+    // what previously produced `claude --resume <codex-id>` plus a fabricated journal link.
+    if (
+      dispatchMode === "continue"
+      && effectiveReq.resumeSessionProvider !== undefined
+      && effectiveReq.resumeSessionProvider !== effectiveReq.provider
+    ) {
+      return Object.freeze({
+        ok: false,
+        code: "guardrail-blocked",
+        reason: `Resume session belongs to ${effectiveReq.resumeSessionProvider}, not ${effectiveReq.provider}.`,
+      });
+    }
+
     const nowMs = this.#deps.now ? this.#deps.now() : Date.now();
     this.#seq += 1;
     const jobId = `job-${nowMs}-${this.#seq}`;
-    const sessionId = `disp-${nowMs.toString(36)}-${this.#seq}`;
+    const sessionId =
+      dispatchMode === "continue"
+        ? effectiveReq.resumeSessionId!.trim()
+        : `disp-${nowMs.toString(36)}-${this.#seq}`;
 
     let delegationMeta: DelegationMutationMeta | undefined;
     if (effectiveReq.sourcePath && effectiveReq.sourceAnchor) {
@@ -445,6 +536,15 @@ export class AcpDispatcher {
         effectiveReq.title,
         sessionId,
       );
+      // A stale anchor / CAS mismatch must fail closed before spawning: otherwise the CLI runs
+      // with no journal link and the user gets an orphaned agent with no conflict notice.
+      if (!delegationMeta) {
+        return Object.freeze({
+          ok: false,
+          code: "guardrail-blocked",
+          reason: "Source task changed before dispatch; no agent was spawned.",
+        });
+      }
     }
     const boundBlockId = delegationMeta?.blockId;
 
@@ -456,6 +556,8 @@ export class AcpDispatcher {
       destination: effectiveReq.destination,
       permissionMode: effectiveReq.permissionMode,
       ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
+      ...(dispatchMode !== "new" ? { dispatchMode } : {}),
+      ...(dispatchMode === "continue" ? { resumedSessionId: sessionId } : {}),
       state: "running",
       startedAtEpochMs: nowMs,
       ...(effectiveReq.sourcePath ? { sourcePath: effectiveReq.sourcePath } : {}),
@@ -544,6 +646,7 @@ export class AcpDispatcher {
         },
         delegationMeta.previousStatus,
         sessionId,
+        delegationMeta.linkInserted,
       );
     }
     const boundedStdout = truncateRetainedOutput(spawnResult.stdout);

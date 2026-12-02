@@ -1,5 +1,6 @@
 import {
   parseAnswerChild,
+  parseConclusionChild,
   parseMemoryBacklinkChild,
   parseMirrorEmbed,
   parseQuestionChild,
@@ -16,6 +17,7 @@ import type {
   AnswerBlock,
   InlineProgressInfo,
   InnerTrackSpan,
+  JournalConclusionRecord,
   JournalDocument,
   JournalFixedEvent,
   JournalRoundRecord,
@@ -39,6 +41,7 @@ interface MutableTaskNode {
   readonly indent: number;
   readonly bullet: "-" | "+" | "*";
   readonly status: V2TaskStatus;
+  readonly isAutoRecorded: boolean;
   readonly priority?: TaskPriority;
   readonly title: string;
   readonly rawFirstLine: string;
@@ -51,6 +54,7 @@ interface MutableTaskNode {
   readonly timingBlocks: TimingBlock[];
   readonly sessionLinks: SessionLinkRef[];
   readonly rounds: JournalRoundRecord[];
+  readonly conclusions: JournalConclusionRecord[];
   readonly questions: QuestionBlock[];
   readonly answers: AnswerBlock[];
   readonly memoryBacklinks: MemoryBacklink[];
@@ -69,12 +73,15 @@ function findFrontmatterEnd(lines: readonly string[]): number {
 function freezeTaskNode(node: MutableTaskNode): JournalTaskNode {
   const children = Object.freeze(node.children.map(freezeTaskNode));
   const isAiLinked =
-    node.mention !== undefined
+    node.isAutoRecorded
+    || node.mention !== undefined
     || node.sessionLinks.length > 0
     || node.rounds.length > 0
+    || node.conclusions.length > 0
     || node.questions.length > 0
     || node.answers.length > 0
     || node.memoryBacklinks.length > 0
+    || node.timingBlocks.some((timing) => timing.sessionLink !== undefined || timing.subagentId !== undefined)
     || children.some((child) => child.isAiLinked);
 
   let hasTokens = false;
@@ -83,6 +90,20 @@ function freezeTaskNode(node: MutableTaskNode): JournalTaskNode {
     if (round.tokens !== undefined && Number.isFinite(round.tokens)) {
       hasTokens = true;
       tokenSum += round.tokens;
+    }
+  }
+  for (const conclusion of node.conclusions) {
+    if (conclusion.tokens !== undefined && Number.isFinite(conclusion.tokens)) {
+      hasTokens = true;
+      tokenSum += conclusion.tokens;
+    }
+  }
+  if (!hasTokens) {
+    for (const timing of node.timingBlocks) {
+      if (timing.tokens !== undefined && Number.isFinite(timing.tokens)) {
+        hasTokens = true;
+        tokenSum += timing.tokens;
+      }
     }
   }
   for (const child of children) {
@@ -124,12 +145,14 @@ function freezeTaskNode(node: MutableTaskNode): JournalTaskNode {
     timingBlocks: Object.freeze(node.timingBlocks),
     sessionLinks: Object.freeze(node.sessionLinks),
     rounds: Object.freeze(node.rounds),
+    conclusions: Object.freeze(node.conclusions),
     questions: Object.freeze(node.questions),
     answers: Object.freeze(node.answers),
     memoryBacklinks: Object.freeze(node.memoryBacklinks),
     mirrorRefs: Object.freeze(node.mirrorRefs),
     children,
     isAiLinked,
+    isAutoRecorded: node.isAutoRecorded,
     ...(hasTokens ? { tokens: tokenSum } : {}),
   });
 }
@@ -300,12 +323,22 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
           extendStackEndLines(taskStack, lineNumber);
           continue;
         }
-      } else if (bodyCode === 0xd83d /* high surrogate: 🔗 */) {
-        const sessionLink = parseSessionLinkChild(line, lineNumber);
-        if (sessionLink) {
-          parent.sessionLinks.push(sessionLink);
-          extendStackEndLines(taskStack, lineNumber);
-          continue;
+      } else if (bodyCode === 0xd83d /* high surrogate: 🔗 / 💬 */) {
+        const lowCode = bodyStart + 1 < lineLen ? line.charCodeAt(bodyStart + 1) : 0;
+        if (lowCode === 0xdd17 /* 🔗 */) {
+          const sessionLink = parseSessionLinkChild(line, lineNumber);
+          if (sessionLink) {
+            parent.sessionLinks.push(sessionLink);
+            extendStackEndLines(taskStack, lineNumber);
+            continue;
+          }
+        } else if (lowCode === 0xdcac /* 💬 */) {
+          const conclusion = parseConclusionChild(line, lineNumber);
+          if (conclusion) {
+            parent.conclusions.push(conclusion);
+            extendStackEndLines(taskStack, lineNumber);
+            continue;
+          }
         }
       } else if ((bodyCode >= 0x2460 && bodyCode <= 0x2473) || bodyCode === 35 /* # */) {
         const round = parseStructuredRoundChild(line, lineNumber);
@@ -387,6 +420,7 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
         indent: parsed.indent,
         bullet: parsed.bullet,
         status: parsed.status,
+        isAutoRecorded: parsed.isAutoRecorded,
         ...(parsed.priority !== undefined ? { priority: parsed.priority } : {}),
         title: parsed.title,
         rawFirstLine: line,
@@ -399,6 +433,7 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
         timingBlocks: [],
         sessionLinks: [],
         rounds: [],
+        conclusions: [],
         questions: [],
         answers: [],
         memoryBacklinks: [],
@@ -442,8 +477,12 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
 function resolveTaskProvider(task: JournalTaskNode): AgentProviderId {
   if (task.mention) return task.mention.provider;
   if (task.sessionLinks[0]) return task.sessionLinks[0].provider;
+  const timingProvider = task.timingBlocks.find((timing) => timing.sessionLink !== undefined)?.sessionLink?.provider;
+  if (timingProvider) return timingProvider;
   const roundProvider = task.rounds.find((round) => round.provider !== undefined)?.provider;
   if (roundProvider) return roundProvider;
+  const conclusionProvider = task.conclusions?.find((c) => c.provider !== undefined)?.provider;
+  if (conclusionProvider) return conclusionProvider;
   return "claude";
 }
 
@@ -470,7 +509,12 @@ export function extractInnerTrackSpansFromJournal(
   walkTasks(doc.tasks, (task) => {
     if (!task.isAiLinked) return;
     const provider = resolveTaskProvider(task);
-    const sessionId = task.sessionLinks[0]?.sessionId ?? task.blockId ?? task.id;
+    const sessionId =
+      task.sessionLinks[0]?.sessionId
+      ?? task.timingBlocks.find((timing) => timing.sessionLink?.sessionId !== undefined)?.sessionLink?.sessionId
+      ?? task.timingBlocks.find((timing) => timing.subagentId !== undefined)?.subagentId
+      ?? task.blockId
+      ?? task.id;
     let tokensAssigned = false;
 
     if (task.timingBlocks.length > 0) {
@@ -495,8 +539,8 @@ export function extractInnerTrackSpansFromJournal(
         spans.push(
           Object.freeze({
             id: `${task.id}-t${index}`,
-            sessionId,
-            provider,
+            sessionId: timing.sessionLink?.sessionId ?? timing.subagentId ?? sessionId,
+            provider: timing.sessionLink?.provider ?? provider,
             title: task.title,
             startMinutes,
             endMinutes: effectiveEnd,

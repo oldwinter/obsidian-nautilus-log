@@ -7,6 +7,7 @@ import {
 import type { AllowlistRule } from "../../core/v2-types";
 import type { JournalTextPort } from "../../workspace/block-write-queue";
 import type { GuardrailCheckPort, GuardrailEvaluation } from "./acp-dispatcher";
+import { findAgentPermissionBypassFlag } from "./cli-argv";
 
 export interface GuardrailEnforcerOptions {
   readonly textPort: JournalTextPort;
@@ -131,11 +132,23 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
       }
     }
 
+    // A prompt/answer that starts with an agent permission-bypass flag would be parsed as an
+    // actual CLI option by the target agent (option injection), granting blanket permissions.
+    const bypassFlag = findAgentPermissionBypassFlag(promptOnly);
+    const isZh = (this.#options.getLocale?.() ?? "zh-CN").toLowerCase().startsWith("zh");
+    if (bypassFlag) {
+      return Object.freeze({
+        allowed: false,
+        reason: isZh
+          ? `ACP 安全护栏拦截：提示词以权限绕过参数 ${bypassFlag} 开头，已阻止注入为 CLI 选项。请移除该参数后重试。`
+          : `ACP guardrail blocked: the prompt starts with the permission-bypass flag ${bypassFlag}, which would be injected as a CLI option. Remove it and retry.`,
+      });
+    }
+
     if (blockedCmdRisks.length === 0 && blockedPromptRisks.length === 0) {
       return Object.freeze({ allowed: true });
     }
 
-    const isZh = (this.#options.getLocale?.() ?? "zh-CN").toLowerCase().startsWith("zh");
     const enCategoryMap: Readonly<Record<string, string>> = {
       "高危删除 / 覆盖命令": "Destructive delete / overwrite command",
       "敏感配置路径读取": "Sensitive config path access",

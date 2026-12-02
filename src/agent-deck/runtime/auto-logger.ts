@@ -1,5 +1,7 @@
 import {
   indentationWidth,
+  parseConclusionChild,
+  parseQuestionChild,
   parseSessionLinkChild,
   parseStructuredRoundChild,
   parseTimingChild,
@@ -14,6 +16,7 @@ import type {
   JournalTaskNode,
   SessionStatus,
   TimingWriteStyle,
+  V2Settings,
   V2TaskStatus,
 } from "../../core/v2-types";
 import type { BlockWriteQueue, JournalTextPort } from "../../workspace/block-write-queue";
@@ -33,6 +36,36 @@ export interface AutoLoggerOptions {
   readonly longReplyFolder?: string;
   readonly unboundInsertHeading?: string;
   readonly minutesOfDayFromEpoch?: (epochMs: number) => number;
+  /**
+   * When true, every round is retained in Markdown and verbosity only controls per-round density
+   * (`concise` emits one `- 💬` line per round). Omitted/false preserves legacy folding behavior.
+   */
+  readonly recordAllRounds?: boolean;
+}
+
+export type LiveAutoLoggerSettings = Pick<
+  V2Settings,
+  | "recordVerbosity"
+  | "timingWriteStyle"
+  | "maxInlineReplyChars"
+  | "longReplyFolder"
+  | "unboundInsertHeading"
+>;
+
+/**
+ * Options for the live passive pipeline: every round stays in Markdown while the user's
+ * verbosity setting only controls per-round richness. Integration wires this into
+ * `syncSessionToJournal` without changing legacy unit-test defaults.
+ */
+export function liveAutoLoggerOptions(settings: LiveAutoLoggerSettings): AutoLoggerOptions {
+  return Object.freeze({
+    verbosity: settings.recordVerbosity,
+    timingWriteStyle: settings.timingWriteStyle,
+    maxInlineReplyChars: settings.maxInlineReplyChars,
+    longReplyFolder: settings.longReplyFolder,
+    unboundInsertHeading: settings.unboundInsertHeading,
+    recordAllRounds: true,
+  });
 }
 
 export type AutoLogOutcome =
@@ -103,9 +136,15 @@ function providerDisplayLabel(provider: AgentProviderId): string {
 
 function statusFromSession(status: SessionStatus): V2TaskStatus {
   if (status === "waiting-reply") return "NEEDOK?";
+  if (status === "rate-limited") return "HITLIMIT";
   if (status === "completed") return "TOREVIEW";
   if (status === "error") return "PAUSED";
   return "DOING";
+}
+
+function subagentStatusFromSession(status: SessionStatus): V2TaskStatus {
+  if (status === "completed") return "DONE";
+  return statusFromSession(status);
 }
 
 function shouldAdvanceTaskStatus(current: V2TaskStatus, next: V2TaskStatus): boolean {
@@ -281,6 +320,170 @@ function visibleRoundLimit(verbosity: "concise" | "standard" | "detailed"): numb
   return Number.POSITIVE_INFINITY;
 }
 
+function compactSessionId(session: CollectedSession): string {
+  const clean = session.sessionId.replace(/[^A-Za-z0-9]/g, "");
+  return clean.slice(-8) || "sub";
+}
+
+function subagentBlockId(session: CollectedSession): string {
+  return `ad-sub-${compactSessionId(session)}`;
+}
+
+function questionBlockId(session: CollectedSession): string {
+  const prov = session.provider.replace(/[^A-Za-z0-9]/g, "").slice(0, 6);
+  return `ad-q-${prov}-${compactSessionId(session)}`;
+}
+
+function formatConclusionRoundLine(
+  round: CollectedRound,
+  providerLabel: string,
+  offloadLink: string | undefined,
+  forceProviderBadge: boolean,
+): string {
+  const raw = sanitizeInlineMarkdown(round.conclusion)
+    || sanitizeInlineMarkdown(round.taskSummary)
+    || "已完成";
+  const bounded = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw;
+  const prefix = forceProviderBadge ? `[${providerLabel}] ` : "";
+  const offloadSuffix = offloadLink ? ` · ${offloadLink}` : "";
+  const tokenSuffix = round.tokens !== undefined && round.tokens > 0
+    ? ` ${formatMetricTokens(round.tokens)} tok`
+    : "";
+  return `- 💬 ${prefix}${bounded}${offloadSuffix}${tokenSuffix}`;
+}
+
+function formatQuestionLine(session: CollectedSession): string | undefined {
+  if (session.status !== "waiting-reply") return undefined;
+  const tool = session.progress?.pendingApprovalTool;
+  const target = session.progress?.pendingApprovalTarget;
+  const content = tool
+    ? `${tool}${target ? `: ${target}` : ""}`
+    : "需要确认";
+  return `- ❓ ${sanitizeInlineMarkdown(content)} ^${questionBlockId(session)}`;
+}
+
+function formatCompletedTimingLine(
+  session: CollectedSession,
+  startMinutes: number,
+  endMinutes: number,
+  durationMinutes: number,
+  providerLabel: string,
+): string {
+  let line = formatTimingChildLine(startMinutes, endMinutes, durationMinutes);
+  if (session.status !== "completed") return line;
+  const tokens = session.usage.totalTokens;
+  if (tokens !== undefined && tokens > 0) {
+    line += ` · ${formatMetricTokens(tokens)} tok`;
+  }
+  line += ` · [${providerLabel}](agent-deck://session/${session.provider}/${session.sessionId})`;
+  return line;
+}
+
+function formatSubagentTimingLine(
+  session: CollectedSession,
+  startMinutes: number,
+  endMinutes: number,
+  durationMinutes: number,
+): string {
+  let line = formatTimingChildLine(startMinutes, endMinutes, durationMinutes);
+  const tokens = session.usage.totalTokens;
+  if (tokens !== undefined && tokens > 0) {
+    line += ` · ${formatMetricTokens(tokens)} tok`;
+  }
+  return `${line} · 子代理 \`${compactSessionId(session)}\``;
+}
+
+function findParentTask(
+  tasks: readonly JournalTaskNode[],
+  parentSessionId: string,
+): JournalTaskNode | undefined {
+  const allTasks = flattenTaskTree(tasks);
+  const byLink = allTasks.find((task) =>
+    task.sessionLinks.some(
+      (link) =>
+        link.sessionId === parentSessionId
+        || link.uri.includes(`/${parentSessionId}`)
+        || link.uri.includes(`session=${parentSessionId}`),
+    ),
+  );
+  if (byLink) return byLink;
+  const cleanParent = parentSessionId.replace(/[^A-Za-z0-9]/g, "").slice(-10);
+  if (!cleanParent) return undefined;
+  return allTasks.find((task) => task.blockId?.endsWith(cleanParent));
+}
+
+function findSubagentTask(
+  tasks: readonly JournalTaskNode[],
+  session: CollectedSession,
+): JournalTaskNode | undefined {
+  const blockId = subagentBlockId(session);
+  const shortId = compactSessionId(session);
+  return flattenTaskTree(tasks).find(
+    (task) =>
+      task.blockId === blockId
+      || task.sessionLinks.some(
+        (link) =>
+          (link.isSubagent && link.sessionId === shortId)
+          || link.sessionId === session.sessionId
+          || link.uri.includes(`/${session.sessionId}`),
+      ),
+  );
+}
+
+/**
+ * Orders a batch so parent sessions sync before their child subagents, keeping nested
+ * subagent writeback deterministic regardless of collector discovery order.
+ */
+export function sortSessionsParentFirst<T extends CollectedSession>(
+  sessions: readonly T[],
+): readonly T[] {
+  const batchIds = new Set(sessions.map((session) => session.sessionId));
+  const ordered: T[] = [];
+  const pending = [...sessions];
+  const placed = new Set<string>();
+  let progressed = true;
+  while (pending.length > 0 && progressed) {
+    progressed = false;
+    for (let i = 0; i < pending.length;) {
+      const session = pending[i]!;
+      const parentId = session.parentSessionId;
+      const parentPending =
+        parentId !== undefined
+        && parentId !== session.sessionId
+        && batchIds.has(parentId)
+        && !placed.has(parentId);
+      if (parentPending) {
+        i += 1;
+        continue;
+      }
+      ordered.push(session);
+      placed.add(session.sessionId);
+      pending.splice(i, 1);
+      progressed = true;
+    }
+  }
+  ordered.push(...pending);
+  return Object.freeze(ordered);
+}
+
+/**
+ * Syncs a batch of sessions in parent-first order so nested subagents always have their
+ * parent task block available in the Daily Note before writeback.
+ */
+export async function syncSessionsToJournal(
+  queue: BlockWriteQueue,
+  port: JournalTextPort,
+  dailyPath: string,
+  sessions: readonly CollectedSession[],
+  options: AutoLoggerOptions = {},
+): Promise<readonly AutoLogOutcome[]> {
+  const outcomes: AutoLogOutcome[] = [];
+  for (const session of sortSessionsParentFirst(sessions)) {
+    outcomes.push(await syncSessionToJournal(queue, port, dailyPath, session, options));
+  }
+  return Object.freeze(outcomes);
+}
+
 function formatMultiSessionSummaryLine(sessions: readonly CollectedSession[]): string {
   const metrics = combineTaskSessionMetrics(sessions);
   const dur = formatDurationCompact(metrics.dedupActiveMinutes);
@@ -371,6 +574,102 @@ function insertLinesAtHeading(
 }
 
 /**
+ * Rebuilds a nested subagent task in place: status transitions, managed `🔗 子代理` link while
+ * running, and folded `- ⏱ ... · 子代理` timing on completion. All other child lines survive verbatim.
+ */
+function applySubagentUpdate(
+  lines: string[],
+  task: JournalTaskNode,
+  session: CollectedSession,
+  timingLine: string,
+  questionLine: string | undefined,
+): void {
+  const headerLine = lines[task.lineNumber]!;
+  const parsedHeader = parseV2ListLine(headerLine);
+  const nextStatus = subagentStatusFromSession(session.status);
+  let nextHeader = headerLine;
+  if (
+    parsedHeader
+    && parsedHeader.status !== nextStatus
+    && !(parsedHeader.status === "DONE" && nextStatus !== "DONE")
+  ) {
+    nextHeader = rewriteLineStatus(nextHeader, nextStatus);
+  }
+  if (!parseV2ListLine(nextHeader)?.blockId) {
+    nextHeader = `${nextHeader.trimEnd()} ^${subagentBlockId(session)}`;
+  }
+  if (nextHeader !== headerLine) lines[task.lineNumber] = nextHeader;
+
+  const parentWs = /^([ \t]*)/.exec(nextHeader)![1]!;
+  const childIndent = `${parentWs}  `;
+  const metaIndent = `${childIndent}  `;
+  const children = lines.slice(task.lineNumber + 1, task.endLineNumber + 1);
+  const shortId = compactSessionId(session);
+  const managedQuestionId = questionBlockId(session);
+
+  let directChildIndent: number | undefined;
+  for (const candidate of children) {
+    if (candidate.trim() === "") continue;
+    const indent = indentationWidth(/^([ \t]*)/.exec(candidate)![1]!);
+    if (indent > task.indent) {
+      directChildIndent = directChildIndent === undefined ? indent : Math.min(directChildIndent, indent);
+    }
+  }
+
+  const preserved: string[] = [];
+  for (let idx = 0; idx < children.length; idx += 1) {
+    const line = children[idx]!;
+    if (line.trim() === "") {
+      preserved.push(line);
+      continue;
+    }
+    const indent = indentationWidth(/^([ \t]*)/.exec(line)![1]!);
+    if (indent <= task.indent) {
+      preserved.push(line);
+      continue;
+    }
+    if (parseV2ListLine(line)) {
+      preserved.push(line);
+      while (idx + 1 < children.length) {
+        const nextLine = children[idx + 1]!;
+        const nextIndent = indentationWidth(/^([ \t]*)/.exec(nextLine)![1]!);
+        if (nextLine.trim() !== "" && nextIndent <= indent) break;
+        preserved.push(nextLine);
+        idx += 1;
+      }
+      continue;
+    }
+    if (directChildIndent !== undefined && indent > directChildIndent) {
+      preserved.push(line);
+      continue;
+    }
+    if (parseTimingChild(line, idx)) continue;
+    const link = parseSessionLinkChild(line, idx);
+    if (
+      link
+      && (link.isSubagent
+        || link.sessionId === shortId
+        || link.sessionId === session.sessionId
+        || link.uri.includes(`/${session.sessionId}`))
+    ) {
+      continue;
+    }
+    if (parseQuestionChild(line, idx)?.questionId === managedQuestionId) continue;
+    preserved.push(line);
+  }
+
+  const managed: string[] = [];
+  if (session.status === "completed") {
+    managed.push(`${metaIndent}${timingLine}`);
+  } else {
+    managed.push(`${metaIndent}- 🔗 子代理 \`${shortId}\``);
+    if (questionLine) managed.push(`${metaIndent}${questionLine}`);
+  }
+
+  lines.splice(task.lineNumber + 1, children.length, ...managed, ...preserved);
+}
+
+/**
  * Structured Multi-Round Auto-Logger (`M03`, `M08`, `M19`):
  * - Matches existing Daily Note tasks recursively across the full task tree (including nested subtasks)
  *   by `^block-id`, `agent-deck://` session link, or project+title; inserts unbound external sessions
@@ -394,6 +693,8 @@ export async function syncSessionToJournal(
   const longReplyFolder = options.longReplyFolder ?? "Agent Deck/长回复";
   const unboundInsertHeading = options.unboundInsertHeading ?? "### 正在做";
   const toDayMin = options.minutesOfDayFromEpoch ?? defaultMinutesOfDay;
+  const recordAllRounds = options.recordAllRounds === true;
+  const useConclusionLines = recordAllRounds && verbosity === "concise";
 
   const { linksByRound, offloadedPaths } = await offloadLongReplies(
     queue,
@@ -412,11 +713,23 @@ export async function syncSessionToJournal(
       ? (startMinutes + 1) % 1440
       : rawEndMinutes;
   const durationMinutes = Math.max(1, session.activeMinutes);
-  const timingChild = formatTimingChildLine(startMinutes, endMinutes, durationMinutes);
   const providerLabel = providerDisplayLabel(session.provider);
+  const timingChild = formatCompletedTimingLine(
+    session,
+    startMinutes,
+    endMinutes,
+    durationMinutes,
+    providerLabel,
+  );
   const safeTitle = sanitizeLinkTitle(session.title) || session.sessionId;
   const uniqueRounds = deduplicateRounds(session.rounds);
   const sessionLinkLine = `- 🔗 [${providerLabel}: ${safeTitle}](agent-deck://session/${session.provider}/${session.sessionId})`;
+  const questionLine = formatQuestionLine(session);
+  const parentSessionId =
+    session.parentSessionId !== undefined && session.parentSessionId !== session.sessionId
+      ? session.parentSessionId
+      : undefined;
+  const isSubagentSession = parentSessionId !== undefined;
 
   const multiGroup =
     boundSessionsGroup && boundSessionsGroup.length >= 2 ? boundSessionsGroup : undefined;
@@ -424,7 +737,7 @@ export async function syncSessionToJournal(
     multiGroup !== undefined
     && new Set(multiGroup.map((s) => s.provider)).size >= 2;
 
-  const limit = visibleRoundLimit(verbosity);
+  const limit = recordAllRounds ? Number.POSITIVE_INFINITY : visibleRoundLimit(verbosity);
 
   const outcome = await queue.mutate<Readonly<{ action: "inserted" | "updated" | "unchanged"; blockId: string }>>(
     port,
@@ -432,17 +745,52 @@ export async function syncSessionToJournal(
     (current) => {
       const eol = detectLineEnding(current);
       const doc = parseJournalDocument(dailyPath, current);
-      const matched = findMatchingTask(doc.tasks, session);
+      const matched =
+        (isSubagentSession ? findSubagentTask(doc.tasks, session) : undefined)
+        ?? findMatchingTask(doc.tasks, session);
+
+      if (!matched && isSubagentSession && parentSessionId) {
+        const parentTask = findParentTask(doc.tasks, parentSessionId);
+        if (parentTask) {
+          const lines = current.length === 0 ? [] : current.split(/\r?\n/);
+          const parentLine = lines[parentTask.lineNumber] ?? "";
+          const parentWs = /^([ \t]*)/.exec(parentLine)![1]!;
+          const childIndent = `${parentWs}  `;
+          const metaIndent = `${childIndent}  `;
+          const blockId = subagentBlockId(session);
+          const status = subagentStatusFromSession(session.status);
+          const headerLine = `${childIndent}- ${status} ${formatClockHHMM(startMinutes)} 🤖 ${safeTitle} ^${blockId}`;
+          const metaLines: string[] = [];
+          if (session.status === "completed") {
+            metaLines.push(`${metaIndent}${formatSubagentTimingLine(session, startMinutes, endMinutes, durationMinutes)}`);
+          } else {
+            metaLines.push(`${metaIndent}- 🔗 子代理 \`${compactSessionId(session)}\``);
+          }
+          if (questionLine) metaLines.push(`${metaIndent}${questionLine}`);
+          lines.splice(parentTask.endLineNumber + 1, 0, headerLine, ...metaLines);
+          const nextMarkdown = lines.join(eol);
+          return Object.freeze({
+            ok: true,
+            changed: nextMarkdown !== current,
+            markdown: nextMarkdown,
+            meta: Object.freeze({ action: "inserted" as const, blockId }),
+          });
+        }
+      }
 
       if (!matched) {
         const blockId = session.boundBlockId ?? stableShortBlockId(session);
         const startClock = formatClockHHMM(startMinutes);
         const status = statusFromSession(session.status);
         const projectSuffix = session.projectName ? ` [[${session.projectName}]]` : "";
+        // Scene 04: when every round is recorded (live mode), mark the auto-logged header with
+        // the `🤖` cue so grammar-v2 exposes `isAutoRecorded`. Legacy callers that omit
+        // `recordAllRounds` keep the historical header format byte-for-byte.
+        const autoMarker = recordAllRounds ? " 🤖" : "";
         const headerLine =
           timingWriteStyle === "inline-prefix"
-            ? `- ${status} ${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)} @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`
-            : `- ${status} ${startClock} · @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`;
+            ? `- ${status} ${formatClockHHMM(startMinutes)}-${formatClockHHMM(endMinutes)}${autoMarker} @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`
+            : `- ${status} ${startClock}${autoMarker} · @${session.provider} ${safeTitle}${projectSuffix} ^${blockId}`;
 
         const newRoundEntries = uniqueRounds.map((round) => ({
           roundNumber: round.roundNumber,
@@ -463,9 +811,18 @@ export async function syncSessionToJournal(
         const blockLines: string[] = [headerLine];
         if (timingWriteStyle === "child-block") blockLines.push(`  ${timingChild}`);
         blockLines.push(`  ${sessionLinkLine}`);
+        if (questionLine) blockLines.push(`  ${questionLine}`);
         if (multiGroup) blockLines.push(`  ${formatMultiSessionSummaryLine(multiGroup)}`);
         if (foldedCount > 0) blockLines.push(`  - … 已折叠 ${foldedCount} 轮历史记录`);
-        for (const entry of visibleRounds) blockLines.push(`  ${entry.line}`);
+        if (useConclusionLines) {
+          for (const round of uniqueRounds) {
+            blockLines.push(
+              `  ${formatConclusionRoundLine(round, providerLabel, linksByRound.get(round.roundNumber), multiProvider)}`,
+            );
+          }
+        } else {
+          for (const entry of visibleRounds) blockLines.push(`  ${entry.line}`);
+        }
 
         const lines = current.length === 0 ? [] : current.split(/\r?\n/);
         insertLinesAtHeading(lines, unboundInsertHeading, blockLines);
@@ -480,6 +837,29 @@ export async function syncSessionToJournal(
 
       // Existing matched task: preserve manually edited title, inline progress, and nested subtasks!
       const blockId = matched.blockId ?? stableShortBlockId(session);
+
+      if (isSubagentSession) {
+        const lines = current.length === 0 ? [] : current.split(/\r?\n/);
+        applySubagentUpdate(
+          lines,
+          matched,
+          session,
+          formatSubagentTimingLine(session, startMinutes, endMinutes, durationMinutes),
+          questionLine,
+        );
+        const nextMarkdown = lines.join(eol);
+        const changed = nextMarkdown !== current;
+        return Object.freeze({
+          ok: true,
+          changed,
+          markdown: nextMarkdown,
+          meta: Object.freeze({
+            action: changed ? ("updated" as const) : ("unchanged" as const),
+            blockId: matched.blockId ?? subagentBlockId(session),
+          }),
+        });
+      }
+
       let working = current;
 
       // 1. Update timing non-destructively (updates same-start `⏱` line in place!)
@@ -522,6 +902,8 @@ export async function syncSessionToJournal(
       const sessionLinkLines: string[] = [];
       const pinnedRounds = new Map<string, Readonly<{ readonly roundNumber: number; readonly line: string }>>();
       const otherProviderRounds = new Map<string, Readonly<{ readonly roundNumber: number; readonly line: string }>>();
+      const otherConclusionLines: string[] = [];
+      const pinnedConclusionSummaries = new Set<string>();
       const otherManualLines: string[] = [];
 
       // Compute direct child indent width so deeper grandchildren are NEVER lifted onto the parent
@@ -597,6 +979,35 @@ export async function syncSessionToJournal(
         const parsedLink = parseSessionLinkChild(line, idx);
         if (parsedLink) {
           sessionLinkLines.push(line);
+          continue;
+        }
+        const parsedConclusion = parseConclusionChild(line, idx);
+        if (parsedConclusion) {
+          if (parsedConclusion.provider && parsedConclusion.provider !== session.provider) {
+            otherConclusionLines.push(line);
+            continue;
+          }
+          if (parsedConclusion.pinned) {
+            pinnedConclusionSummaries.add(normalizeMatchText(parsedConclusion.summary));
+            otherConclusionLines.push(line);
+            continue;
+          }
+          if (parsedConclusion.provider === session.provider) {
+            continue;
+          }
+          const matchesOwnRound = uniqueRounds.some(
+            (round) =>
+              normalizeMatchText(round.conclusion) === normalizeMatchText(parsedConclusion.summary)
+              || normalizeMatchText(round.taskSummary) === normalizeMatchText(parsedConclusion.summary),
+          );
+          if (matchesOwnRound) continue;
+          otherManualLines.push(line);
+          continue;
+        }
+        const parsedQuestion = parseQuestionChild(line, idx);
+        if (parsedQuestion) {
+          if (parsedQuestion.questionId === questionBlockId(session)) continue;
+          otherManualLines.push(line);
           continue;
         }
         const parsedRound = parseStructuredRoundChild(line, idx);
@@ -687,12 +1098,43 @@ export async function syncSessionToJournal(
         })),
       ].sort((a, b) => a.roundNumber - b.roundNumber);
 
+      const conclusionEntries = useConclusionLines
+        ? uniqueRounds
+            .filter(
+              (round) =>
+                !pinnedConclusionSummaries.has(normalizeMatchText(round.conclusion))
+                && !pinnedRounds.has(`${session.provider}::${round.roundNumber}`),
+            )
+            .map(
+              (round) =>
+                `${childIndent}${formatConclusionRoundLine(
+                  round,
+                  providerLabel,
+                  linksByRound.get(round.roundNumber),
+                  badgeMultiProvider,
+                )}`,
+            )
+        : [];
+      const preservedStructuredLines = useConclusionLines
+        ? [
+            ...pinnedRounds.values(),
+            ...[...otherProviderRounds.entries()]
+              .filter(([key]) => !pinnedRounds.has(key))
+              .map(([, entry]) => entry),
+          ]
+            .sort((a, b) => a.roundNumber - b.roundNumber)
+            .map((entry) => entry.line)
+        : mergedRounds.map((r) => r.line);
+
       const rebuiltChildren: string[] = [
         ...timingLines,
         ...sessionLinkLines,
+        ...(questionLine ? [`${childIndent}${questionLine}`] : []),
         ...(multiGroup ? [`${childIndent}${formatMultiSessionSummaryLine(multiGroup)}`] : []),
         ...(foldedCount > 0 ? [`${childIndent}- … 已折叠 ${foldedCount} 轮历史记录`] : []),
-        ...mergedRounds.map((r) => r.line),
+        ...preservedStructuredLines,
+        ...conclusionEntries,
+        ...otherConclusionLines,
         ...otherManualLines,
       ];
 

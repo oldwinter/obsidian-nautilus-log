@@ -84,6 +84,21 @@ export function renderPromptDraftMarkdown(input: PromptDraftInput): string {
     lines.push(`> 上级路径：${context.parentBreadcrumbs.join(" / ")}`, "");
   }
 
+  const parentContextBlocks = context.parentContextBlocks ?? [];
+  if (parentContextBlocks.length > 0) {
+    lines.push("## 上级任务上下文 (Parent Context)");
+    let lastLabel: string | undefined;
+    for (const block of parentContextBlocks) {
+      if (block.label !== lastLabel) {
+        lines.push("", `### ${block.label}`);
+        lastLabel = block.label;
+      }
+      const prefix = block.kind === "note" ? "备注" : block.kind === "conclusion" ? "结论" : "会话";
+      lines.push(`- ${prefix}：${redactText(block.content)}`);
+    }
+    lines.push("");
+  }
+
   if (context.skippedPrivateCount > 0) {
     lines.push(`> 隐私过滤：已跳过 ${context.skippedPrivateCount} 篇 private 笔记`, "");
   }

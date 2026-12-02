@@ -8,6 +8,7 @@ import type {
   JournalTaskNode,
 } from "../../core/v2-types";
 import type { DeduplicatedSession } from "../../core/dedup";
+import { resolveTaskSessions } from "../../core/metrics";
 import {
   locateAnchoredLine,
   type BlockAnchor,
@@ -18,6 +19,7 @@ import {
 import type { LocalHostPort } from "../host/host-port";
 import { buildSshInvocation } from "../host/ssh-command";
 import type { DispatchInvocationSpec, GuardrailCheckPort } from "./acp-dispatcher";
+import { neutralizeLeadingDashOption } from "./cli-argv";
 
 export interface PendingReplyItem {
   readonly id: string;
@@ -187,8 +189,8 @@ export function collectPendingReplies(
   if (journalDoc) {
     walkTasks(journalDoc.tasks, (task) => {
       if (task.status !== "NEEDOK?" && task.questions.length === 0) return;
-      const linkedSessionId = task.sessionLinks[0]?.sessionId;
-      if (linkedSessionId && seenSessions.has(linkedSessionId)) return;
+      const resolved = resolveTaskSessions(task, sessions);
+      if (resolved.matchedSessions.some((s) => seenSessions.has(s.sessionId))) return;
 
       const unansweredQuestions = task.questions.filter((q, qi) => {
         const nextQLine = task.questions[qi + 1]?.lineNumber ?? Number.POSITIVE_INFINITY;
@@ -196,8 +198,16 @@ export function collectPendingReplies(
       });
       if (unansweredQuestions.length === 0) return;
 
-      const provider = task.mention?.provider ?? task.sessionLinks[0]?.provider ?? "claude";
-      const sessionId = linkedSessionId ?? task.blockId ?? task.id;
+      const provider =
+        resolved.primarySession?.provider
+        ?? task.mention?.provider
+        ?? task.sessionLinks[0]?.provider
+        ?? "claude";
+      const sessionId =
+        resolved.primarySession?.sessionId
+        ?? task.sessionLinks[0]?.sessionId
+        ?? task.blockId
+        ?? task.id;
       for (const question of unansweredQuestions) {
         items.push(
           Object.freeze({
@@ -367,9 +377,11 @@ export function buildAgentResumeInvocation(
   answerText: string,
   cwd?: string,
   customAcp?: CustomAcpProviderEntry,
+  commandOverride?: string,
 ): DispatchInvocationSpec {
+  const positionalAnswer = neutralizeLeadingDashOption(answerText);
   if (provider.startsWith("acp:") && customAcp?.command) {
-    const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", answerText];
+    const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", positionalAnswer];
     if (customAcp.sshHost) {
       const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, args);
       return Object.freeze({
@@ -387,37 +399,104 @@ export function buildAgentResumeInvocation(
 
   if (provider === "claude") {
     return Object.freeze({
-      command: "claude",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      command: commandOverride ?? "claude",
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "codex") {
     return Object.freeze({
-      command: "codex",
-      args: Object.freeze(["exec", "resume", sessionId, answerText]),
+      command: commandOverride ?? "codex",
+      args: Object.freeze(["exec", "resume", sessionId, positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "antigravity") {
     return Object.freeze({
-      command: "agy",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      command: commandOverride ?? "agy",
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
   if (provider === "gemini-cli") {
     return Object.freeze({
-      command: "gemini",
-      args: Object.freeze(["--resume", sessionId, "-p", answerText]),
+      command: commandOverride ?? "gemini",
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
       ...(cwd ? { cwd } : {}),
     });
   }
-  const cmd = provider.startsWith("acp:") ? provider.slice(4) : provider;
+  if (provider === "opencode") {
+    return Object.freeze({
+      command: commandOverride ?? "opencode",
+      args: Object.freeze(["run", "--session", sessionId, positionalAnswer]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "qoder") {
+    return Object.freeze({
+      command: commandOverride ?? "qoder",
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "workbuddy") {
+    return Object.freeze({
+      command: commandOverride ?? "workbuddy",
+      args: Object.freeze(["--resume", sessionId, "-p", positionalAnswer]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  if (provider === "deepseek-harness") {
+    return Object.freeze({
+      command: commandOverride ?? "dsh",
+      args: Object.freeze(["run", "--resume", sessionId, "--prompt", positionalAnswer]),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+  const cmd = commandOverride ?? (provider.startsWith("acp:") ? provider.slice(4) : provider);
   return Object.freeze({
     command: cmd,
-    args: Object.freeze(["--resume", sessionId, answerText]),
+    args: Object.freeze(["--resume", sessionId, positionalAnswer]),
     ...(cwd ? { cwd } : {}),
+  });
+}
+
+const RESUME_PROMPT_SENTINEL = "__SPIRAL_DAY_RESUME_PROMPT__";
+const RESUME_PROMPT_FLAGS = new Set(["-p", "--prompt"]);
+
+/**
+ * Terminal-facing resume invocation without the answer prompt, for the
+ * `terminal-resume` session-link click action. Derived from the same provider mapping so the
+ * two builders can never drift; only the prompt argument (and its flag) is removed.
+ */
+export function buildAgentResumeOnlyInvocation(
+  provider: AgentProviderId,
+  sessionId: string,
+  cwd?: string,
+  customAcp?: CustomAcpProviderEntry,
+  commandOverride?: string,
+): DispatchInvocationSpec {
+  const withPrompt = buildAgentResumeInvocation(
+    provider,
+    sessionId,
+    RESUME_PROMPT_SENTINEL,
+    cwd,
+    customAcp,
+    commandOverride,
+  );
+  const args = [...withPrompt.args];
+  const promptIndex = args.lastIndexOf(RESUME_PROMPT_SENTINEL);
+  if (promptIndex >= 0) {
+    args.splice(promptIndex, 1);
+    const maybeFlag = args[promptIndex - 1];
+    if (maybeFlag !== undefined && RESUME_PROMPT_FLAGS.has(maybeFlag)) {
+      args.splice(promptIndex - 1, 1);
+    }
+  }
+  return Object.freeze({
+    command: withPrompt.command,
+    args: Object.freeze(args),
+    ...(withPrompt.cwd ? { cwd: withPrompt.cwd } : {}),
   });
 }
 
