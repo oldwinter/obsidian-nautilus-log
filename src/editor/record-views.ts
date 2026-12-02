@@ -910,8 +910,14 @@ function computeContiguousRoundsReplaceRange(
   state: EditorState,
   task: JournalTaskNode,
 ): Readonly<{ readonly from: number; readonly to: number }> | undefined {
-  if (task.rounds.length === 0) return undefined;
-  const uniqueLines = [...new Set(task.rounds.map((r) => r.lineNumber))].sort((a, b) => a - b);
+  // Concise mode writes conclusion-only histories (`- 💬`), so both record kinds share the
+  // replace range; a non-contiguous block keeps the point-widget fallback.
+  const lineNumbers = [
+    ...task.rounds.map((round) => round.lineNumber),
+    ...(task.conclusions ?? []).map((conclusion) => conclusion.lineNumber),
+  ];
+  if (lineNumbers.length === 0) return undefined;
+  const uniqueLines = [...new Set(lineNumbers)].sort((a, b) => a - b);
   const firstLine = uniqueLines[0]!;
   const lastLine = uniqueLines[uniqueLines.length - 1]!;
   if (firstLine <= task.lineNumber) return undefined;
@@ -1077,7 +1083,7 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
   return [...(ownDocField ? [ownDocField] : []), decorationField, storeBridge];
 }
 
-const READING_ROUND_PREFIX_RE = /^(?:[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t])/;
+const READING_ROUND_PREFIX_RE = /^(?:[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t]|💬[ \t])/;
 
 function isInsideNestedEmbedEl(node: HTMLElement, root: HTMLElement): boolean {
   let cur = node.parentElement;

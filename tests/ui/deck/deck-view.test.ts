@@ -4,6 +4,7 @@ import test from "node:test";
 import { MemoryHostPort } from "../../../src/agent-deck/host/memory-host.ts";
 import { AgentDeckRuntime } from "../../../src/agent-deck/runtime/agent-deck-runtime.ts";
 import { SPIRAL_TASK_DRAG_MIME } from "../../../src/adapters/drag-drop-bridge.ts";
+import type { SwimlaneHumanBlock } from "../../../src/core/metrics.ts";
 import { V2SettingsStore } from "../../../src/runtime/v2-settings.ts";
 import { mountAgentDeckSurface } from "../../../src/ui/deck/deck-view.ts";
 import { FakeDocument, type FakeElement } from "./fake-dom.ts";
@@ -233,4 +234,72 @@ test("filter pills narrow the session list and focusSession clears conflicting f
   assert.equal(root.children.length, 0);
   runtime.dispose();
   settingsStore.dispose();
+});
+
+test("Wave 7 R2-P2-3: a standalone Agent Deck shows the Human lane after a V2 journal refresh", async () => {
+  const home = "/Users/dev";
+  const host = new MemoryHostPort({ homedir: home, defaultMtimeMs: at(10, 58) });
+  host.setFile(
+    `${home}/.claude/projects/spiral/c1.jsonl`,
+    [
+      JSON.stringify({ sessionId: "c1", cwd: "/repo/spiral", title: "Build Agent Deck", role: "user", content: "Build sidebar", timestamp: at(9, 0) }),
+      JSON.stringify({ sessionId: "c1", role: "assistant", content: "Sidebar done", timestamp: at(10, 59), usage: { total_tokens: 1_200_000 } }),
+    ].join("\n") + "\n",
+    at(10, 59),
+  );
+  let humanBlocks: readonly SwimlaneHumanBlock[] = Object.freeze([]);
+  const settingsStore = new V2SettingsStore({ primaryAgents: ["claude"] });
+  const runtime = new AgentDeckRuntime({
+    host,
+    getSettings: () => settingsStore.settings,
+    now: () => at(11, 0),
+    dayStartEpochMs: (ms) => {
+      const d = new Date(ms);
+      return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    },
+    formatDateKey: (ms) => {
+      const d = new Date(ms);
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+    },
+    minutesOfDay: (ms) => {
+      const d = new Date(ms);
+      return d.getUTCHours() * 60 + d.getUTCMinutes();
+    },
+    humanBlocks: () => humanBlocks,
+  });
+  await runtime.scanNow();
+
+  const doc = new FakeDocument();
+  const root = doc.createElement("div");
+  const surface = mountAgentDeckSurface(root as unknown as HTMLElement, {
+    runtime,
+    getSettings: () => settingsStore.settings,
+    locale: "en",
+  });
+  try {
+    assert.equal(
+      root.findAll((node) => node.dataset.kind === "human").length,
+      0,
+      "with no V2 journal document there is no human lane",
+    );
+
+    // Simulates `#refreshV2Journal()` populating today's daily note while only the Deck is open.
+    humanBlocks = Object.freeze([
+      Object.freeze({
+        id: "human-write-spec",
+        title: "Write spec",
+        startMinutes: 9 * 60,
+        endMinutes: 9 * 60 + 45,
+      }),
+    ]);
+    runtime.refreshSwimlaneTracks();
+
+    const lanes = root.findAll((node) => node.dataset.kind === "human");
+    assert.equal(lanes.length, 1, "the Human swimlane must render without ever opening the Planner");
+    assert.equal(lanes[0]!.dataset.trackKey, "human");
+  } finally {
+    surface.destroy();
+    runtime.dispose();
+    settingsStore.dispose();
+  }
 });

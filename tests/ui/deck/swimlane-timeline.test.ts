@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import type { SwimlaneSegment, SwimlaneTrack } from "../../../src/core/metrics.ts";
@@ -126,4 +127,42 @@ test("swimlane shows a graceful compact empty state when no spans exist yet toda
     "No agent activity yet today.",
   );
   assert.equal(element.findAll((node) => node.className === "spiral-day-deck__swimlane-lane").length, 0);
+});
+
+test("Wave 7 R2-P2-2: the swimlane axis margins match the lane grid at both breakpoints", () => {
+  const css = readFileSync("styles/agent-deck.css", "utf8");
+  const axisBlocks = [...css.matchAll(/\.spiral-day-deck__swimlane-axis\s*\{([^}]*)\}/g)]
+    .map((match) => match[1]!);
+  assert.equal(axisBlocks.length, 2, "default and <=300px axis rules must both exist");
+
+  const laneBlocks = [...css.matchAll(/\.spiral-day-deck__swimlane-lane\s*\{([^}]*)\}/g)]
+    .map((match) => match[1]!);
+
+  const margins = (block: string): { start: number; end: number } => {
+    const start = /margin-inline-start:\s*(\d+)px/.exec(block)?.[1];
+    const end = /margin-inline-end:\s*(\d+)px/.exec(block)?.[1];
+    assert.ok(start !== undefined && end !== undefined, `missing axis margins in ${block}`);
+    return { start: Number(start), end: Number(end) };
+  };
+  const columns = (block: string): { label: number; duration: number } => {
+    const match = /grid-template-columns:\s*(\d+)px minmax\(0, 1fr\) (\d+)px/.exec(block);
+    assert.ok(match, `missing lane grid in ${block}`);
+    return { label: Number(match[1]), duration: Number(match[2]) };
+  };
+  const gap = Number(/gap:\s*(\d+)px/.exec(laneBlocks[0]!)?.[1]);
+  assert.equal(gap, 4, "the base lane grid gap drives both axis margins");
+
+  const wideGrid = columns(laneBlocks[0]!);
+  const wideAxis = margins(axisBlocks[0]!);
+  assert.equal(wideGrid.label, 86);
+  assert.equal(wideGrid.duration, 42);
+  assert.equal(wideAxis.start, wideGrid.label + gap);
+  assert.equal(wideAxis.end, wideGrid.duration + gap);
+
+  const narrowGrid = columns(laneBlocks[1]!);
+  const narrowAxis = margins(axisBlocks[1]!);
+  assert.equal(narrowGrid.label, 72);
+  assert.equal(narrowGrid.duration, 34);
+  assert.equal(narrowAxis.start, narrowGrid.label + gap);
+  assert.equal(narrowAxis.end, narrowGrid.duration + gap);
 });

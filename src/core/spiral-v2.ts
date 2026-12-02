@@ -91,6 +91,22 @@ export function mapToExtendedDayMinute(
   return minuteOfDay;
 }
 
+/**
+ * Maps a wall-clock start/end pair into the extended day, rolling the end past midnight only when
+ * it is strictly before the start. Returns `undefined` for zero-length and inverted-within-a-day
+ * ranges (for example `10:00-10:00`), so callers never inflate them into a near-24h block.
+ */
+export function resolveHumanBlockSpan(
+  startMinuteOfDay: number,
+  endMinuteOfDay: number,
+  config: DayCutoffConfig,
+): Readonly<{ start: number; end: number }> | undefined {
+  const start = mapToExtendedDayMinute(startMinuteOfDay, config);
+  let end = mapToExtendedDayMinute(endMinuteOfDay, config);
+  if (end < start) end += 1440;
+  return end <= start ? undefined : Object.freeze({ start, end });
+}
+
 export interface V2ScheduledSlot {
   readonly task: JournalTaskNode;
   readonly startMinutes: number;

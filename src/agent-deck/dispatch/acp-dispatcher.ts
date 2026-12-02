@@ -536,6 +536,15 @@ export class AcpDispatcher {
         effectiveReq.title,
         sessionId,
       );
+      // A stale anchor / CAS mismatch must fail closed before spawning: otherwise the CLI runs
+      // with no journal link and the user gets an orphaned agent with no conflict notice.
+      if (!delegationMeta) {
+        return Object.freeze({
+          ok: false,
+          code: "guardrail-blocked",
+          reason: "Source task changed before dispatch; no agent was spawned.",
+        });
+      }
     }
     const boundBlockId = delegationMeta?.blockId;
 

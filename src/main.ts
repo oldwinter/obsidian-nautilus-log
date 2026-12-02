@@ -141,9 +141,9 @@ import {
   replaySecurityAudit,
 } from "./core/security-rules";
 import {
-  mapToExtendedDayMinute,
   resolveDayCutoffConfig,
   resolveEffectiveLogicalDate,
+  resolveHumanBlockSpan,
 } from "./core/spiral-v2";
 import { HUMAN_SETTABLE_STATUSES, V2_STATUS_META } from "./core/task-state";
 import { splitGoalBySquadTemplate } from "./core/squad-planner";
@@ -1004,7 +1004,7 @@ export default class SpiralDayPlugin extends Plugin {
         );
       }
     });
-    this.registerView(AGENT_DECK_VIEW_TYPE, createAgentDeckViewFactory({
+    const createAgentDeckView = createAgentDeckViewFactory({
       runtime: this.#agentDeckRuntime,
       getSettings: () => this.#v2Settings!.settings,
       locale: () => this.#requireMessages().locale,
@@ -1036,7 +1036,13 @@ export default class SpiralDayPlugin extends Plugin {
       onSubmitReply: (item, answerText, mode) => this.#submitInboxReply(item, answerText, mode),
       onTaskDroppedOnAgent: (payload, provider, shiftKey) =>
         this.#onTaskDroppedOnAgent(payload, provider, shiftKey),
-    }));
+    });
+    this.registerView(AGENT_DECK_VIEW_TYPE, (leaf) => {
+      // Populate today's V2 journal on mount so the Human swimlane works even when the
+      // Spiral Planner was never opened (the read is deferred until a view actually opens).
+      void this.#refreshV2Journal();
+      return createAgentDeckView(leaf);
+    });
     this.registerView(DASHBOARD_VIEW_TYPE, createDashboardViewFactory({
       runtime: this.#agentDeckRuntime,
       getSettings: () => this.#v2Settings!.settings,
@@ -2192,16 +2198,13 @@ export default class SpiralDayPlugin extends Plugin {
   #collectTodayHumanBlocks(): readonly SwimlaneHumanBlock[] {
     const blocks: SwimlaneHumanBlock[] = [];
     const cutoff = this.#resolveEffectiveScheduleConfig();
-    const toExtended = (minute: number): number => mapToExtendedDayMinute(minute, cutoff);
-    const span = (startMinutes: number, endMinutes: number): Readonly<{ start: number; end: number }> => {
-      const start = toExtended(startMinutes);
-      const rawEnd = toExtended(endMinutes);
-      return Object.freeze({ start, end: rawEnd <= start ? rawEnd + 1440 : rawEnd });
-    };
+    const span = (startMinutes: number, endMinutes: number) =>
+      resolveHumanBlockSpan(startMinutes, endMinutes, cutoff);
 
     for (const arc of this.#pomodoroState.completedArcs) {
-      const { start, end } = span(arc.startMinutes, arc.endMinutes);
-      if (end <= start) continue;
+      const resolved = span(arc.startMinutes, arc.endMinutes);
+      if (!resolved) continue;
+      const { start, end } = resolved;
       blocks.push(Object.freeze({
         id: `pomo-${arc.id}`,
         ...(arc.boundTaskTitle ? { title: arc.boundTaskTitle } : {}),
@@ -2220,13 +2223,13 @@ export default class SpiralDayPlugin extends Plugin {
           && task.questions.length === 0
           && task.answers.length === 0;
         if (isHuman && task.timeRange && (task.status === "DOING" || task.status === "DONE")) {
-          const { start, end } = span(task.timeRange.startMinutes, task.timeRange.endMinutes);
-          if (end > start) {
+          const resolved = span(task.timeRange.startMinutes, task.timeRange.endMinutes);
+          if (resolved) {
             blocks.push(Object.freeze({
               id: `human-${task.id}`,
               title: task.title,
-              startMinutes: start,
-              endMinutes: end,
+              startMinutes: resolved.start,
+              endMinutes: resolved.end,
               sourcePath: task.path,
               lineNumber: task.lineNumber,
             }));
@@ -2235,13 +2238,13 @@ export default class SpiralDayPlugin extends Plugin {
         if (isHuman) {
           for (const timing of task.timingBlocks) {
             if (timing.sessionLink !== undefined || timing.subagentId !== undefined) continue;
-            const { start, end } = span(timing.startMinutes, timing.endMinutes);
-            if (end <= start) continue;
+            const resolved = span(timing.startMinutes, timing.endMinutes);
+            if (!resolved) continue;
             blocks.push(Object.freeze({
               id: `human-timing-${task.id}-${timing.lineNumber}`,
               title: task.title,
-              startMinutes: start,
-              endMinutes: end,
+              startMinutes: resolved.start,
+              endMinutes: resolved.end,
               sourcePath: task.path,
               lineNumber: timing.lineNumber,
             }));
@@ -2675,6 +2678,9 @@ export default class SpiralDayPlugin extends Plugin {
     if (this.#stopping) return;
     this.#v2JournalDoc = content === undefined ? undefined : parseJournalDocumentCached(path, content);
     this.#emitV2();
+    // The human swimlane reads this doc lazily; refresh the deck snapshot so a standalone
+    // Agent Deck reflects the new daily-note blocks without waiting for the next poll.
+    this.#agentDeckRuntime?.refreshSwimlaneTracks();
   }
 
   #currentV2Snapshot(logicalDate?: LogicalDate): PlannerV2Snapshot | undefined {
@@ -2903,6 +2909,7 @@ export default class SpiralDayPlugin extends Plugin {
     const settlement = settlePomodoro(this.#pomodoroState, clock.now());
     this.#pomodoroState = settlement.nextState;
     this.#emitV2();
+    this.#agentDeckRuntime?.refreshSwimlaneTracks();
 
     if (completedNaturally && this.#v2Settings?.settings.pomodoroChimeEnabled) {
       playPomodoroChime(typeof window !== "undefined" ? window : null);
@@ -3191,6 +3198,7 @@ export default class SpiralDayPlugin extends Plugin {
 
   async #scanAgentSessionsCommand(): Promise<void> {
     if (!this.#agentDeckRuntime) return;
+    await this.#refreshV2Journal();
     const snap = await this.#agentDeckRuntime.scanNow();
     new Notice(
       this.#requireMessages().t("planner", "v2.noticeAgentScanComplete", {

@@ -618,7 +618,7 @@
   /* Narrow sidebar (300 px): the date navigator plus the icon controls must never push the
      header past the container. Stack them into one full-width column and let the date nav wrap.
      Scoped with :has() so viewports without a date navigator keep their pixel layout. */
-  .spiral-day-planner__header:has(.spiral-day-planner__date-nav) {
+  .spiral-day-planner[data-layout="compact"] .spiral-day-planner__header:has(.spiral-day-planner__date-nav) {
     grid-template-columns: minmax(0, 1fr);
   }
 

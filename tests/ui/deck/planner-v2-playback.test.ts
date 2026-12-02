@@ -347,3 +347,91 @@ test("V2 playback patches pomoLayer + innerLayer in place at 60fps without rebui
     else delete (performance as unknown as { now?: () => number }).now;
   }
 });
+
+test("Wave 7 QA-R2-P2-1: legend hover survives consecutive 60fps playback layer swaps", () => {
+  const snapshot = v2Snapshot();
+  const doc = new FakeDocument();
+  const root = doc.createElement("div");
+  const bounds = validatePlannerTimeBounds({ startMinutes: 6 * 60, endMinutes: 23 * 60 });
+
+  const frameCallbacks = new Map<number, () => void>();
+  let frameSequence = 0;
+  let fakeNow = 1_000;
+  const globalObject = globalThis as unknown as {
+    requestAnimationFrame?: (callback: () => void) => number;
+    cancelAnimationFrame?: (handle: number) => void;
+  };
+  const hadRaf = "requestAnimationFrame" in globalObject;
+  const originalRaf = globalObject.requestAnimationFrame;
+  const originalCancelRaf = globalObject.cancelAnimationFrame;
+  const nowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
+  globalObject.requestAnimationFrame = (callback: () => void): number => {
+    frameSequence += 1;
+    frameCallbacks.set(frameSequence, callback);
+    return frameSequence;
+  };
+  globalObject.cancelAnimationFrame = (handle: number): void => {
+    frameCallbacks.delete(handle);
+  };
+  Object.defineProperty(performance, "now", { configurable: true, value: () => fakeNow });
+
+  const surface = mountPlannerSurface(
+    root as unknown as HTMLElement,
+    runtimePort(),
+    { logicalDate: DATE, bounds, hostContext: "main" },
+    {
+      locale: "en",
+      v2: {
+        getSnapshot: () => snapshot,
+        subscribe: () => () => {},
+      },
+    },
+  );
+
+  const tick = (): FakeElement => {
+    const pending = [...frameCallbacks.values()].at(-1);
+    frameCallbacks.clear();
+    pending?.();
+    return root.findAll((node) => node.className === "spiral-day-v2__inner-tracks-layer")[0]!;
+  };
+
+  try {
+    root.findAll((node) => node.dataset.control === "play")[0]!.dispatch("click");
+    const legendItem = root.findAll((node) =>
+      node.className === "spiral-day-v2__inner-legend-item" && node.dataset.provider === "claude")[0]!;
+    assert.ok(legendItem, "the Claude legend chip must exist");
+
+    // Hover while playback is running: the current layer dims immediately.
+    legendItem.dispatch("mouseenter");
+    let layer = root.findAll((node) =>
+      node.className === "spiral-day-v2__inner-tracks-layer")[0]!;
+    assert.equal(layer.dataset.highlightProvider, "claude");
+
+    // Every subsequent 16ms-style layer swap must re-apply the persisted hover.
+    for (const offsetMs of [700, 1_400, 2_100]) {
+      fakeNow = 1_000 + offsetMs;
+      const next = tick();
+      assert.notEqual(next, layer, "each playback tick swaps the inner <g> layer");
+      assert.equal(
+        next.dataset.highlightProvider,
+        "claude",
+        "the hovered provider must survive the layer swap without flicker",
+      );
+      layer = next;
+    }
+
+    // Leaving the chip clears the persisted highlight on the next swapped layer.
+    legendItem.dispatch("mouseleave");
+    fakeNow = 2_800;
+    const cleared = tick();
+    assert.equal(cleared.dataset.highlightProvider, undefined);
+  } finally {
+    surface.destroy();
+    if (hadRaf && originalRaf) globalObject.requestAnimationFrame = originalRaf;
+    else delete globalObject.requestAnimationFrame;
+    if (originalCancelRaf) globalObject.cancelAnimationFrame = originalCancelRaf;
+    else delete globalObject.cancelAnimationFrame;
+    if (nowDescriptor) Object.defineProperty(performance, "now", nowDescriptor);
+    else delete (performance as unknown as { now?: () => number }).now;
+  }
+});

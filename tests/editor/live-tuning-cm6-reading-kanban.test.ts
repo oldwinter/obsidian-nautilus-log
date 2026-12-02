@@ -1101,3 +1101,56 @@ test("Wave 5C (5A P2-5/P2-6 & 5B P1-1/P2-2/P2-3): CSV leading-space/newline neut
     Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true });
   }
 });
+
+test("Wave 7 R2-P2-1: concise - 💬 conclusions are hidden behind the Reading View widget", () => {
+  const markdown = [
+    "- DOING @claude 简略任务 ^task-concise",
+    "  - 💬 @claude 结论一",
+    "  - 💬 @claude 结论二",
+    "  - 💬 @claude 结论三",
+  ].join("\n");
+
+  const doc = new MiniDocument();
+  const container = doc.createElement("div");
+  const ul = doc.createElement("ul");
+  const parentLi = doc.createElement("li");
+  const childUl = doc.createElement("ul");
+  const conclusionLis = ["💬 @claude 结论一", "💬 @claude 结论二", "💬 @claude 结论三"].map((text) => {
+    const li = doc.createElement("li");
+    li.append(doc.createTextNode(text));
+    return li;
+  });
+  childUl.append(...conclusionLis);
+  parentLi.append(doc.createTextNode("DOING @claude 简略任务"), childUl);
+  ul.append(parentLi);
+  container.append(ul);
+
+  const store = new RecordViewStateStore({ defaultMode: "outline", defaultCollapsed: true });
+  const postProcessor = createRecordViewsPostProcessor(store, () => "zh-CN");
+  const ctx = {
+    sourcePath: "2026-12-02.md",
+    getSectionInfo: () => ({ text: markdown, lineStart: 0, lineEnd: 3 }),
+  } as never;
+  postProcessor(container as unknown as HTMLElement, ctx);
+
+  assert.equal(parentLi.querySelectorAll(".spiral-day-rv-records-host").length, 1);
+  for (const li of conclusionLis) {
+    assert.equal(
+      li.className.includes("spiral-day-rv-hidden"),
+      true,
+      "every raw `- 💬` list item must be hidden so conclusions are not rendered twice",
+    );
+  }
+
+  // Expanding back to Outline reveals the raw conclusion lines alongside the toolbar.
+  const key = RecordViewStateStore.keyFor("2026-12-02.md", {
+    blockId: "task-concise",
+    lineNumber: 0,
+  });
+  store.toggleCollapsed(key);
+  // The post-processor renders once per section; re-running it observes the new state.
+  postProcessor(container as unknown as HTMLElement, ctx);
+  for (const li of conclusionLis) {
+    assert.equal(li.className.includes("spiral-day-rv-hidden"), false);
+  }
+});

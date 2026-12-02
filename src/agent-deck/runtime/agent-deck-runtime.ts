@@ -217,6 +217,26 @@ export class AgentDeckRuntime {
     return this.#scanInFlight;
   }
 
+  /**
+   * Rebuilds the swimlane tracks from the current session snapshot. Used when the human-block
+   * source (today's V2 journal / Pomodoro settlement) changes without a collector rescan, so a
+   * standalone Agent Deck can show the `人类 / Human` lane immediately.
+   */
+  refreshSwimlaneTracks(): void {
+    if (this.#disposed || this.#snapshot.lastScanEpochMs === null) return;
+    const todayStart = this.#dayStart(this.#now());
+    const todayEnd = this.#nextDayStart(todayStart);
+    this.#snapshot = Object.freeze({
+      ...this.#snapshot,
+      swimlaneTracks: this.#buildSwimlaneTracks(
+        this.#snapshot.todaySessions,
+        todayStart,
+        todayEnd,
+      ),
+    });
+    this.#emit();
+  }
+
   searchSessions(
     query: string,
     windowDays: 7 | 30 | 120 = 7,

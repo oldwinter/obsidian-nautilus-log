@@ -819,6 +819,8 @@ class PlannerSurfaceController implements PlannerSurface {
   #lastRendered: RenderedIncrementalState | undefined;
   /** Highlight hook of the currently mounted inner AI-track layer (replaced each playback frame). */
   #liveInnerHighlight: ((provider: AgentProviderId | null) => void) | undefined;
+  /** Legend hover selection, re-applied to every inner layer swapped in during 60fps playback. */
+  #highlightedProvider: AgentProviderId | null = null;
   #topologyObservingDocument = false;
   #visible = true;
   #destroyed = false;
@@ -1175,6 +1177,8 @@ class PlannerSurfaceController implements PlannerSurface {
       this.#measureFont = null;
       this.#labelWidthCache.clear();
       this.#lastRendered = undefined;
+      this.#liveInnerHighlight = undefined;
+      this.#highlightedProvider = null;
       this.#destroyCleanupActions = [
         ...(connection ? [() => connection.disconnect()] : []),
         ...retiredRuntimeConnections.map((retired) => () => retired.disconnect()),
@@ -1642,6 +1646,9 @@ class PlannerSurfaceController implements PlannerSurface {
       nextInnerLayer = inner.group;
       prev.innerLayerCleanup = inner.cleanup;
       this.#liveInnerHighlight = inner.setHighlightedProvider;
+      if (this.#highlightedProvider) {
+        inner.setHighlightedProvider(this.#highlightedProvider);
+      }
     } else {
       this.#liveInnerHighlight = undefined;
     }
@@ -1832,6 +1839,7 @@ class PlannerSurfaceController implements PlannerSurface {
   #clearRenderBindings(): void {
     this.#lastRendered = undefined;
     this.#liveInnerHighlight = undefined;
+    this.#highlightedProvider = null;
     for (const cleanup of this.#renderCleanups.splice(0)) cleanup();
   }
 
@@ -2741,13 +2749,20 @@ class PlannerSurfaceController implements PlannerSurface {
         this.#renderCleanups.push(renderedInner.cleanup);
         innerLayer = renderedInner.group;
         this.#liveInnerHighlight = renderedInner.setHighlightedProvider;
+        if (this.#highlightedProvider) {
+          renderedInner.setHighlightedProvider(this.#highlightedProvider);
+        }
         svg.append(renderedInner.group);
         const legend = renderInnerTrackLegend(document, {
           spans: packedTracks,
           locale: this.#messages.locale,
           // Resolve the live layer through the field: 60fps playback swaps the `<g>` layer and
-          // a captured closure would dim a detached group.
-          onHighlight: (provider) => this.#liveInnerHighlight?.(provider),
+          // a captured closure would dim a detached group. Persist the selection as well so
+          // every newly swapped layer is re-dimmed on the next frame.
+          onHighlight: (provider) => {
+            this.#highlightedProvider = provider;
+            this.#liveInnerHighlight?.(provider);
+          },
         });
         if (legend) {
           this.#renderCleanups.push(legend.cleanup);

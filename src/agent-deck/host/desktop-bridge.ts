@@ -91,14 +91,29 @@ interface SqliteModuleLike {
   ) => SqliteDatabaseLike;
 }
 
-let cachedZlibModPromise: Promise<ZlibModuleLike | undefined> | undefined;
+let cachedZlibModule: ZlibModuleLike | null | undefined;
+/**
+ * Loads `node:zlib` through Node's synchronous CJS require, matching `node:sqlite`. A dynamic ESM
+ * `import("node:...")` in the renderer makes Chromium's module loader log CORS +
+ * `net::ERR_FAILED` before the promise settles.
+ */
 function loadZlibModule(): Promise<ZlibModuleLike | undefined> {
-  if (!cachedZlibModPromise) {
-    cachedZlibModPromise = (import("node:zlib") as Promise<unknown>)
-      .then((mod) => mod as ZlibModuleLike)
-      .catch(() => undefined);
+  if (cachedZlibModule !== undefined) return Promise.resolve(cachedZlibModule ?? undefined);
+  cachedZlibModule = null;
+  const requireFn = nodeRequire();
+  if (!requireFn) return Promise.resolve(undefined);
+  try {
+    const mod = requireFn("node:zlib") as ZlibModuleLike | undefined;
+    if (
+      mod
+      && (typeof mod.zstdDecompress === "function" || typeof mod.zstdDecompressSync === "function")
+    ) {
+      cachedZlibModule = mod;
+    }
+  } catch {
+    // Runtime without zstd support: callers fall back to reporting the file as unreadable.
   }
-  return cachedZlibModPromise;
+  return Promise.resolve(cachedZlibModule ?? undefined);
 }
 
 function nodeRequire(): ((id: string) => unknown) | undefined {

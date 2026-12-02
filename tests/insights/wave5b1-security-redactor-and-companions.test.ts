@@ -461,3 +461,30 @@ test("Wave 5 R-P2-13: leading-dash prompts cannot become CLI options and permiss
   assert.equal(spawns, 0, "fail-closed before spawning or writing a journal link");
   dispatcher.dispose();
 });
+
+test("Wave 7 R2-Obs #4: non-plain-object state JSON is rejected like Swift's JSONDecoder", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "spiral-menubar-w7-"));
+  try {
+    const tmpState = path.join(tmpDir, "menubar-state.json");
+    writeFileSync(tmpState, JSON.stringify(["a", { secret: 1 }]));
+    const arrayOut = execFileSync(
+      process.execPath,
+      ["companion/macos/spiral-day-menubar.mjs", "--state", tmpState, "--json"],
+      { encoding: "utf8" },
+    );
+    const arrayParsed = JSON.parse(arrayOut) as { status?: string; statePath?: string };
+    assert.equal(arrayParsed.status, "missing");
+    assert.equal(arrayParsed.statePath, tmpState);
+    assert.doesNotMatch(arrayOut, /secret/);
+
+    writeFileSync(tmpState, JSON.stringify("just a string"));
+    const scalarOut = execFileSync(
+      process.execPath,
+      ["companion/macos/spiral-day-menubar.mjs", "--state", tmpState, "--json"],
+      { encoding: "utf8" },
+    );
+    assert.equal((JSON.parse(scalarOut) as { status?: string }).status, "missing");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

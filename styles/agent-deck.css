@@ -713,7 +713,8 @@ button.spiral-day-deck__jump-btn:hover {
 .spiral-day-deck__swimlane-axis {
   position: relative;
   height: 14px;
-  margin-inline-start: 62px;
+  /* Align with the lane track: 86px label column + 4px grid gap on each side. */
+  margin-inline-start: 90px;
   margin-inline-end: 46px;
   font-size: 0.62em;
   opacity: 0.66;
@@ -1058,8 +1059,9 @@ button.spiral-day-deck__jump-btn:hover {
 
 @container spiral-day-deck (max-width: 300px) {
   .spiral-day-deck__swimlane-axis {
-    margin-inline-start: 74px;
-    margin-inline-end: 36px;
+    /* Matches the 72px label column + 4px gap and 34px duration column + 4px gap below. */
+    margin-inline-start: 76px;
+    margin-inline-end: 38px;
   }
 
   .spiral-day-deck__swimlane-lane {

@@ -181,6 +181,7 @@ export function interceptAgentDeckSessionLink(
 
 const LIVE_PREVIEW_LINK_SPAN_SELECTOR = "span.cm-underline, span.cm-link, span.cm-url";
 const AGENT_DECK_MARKDOWN_LINK_RE = /\[[^\]]*\]\((agent-deck:\/\/session\/[^)\s]+)\)/g;
+const LIVE_PREVIEW_MARKDOWN_LINK_RE = /\[\[[^\]]*\]\]|\[[^\]]*\]\([^)]*\)/g;
 
 /**
  * Live Preview renders Markdown links as CM6 `span.cm-underline`/`cm-link`/`cm-url` tokens with
@@ -223,20 +224,40 @@ export function interceptLivePreviewSessionLink(
   const line = doc.lineAt(pos);
   const column = Math.max(0, pos - line.from);
 
-  let fallback: AgentDeckSessionHref | undefined;
   let covering: AgentDeckSessionHref | undefined;
+  const agentLinks: Array<{
+    readonly parsed: AgentDeckSessionHref;
+    readonly start: number;
+    readonly end: number;
+    readonly label: string;
+  }> = [];
   for (const match of line.text.matchAll(AGENT_DECK_MARKDOWN_LINK_RE)) {
     const href = match[1];
     const parsed = href ? parseAgentDeckSessionHref(href) : undefined;
     if (!parsed) continue;
-    if (!fallback) fallback = parsed;
     const start = match.index ?? 0;
-    if (column >= start && column <= start + match[0].length) {
-      covering = parsed;
-      break;
+    const end = start + match[0].length;
+    const labelEnd = match[0].indexOf("](");
+    agentLinks.push({
+      parsed,
+      start,
+      end,
+      label: labelEnd > 0 ? match[0].slice(1, labelEnd) : "",
+    });
+    if (column >= start && column <= end) covering = parsed;
+  }
+  // Never route a click that lands inside a different Markdown link or wikilink on the same line.
+  if (!covering) {
+    for (const match of line.text.matchAll(LIVE_PREVIEW_MARKDOWN_LINK_RE)) {
+      const start = match.index ?? 0;
+      if (column >= start && column <= start + match[0].length) return false;
     }
   }
-  const resolved = covering ?? fallback;
+  const clickedText = typeof span.textContent === "string" ? span.textContent.trim() : "";
+  const resolved = covering
+    ?? (clickedText.length > 0
+      ? agentLinks.find((link) => link.label.trim() === clickedText)?.parsed
+      : undefined);
   if (!resolved) return false;
   event.preventDefault();
   event.stopPropagation();

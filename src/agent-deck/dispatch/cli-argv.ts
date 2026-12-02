@@ -8,7 +8,7 @@
  * text a user actually reads back in the Agent.
  */
 
-const LEADING_OPTION_TOKEN = /^[ \t]*--?[A-Za-z][\w-]*(?:[= \t]|$)/;
+const LEADING_OPTION_TOKEN = /^[ \t]*--?[A-Za-z][\w-]*(?:[= \t\r\n]|$)/;
 
 /** Flags that grant an agent blanket permission/approval bypass. */
 export const AGENT_PERMISSION_BYPASS_FLAGS: readonly string[] = Object.freeze([

@@ -58,3 +58,19 @@ test("Wave 5 QA-P1-3: the compact header wraps date navigation and controls at 3
   assert.match(block, /\.spiral-day-planner__date-nav\s*\{[^}]*flex-wrap: wrap/s);
   assert.match(block, /\.spiral-day-planner__controls\s*\{[^}]*max-width: 100%/s);
 });
+
+test("Wave 7 R2-Obs #1: the narrow-header rule outranks the compact layout grid", async () => {
+  const css = await readFile("styles/planner.css", "utf8");
+  const compact = css.slice(css.indexOf("@container spiral-day-planner (max-width: 360px)"));
+  const block = compact.slice(0, compact.indexOf("@media"));
+  assert.match(
+    block,
+    /\.spiral-day-planner\[data-layout="compact"\] \.spiral-day-planner__header:has\(\.spiral-day-planner__date-nav\)\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/s,
+    "the compact header rule must carry data-layout specificity so the 16px column gap is reclaimed",
+  );
+  assert.doesNotMatch(
+    block,
+    /(?:^|\n)\s*\.spiral-day-planner__header:has\(\.spiral-day-planner__date-nav\)\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/s,
+    "an unscoped (0,2,0) header rule would lose to the compact (0,3,0) grid",
+  );
+});

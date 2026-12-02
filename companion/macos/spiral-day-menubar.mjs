@@ -23,9 +23,14 @@ export const MAX_STATE_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_AGENT_PILLS = 24;
 export const MAX_SESSIONS = 40;
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
- * Reads the state file only when it is a regular, non-symlink file within the size bound.
- * Returns `undefined` for missing, unsafe, oversized, or unparseable files.
+ * Reads the state file only when it is a regular, non-symlink file within the size bound and
+ * holds a plain JSON object. Returns `undefined` for missing, unsafe, oversized, unparseable,
+ * or non-object files (matching Swift's `JSONDecoder` rejection of arrays/primitives).
  */
 export function readBoundedStateFile(statePath) {
   let fd;
@@ -42,7 +47,8 @@ export function readBoundedStateFile(statePath) {
       if (count <= 0) break;
       read += count;
     }
-    return JSON.parse(buffer.subarray(0, read).toString("utf8"));
+    const parsed = JSON.parse(buffer.subarray(0, read).toString("utf8"));
+    return isPlainObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   } finally {
@@ -95,7 +101,7 @@ function projectKnownFields(source, fields) {
 
 /** Projects only known schema fields and applies pill/session caps for `--json` output. */
 export function projectStateForJson(state) {
-  if (!state || typeof state !== "object" || Array.isArray(state)) return state;
+  if (!isPlainObject(state)) return null;
   const projected = projectKnownFields(state, TOP_LEVEL_FIELDS);
   if (Array.isArray(state.agentPills)) {
     projected.agentPills = state.agentPills
