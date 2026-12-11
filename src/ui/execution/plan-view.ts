@@ -38,6 +38,10 @@ export interface PlanViewOptions {
     target: { readonly path: string; readonly ownerId: string | null; readonly sourceOrder: number },
     location: "main" | "sidebar",
   ) => void;
+  readonly copyTaskLink?: (
+    target: { readonly path: string; readonly ownerId: string; readonly sourceOrder: number },
+    label: string,
+  ) => void;
   readonly shortestFirst?: boolean;
   readonly setShortestFirst?: (enabled: boolean) => void;
   readonly insertPrimaryPlan?: () => void | Promise<void>;
@@ -205,6 +209,21 @@ function appendTaskRow(
       actions.append(clock);
     }
     actions.append(progress);
+  }
+  if (item.source.blockId && options.copyTaskLink) {
+    const copy = executionIconButton({
+      document: parent.ownerDocument,
+      label: options.messages.t("execution", "action.copyTaskLink"),
+      icon: "copy",
+      renderIcon: options.renderIcon,
+      className: "spiral-day-execution__icon-button",
+      onActivate: () => options.copyTaskLink?.({
+        path: item.source.path,
+        ownerId: item.source.blockId!,
+        sourceOrder: item.source.sourceOrder,
+      }, item.label),
+    });
+    actions.append(copy);
   }
   row.append(body, actions);
   parent.append(row);
