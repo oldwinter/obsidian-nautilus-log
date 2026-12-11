@@ -425,3 +425,39 @@ for (const locale of ["en", "zh-CN"]) {
     assert.ok(collectText(root).includes(locale === "en" ? "Shortest remaining first" : "剩余用时短的优先"));
   });
 }
+
+test("Plan rows expose a copy-link action for identified tasks", () => {
+  const document = new DocumentStub();
+  const root = document.createElement();
+  const copied: unknown[] = [];
+  const messages = createMessages({
+    locale: "en",
+    namespaces: { execution: defineLocaleNamespace("execution", enExecution, zhCNExecution) },
+  });
+  renderPlanView(root as unknown as HTMLElement, {
+    nowEpochMs: 0,
+    messages,
+    pending: new Set(),
+    renderIcon: () => {},
+    dispatch: () => assert.fail("Rendering must not dispatch an execution intent"),
+    navigateTask: () => assert.fail("Rendering must not navigate"),
+    copyTaskLink: (target, label) => copied.push({ target, label }),
+    execution: { writeBlocked: false } as PlanViewOptions["execution"],
+    snapshot: {
+      state: "confirmed",
+      projection: {
+        sourceFingerprint: "original",
+        items: [partialTask],
+        schedule: { fixedEvents: [], plannedSlots: [{ task: partialTask, startMinutes: 600, endMinutes: 645 }] },
+      },
+    } as unknown as NonNullable<PlanViewOptions["snapshot"]>,
+  });
+  const copy = document.elements.find((element) =>
+    element.attributes.get("aria-label") === enExecution["action.copyTaskLink"]);
+  assert.ok(copy);
+  copy.fire("click");
+  assert.deepEqual(copied, [{
+    target: { path: "Daily/today.md", ownerId: "task-1", sourceOrder: 0 },
+    label: "Write a draft",
+  }]);
+});
