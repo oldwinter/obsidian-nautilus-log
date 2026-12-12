@@ -768,6 +768,10 @@ try {
     await page.getByRole("button", { name: "Previous day", exact: true }).click();
     await page.waitForFunction(() => document.querySelector("input[type=date]")?.value === "2026-08-28");
     check("review.past-date-hides-mutations", await visibleMutationCount() === 0, await visibleMutationCount());
+    const openDailyNote = page.getByRole("button", { name: "Open Daily Note", exact: true });
+    await openDailyNote.click();
+    const openedNoteStats = await page.evaluate(() => window.reviewHarness.stats());
+    check("review.open-selected-daily-note", JSON.stringify(openedNoteStats.openedDailyNotes.at(-1)) === JSON.stringify({ year: 2026, month: 8, day: 28 }), openedNoteStats.openedDailyNotes);
     check("review.past-source-navigation-remains-enabled", await page.getByRole("button", { name: "Open source for Opaque target", exact: true }).isEnabled(), await page.getByRole("button", { name: "Open source for Opaque target", exact: true }).isEnabled());
     await capture(page, "past-read-only");
 
