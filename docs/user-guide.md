@@ -244,6 +244,9 @@ Review compares planned and recorded time for a chosen date.
 ![Review surface](user-guide/images/10-review-tab.png)
 
 - **Today** is writable. Past and future dates are read-only.
+- Use **Open Daily Note** beside the date controls to open the selected date's
+  configured Markdown note. This works for past and future dates too, and the
+  navigation does not write or change the Review filters.
 - **Search task titles** filters the list as you type, ignoring case and outer
   spaces. Matching words inside each visible title are highlighted. It combines
   with **Only completed overruns** without changing the day summary. Press
