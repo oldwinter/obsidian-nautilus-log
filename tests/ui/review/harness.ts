@@ -27,6 +27,7 @@ interface MutableStats {
   refreshes: number;
   dispatches: unknown[];
   navigations: unknown[];
+  openedDailyNotes: LogicalDate[];
   selectedDates: Array<LogicalDate | null>;
   planMutations: number;
 }
@@ -174,6 +175,7 @@ const stats: MutableStats = {
   refreshes: 0,
   dispatches: [],
   navigations: [],
+  openedDailyNotes: [],
   selectedDates: [],
   planMutations: 0,
 };
@@ -319,6 +321,9 @@ const port = createReviewEntryPort({
   },
   async navigateTask(value, location) {
     stats.navigations.push({ target: structuredClone(value), location });
+  },
+  async openDailyNote(date) {
+    stats.openedDailyNotes.push(Object.freeze({ ...date }));
   },
   async copyLink(value, label) {
     return { kind: "copied", link: `[[${value.path}#^${value.ownerId}|${label}]]` };

@@ -5,6 +5,7 @@ export type ReviewCatalog = Readonly<{
   "date.previous": string;
   "date.next": string;
   "date.today": string;
+  "date.openNote": string;
   "filter.overruns": string;
   "filter.clear": string;
   "search.label": string;
@@ -48,6 +49,7 @@ export const enReview: ReviewCatalog = Object.freeze({
   "date.previous": "Previous day",
   "date.next": "Next day",
   "date.today": "Today",
+  "date.openNote": "Open Daily Note",
   "filter.overruns": "Only completed overruns",
   "filter.clear": "Clear filters",
   "search.label": "Search task titles",

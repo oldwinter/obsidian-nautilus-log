@@ -554,6 +554,15 @@ export default class SpiralDayPlugin extends Plugin {
       }),
       notify: (message, timeoutMs) => new Notice(message, timeoutMs),
       today: () => this.#effectiveTodayDate(),
+      openDailyNote: async (date) => {
+        const pluginData = this.#pluginData;
+        if (!pluginData) return;
+        const resolved = resolveDailyNotePath(date, {
+          folder: pluginData.data.settings.dailyNoteFolder,
+          format: pluginData.data.settings.dailyNoteFormat,
+        });
+        await this.#requireNavigator().openPrimary(resolved.ok ? resolved.path : null);
+      },
       selectDate: async (date) => {
         this.#reviewDate = date ? Object.freeze({ ...date }) : undefined;
         await this.#refreshReview();

@@ -5,6 +5,7 @@ export const zhCNReview: ReviewCatalog = Object.freeze({
   "date.previous": "前一天",
   "date.next": "后一天",
   "date.today": "今天",
+  "date.openNote": "打开日记",
   "filter.overruns": "只看已完成的超时任务",
   "filter.clear": "清除筛选",
   "search.label": "搜索任务标题",

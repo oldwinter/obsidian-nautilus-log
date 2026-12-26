@@ -22,6 +22,7 @@ export interface ReviewEntryDependencies {
   readonly copyLink: (target: SourceTaskReference, label: string) => TaskLinkCopyResult | Promise<TaskLinkCopyResult>;
   readonly notify?: (message: string, timeoutMs: number) => void;
   readonly today: () => LogicalDate;
+  readonly openDailyNote?: (date: LogicalDate) => void | Promise<void>;
   readonly selectDate: (date: LogicalDate | null) => Promise<void>;
   readonly refresh: () => Promise<void>;
   readonly tick: () => void;
@@ -126,6 +127,9 @@ export function createReviewEntryPort(dependencies: ReviewEntryDependencies): Re
       };
       const view = new ReviewView(root, {
         today: dependencies.today,
+        ...(dependencies.openDailyNote
+          ? { openDailyNote: dependencies.openDailyNote }
+          : {}),
         setOnlyOverruns: (value) => { onlyOverruns = value; render(); },
         setSearchQuery: (value) => { searchQuery = value; render(); },
         selectDate: (date) => { void refresh(() => dependencies.selectDate(date)); },

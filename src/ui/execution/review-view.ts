@@ -7,6 +7,7 @@ import { ReviewRowView, reviewDuration, reviewVariance, type ReviewMessages, typ
 export interface ReviewViewActions {
   readonly today: () => LogicalDate;
   readonly selectDate: (date: LogicalDate | null) => void;
+  readonly openDailyNote?: (date: LogicalDate) => void | Promise<void>;
   readonly refresh: () => void;
   readonly setOnlyOverruns: (value: boolean) => void;
   readonly setSearchQuery: (value: string) => void;
@@ -24,6 +25,7 @@ export class ReviewView {
   readonly #previous: HTMLButtonElement;
   readonly #next: HTMLButtonElement;
   readonly #today: HTMLButtonElement;
+  readonly #openDailyNote?: HTMLButtonElement;
   readonly #refresh: HTMLButtonElement;
   readonly #onlyOverruns: HTMLInputElement;
   readonly #clearFilters: HTMLButtonElement;
@@ -59,6 +61,11 @@ export class ReviewView {
     this.#previous = button(() => this.#moveDate(-1));
     this.#next = button(() => this.#moveDate(1));
     this.#today = button(() => this.#selectDate(null));
+    if (actions.openDailyNote) {
+      this.#openDailyNote = button(() => {
+        void Promise.resolve(actions.openDailyNote?.(this.#selectedDate)).catch(() => undefined);
+      });
+    }
     this.#refresh = button(actions.refresh);
     this.#date = document.createElement("input");
     this.#date.type = "date";
@@ -68,7 +75,14 @@ export class ReviewView {
       if (!value || !Number.isFinite(value.getTime())) return;
       this.#selectDate({ year: value.getUTCFullYear(), month: value.getUTCMonth() + 1, day: value.getUTCDate() });
     });
-    toolbar.append(this.#previous, this.#date, this.#next, this.#today, this.#refresh);
+    toolbar.append(
+      this.#previous,
+      this.#date,
+      this.#next,
+      this.#today,
+      ...(this.#openDailyNote ? [this.#openDailyNote] : []),
+      this.#refresh,
+    );
     const search = document.createElement("label");
     search.className = "spiral-day-review__search";
     this.#searchLabel = document.createElement("span");
@@ -135,6 +149,10 @@ export class ReviewView {
     this.#next.setAttribute("aria-label", messages.t("review", "date.next"));
     this.#date.setAttribute("aria-label", messages.t("review", "date.label"));
     this.#today.textContent = messages.t("review", "date.today");
+    if (this.#openDailyNote) {
+      this.#openDailyNote.textContent = messages.t("review", "date.openNote");
+      this.#openDailyNote.setAttribute("aria-label", messages.t("review", "date.openNote"));
+    }
     this.#refresh.textContent = messages.t("review", "action.refresh");
     this.#filterLabel.textContent = messages.t("review", "filter.overruns");
     this.#clearFilters.textContent = messages.t("review", "filter.clear");
