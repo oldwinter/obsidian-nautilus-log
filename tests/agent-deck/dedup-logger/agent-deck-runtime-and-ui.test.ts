@@ -189,6 +189,9 @@ test("AgentDeckRuntime scans lazily, deduplicates, emits live InnerTrackSpans, s
   // Full-text search matches prompt/title/project
   assert.equal(runtime.searchSessions("sqlite", 7).length, 1);
   assert.equal(runtime.searchSessions("spiral", 7).length, 2);
+  // Session identity search also finds deduplicated source aliases.
+  assert.equal(runtime.searchSessions("x1", 7).length, 1);
+  assert.equal(runtime.searchSessions("t3-c1", 7).length, 1);
 
   // Mount Agent Deck Sidebar UI on fake DOM and exercise all interactive surfaces
   const doc = new FakeDocument();

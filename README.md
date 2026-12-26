@@ -135,6 +135,8 @@ while preserving all v1 Planner and Execution contracts:
   19+ desktop/CLI agents (Claude Code, Codex, Cursor, Gemini CLI, OpenCode,
   Antigravity, Orca, Trae, and custom ACP providers) with zero network requests,
   deduplicated interval-union duration, and atomic `BlockWriteQueue` logging.
+  Agent Deck search matches session titles, providers, projects, models, prompts,
+  and native or merged source session IDs.
 - **In-Editor Dispatch, Fractal Kanban & 4-View Records:** inline status/priority
   badges, draggable `➤` dispatch handles, right-click delegation menu, prompt
   draft materialization with hard `#private` exclusion and secret redaction,

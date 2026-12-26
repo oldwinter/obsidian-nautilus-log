@@ -114,6 +114,8 @@ function parseDateKeyWindow(
 
 function sessionMatchesQuery(session: DeduplicatedSession, lowerQuery: string): boolean {
   if (!lowerQuery) return true;
+  if (session.sessionId.toLowerCase().includes(lowerQuery)) return true;
+  if (session.mergedSourceSessionIds.some((id) => id.toLowerCase().includes(lowerQuery))) return true;
   if (session.title.toLowerCase().includes(lowerQuery)) return true;
   if (session.provider.toLowerCase().includes(lowerQuery)) return true;
   if (session.projectName?.toLowerCase().includes(lowerQuery)) return true;
