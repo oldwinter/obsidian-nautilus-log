@@ -218,6 +218,8 @@ Plan.
   sidebar. A freshly inserted sample has no block ID yet; Clock In assigns
   one, or use **Locate Primary Plan** to open today's Daily Note. If the ID
   is missing or duplicated, the notice names Locate Primary and that repair.
+- Use the copy icon on an identified row to copy its Obsidian task link without
+  leaving the Plan tab. Rows without a safe block ID do not show this action.
 - **Clock in** starts the only Active Task.
 - **Complete** advances progress by 10 percentage points and completes the
   task at 100%.

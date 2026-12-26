@@ -392,6 +392,18 @@ export function mountExecutionPanel(
       renderIcon: options.renderIcon,
       dispatch,
       navigateTask: (target, location) => void Promise.resolve(port.navigateTask(target, location)).catch(options.onError),
+      ...(port.copyTaskLink ? {
+        copyTaskLink: (target: { readonly path: string; readonly ownerId: string; readonly sourceOrder: number }, label: string) => {
+          void port.copyTaskLink!(target, label).then((result) => {
+            showFeedback({
+              message: options.messages.t("execution", result.kind === "copied"
+                ? "notice.taskLinkCopied"
+                : "error.copyTaskLink"),
+              level: result.kind === "copied" ? "info" : "warning",
+            });
+          }).catch(options.onError);
+        },
+      } : {}),
       ...(port.insertPrimaryPlan
         ? { insertPrimaryPlan: () => void Promise.resolve(port.insertPrimaryPlan?.()).catch(options.onError) }
         : {}),
