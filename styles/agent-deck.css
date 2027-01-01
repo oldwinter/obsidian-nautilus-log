@@ -314,6 +314,11 @@ button.spiral-day-deck__mini-btn.spiral-day-deck__mini-btn--primary {
   background: var(--background-modifier-hover, rgba(127, 127, 127, 0.12));
 }
 
+.spiral-day-deck__session-row:focus-visible {
+  outline: 2px solid var(--interactive-accent, #2563eb);
+  outline-offset: 1px;
+}
+
 .spiral-day-deck__session-row[data-highlighted="true"] {
   background: var(--background-modifier-hover, rgba(127, 127, 127, 0.16));
   outline: 1.5px solid var(--interactive-accent, #2563eb);

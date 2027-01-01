@@ -451,6 +451,12 @@ export function mountAgentDeckSurface(
     row.dataset.provider = session.provider;
     row.dataset.status = session.status;
     row.dataset.depth = String(depth);
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
+    row.setAttribute(
+      "aria-label",
+      `${session.title} · ${statusLabel(messages, text, session.status)}`,
+    );
     if (isLive) {
       row.classList.add("spiral-day-deck__session-row--live");
       row.dataset.live = "true";
@@ -540,6 +546,13 @@ export function mountAgentDeckSurface(
         }),
       );
       dt?.setData("text/plain", session.title);
+    });
+    bind(row, "keydown", (event) => {
+      const keyEvent = event as KeyboardEvent;
+      if (keyEvent.target && keyEvent.target !== row) return;
+      if (keyEvent.key !== "Enter" && keyEvent.key !== " ") return;
+      keyEvent.preventDefault();
+      void options.onSelectSession?.(session);
     });
     bind(row, "click", () => void options.onSelectSession?.(session));
     return row;

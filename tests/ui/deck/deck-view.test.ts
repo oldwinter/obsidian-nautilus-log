@@ -236,6 +236,34 @@ test("filter pills narrow the session list and focusSession clears conflicting f
   settingsStore.dispose();
 });
 
+test("session rows are keyboard-accessible buttons and open on Enter or Space", async () => {
+  const { runtime, settingsStore } = makeRuntime();
+  await runtime.scanNow();
+  const doc = new FakeDocument();
+  const root = doc.createElement("div");
+  const selected: string[] = [];
+  const surface = mountAgentDeckSurface(root as unknown as HTMLElement, {
+    runtime,
+    getSettings: () => settingsStore.settings,
+    locale: "en",
+    onSelectSession: (session) => { selected.push(session.sessionId); },
+  });
+
+  const row = root.findAll((node) =>
+    node.className.includes("spiral-day-deck__session-row") && node.dataset.sessionId === "c1")[0]!;
+  assert.equal(row.getAttribute("role"), "button");
+  assert.equal(row.tabIndex, 0);
+  assert.match(row.getAttribute("aria-label") ?? "", /Build Agent Deck · /);
+
+  row.dispatch("keydown", { key: "Enter", target: row, preventDefault: () => undefined });
+  row.dispatch("keydown", { key: " ", target: row, preventDefault: () => undefined });
+  assert.deepEqual(selected, ["c1", "c1"]);
+
+  surface.destroy();
+  runtime.dispose();
+  settingsStore.dispose();
+});
+
 test("Wave 7 R2-P2-3: a standalone Agent Deck shows the Human lane after a V2 journal refresh", async () => {
   const home = "/Users/dev";
   const host = new MemoryHostPort({ homedir: home, defaultMtimeMs: at(10, 58) });
