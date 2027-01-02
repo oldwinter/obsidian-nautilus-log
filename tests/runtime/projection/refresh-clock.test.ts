@@ -261,3 +261,42 @@ test("UP-INS-05/OBS-LIFE-001 cancel is idempotent and leak-free across 100 burst
   assert.equal(calls, 1);
   assert.equal(clock.pendingTimerCount(), 0);
 });
+
+test("positive-offset DST fall-back folds resolve as ambiguous and trailing vault event never delays queued immediate refresh", async () => {
+  const berlin = createZonedLocalTimeResolver("Europe/Berlin");
+  assert.deepEqual(
+    berlin.resolve({ year: 2026, month: 10, day: 25, hour: 2, minute: 30 }),
+    { kind: "ambiguous" },
+    "Europe/Berlin 2026-10-25 02:30 occurs twice at fall-back",
+  );
+  const sydney = createZonedLocalTimeResolver("Australia/Sydney");
+  assert.deepEqual(
+    sydney.resolve({ year: 2026, month: 4, day: 5, hour: 2, minute: 30 }),
+    { kind: "ambiguous" },
+    "Australia/Sydney 2026-04-05 02:30 occurs twice at fall-back",
+  );
+
+  // Queued immediate refresh while a refresh is running must NOT be delayed 250ms by a trailing vault event
+  const clock = new ManualSystemClock(1_000, "UTC");
+  let releaseFirst: (() => void) | undefined;
+  let calls = 0;
+  let firstPromise: Promise<void> | undefined;
+  const refresh = new RefreshCoordinator(clock, () => {
+    calls += 1;
+    if (calls === 1) {
+      firstPromise = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      return firstPromise;
+    }
+  });
+  refresh.schedule("immediate");
+  assert.equal(calls, 1);
+  refresh.schedule("immediate");
+  refresh.schedule("vault");
+  releaseFirst?.();
+  await firstPromise;
+  await Promise.resolve();
+  clock.advanceBy(0);
+  assert.equal(calls, 2, "queued immediate refresh must execute at 0ms delay despite trailing vault event");
+});

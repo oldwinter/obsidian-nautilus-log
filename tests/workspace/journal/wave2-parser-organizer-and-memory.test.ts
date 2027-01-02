@@ -26,9 +26,12 @@ import {
   normalizeFuzzyPriorityInMarkdown,
 } from "../../../src/workspace/journal-writer.ts";
 import {
+  applyMemoryReviewDecision,
   DEFAULT_MEMORY_BASE_FILENAME,
   ensureMemoryBaseFile,
   mergeMemoryNoteMarkdown,
+  parseMemoryNoteMarkdown,
+  renderMemoryNoteMarkdown,
   saveMemoryNote,
 } from "../../../src/workspace/memory-store.ts";
 
@@ -277,4 +280,74 @@ test("Group 7 P2-1: ensureMemoryBaseFile is create-if-missing and saveMemoryNote
   });
   assert.match(merged, /^state: 拒绝\r?$/m);
   assert.match(merged, /custom_owner: team-alpha/);
+});
+
+test("memory-store round-trips without heading duplication, preserves custom body on review, and grammar-v2/archive edge cases stay safe", async () => {
+  // 1. parseMemoryNoteMarkdown strips leading blank line + `# Title` cleanly on round-trip
+  const entry = {
+    slug: "cache-rule",
+    path: "记忆/cache-rule.md",
+    title: "Cache rule",
+    type: "偏好" as const,
+    state: "待审阅" as const,
+    date: "2026-12-01",
+    body: "Prefer local cache.",
+    fingerprint: "fp-rt-1",
+  };
+  const rendered = renderMemoryNoteMarkdown(entry);
+  const parsed = parseMemoryNoteMarkdown(entry.path, rendered);
+  assert.equal(parsed?.body, "Prefer local cache.");
+  assert.equal(renderMemoryNoteMarkdown(parsed!), rendered);
+
+  // Appended custom body notes survive review state transitions when body matches parsed body
+  const withUserNotes = `${rendered}\n## User extra notes\nKeep this section!\n`;
+  const mergedWithNotes = mergeMemoryNoteMarkdown(withUserNotes, {
+    ...entry,
+    state: "有效",
+    body: parseMemoryNoteMarkdown(entry.path, withUserNotes)!.body,
+  });
+  assert.match(mergedWithNotes, /^state: 有效$/m);
+  assert.ok(mergedWithNotes.includes("Keep this section!"), "custom user body must be preserved");
+
+  // Failed saveMemoryNote (read-only port without create) must NOT write a dangling Daily Note backlink
+  const readOnlyPort = {
+    async read(p: string) {
+      return p === "2026-12-01.md" ? "- DONE Ship cache ^src-1\n" : undefined;
+    },
+    async write() {
+      return { ok: false as const, code: "write-failed" as const };
+    },
+  };
+  let backlinkWrites = 0;
+  const spyPort = {
+    ...readOnlyPort,
+    async write() {
+      backlinkWrites += 1;
+      return { ok: true as const, hash: "h" };
+    },
+  };
+  const reviewRes = await applyMemoryReviewDecision(
+    new BlockWriteQueue(),
+    spyPort,
+    { ...entry, sourceLink: "[[2026-12-01#^src-1]]" },
+    "有效",
+  );
+  assert.equal(reviewRes.noteSaved, false);
+  assert.equal(backlinkWrites, 0, "failed memory save must not write a dangling backlink");
+
+  // 2. Grammar v2 Chinese half progress markers & email boundary safety
+  assert.equal(parseV2ListLine("- TODO 完成了一半")?.inlineProgress?.percent, 50);
+  assert.equal(parseV2ListLine("- TODO 半数已完成")?.inlineProgress?.percent, 50);
+  assert.equal(
+    parseV2ListLine("- TODO Email foo@claude.com and ask @claude to fix it")?.title,
+    "Email foo@claude.com and ask to fix it",
+  );
+
+  // 3. Archive dedup ignores fenced ^blockId and non-space caret^blockId, and prose "2M rows" does not hijack token totals
+  const daily = "- DONE Migrate 2M rows @claude ^dup1\n  - ⏱ 09:00–10:00 · 共 1h · 50k tok\n";
+  const fencedArchive = "# Archive\n\n~~~md\n- DONE Example ^dup1\n~~~\n- DONE Something with caret^dup1\n";
+  const arch = archiveCompletedAiTasks(daily, "2026-12-01", fencedArchive);
+  assert.equal(arch.archivedCount, 1, "fenced or joined ^dup1 must NOT suppress archiving");
+  assert.equal(arch.totalTokens, 50_000, "prose '2M rows' must not override timing 50k tok");
+  assert.ok(arch.nextArchiveMarkdown.includes("- DONE Migrate 2M rows @claude ^dup1"));
 });

@@ -104,7 +104,7 @@ export function pausePomodoro(
   state: PomodoroReservationState,
   nowEpochMs: number,
 ): PomodoroReservationState {
-  if (!state.active || state.paused) return state;
+  if (!state.active || state.paused || !Number.isFinite(nowEpochMs)) return state;
   return Object.freeze({
     ...state,
     paused: true,
@@ -117,7 +117,7 @@ export function resumePomodoro(
   state: PomodoroReservationState,
   nowEpochMs: number,
 ): PomodoroReservationState {
-  if (!state.active || !state.paused) return state;
+  if (!state.active || !state.paused || !Number.isFinite(nowEpochMs)) return state;
   const pausedDelta = state.pausedAtEpochMs != null
     ? Math.max(0, nowEpochMs - state.pausedAtEpochMs)
     : 0;

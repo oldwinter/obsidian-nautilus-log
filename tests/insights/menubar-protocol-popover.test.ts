@@ -743,3 +743,67 @@ test("Wave 5 R-P2-14: companion CLI bounds state reads, rejects symlinks, and pr
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MenubarBridge serializes concurrent flushNow calls (latest generation wins) and suppresses post-dispose disk writes", async () => {
+  const host = new MemoryHostPort();
+  const s1 = makeSnapshot([
+    makeSession({ sessionId: "race-1", status: "running", boundNotePath: "2026-12-01.md", boundBlockId: "b1" }),
+  ]);
+  const s2 = makeSnapshot([
+    makeSession({ sessionId: "race-2", status: "waiting-reply", boundNotePath: "2026-12-01.md", boundBlockId: "b2" }),
+  ]);
+  const runtime = { snapshot: s1 } as unknown as AgentDeckRuntime;
+
+  let releaseFirstLine: ((line: number) => void) | undefined;
+  let resolveCalls = 0;
+  let vaultLabel = "V1";
+  const bridge = new MenubarBridge({
+    host,
+    runtime,
+    getVaultName: () => vaultLabel,
+    isEnabled: () => true,
+    debounceMs: 0,
+    now: () => TEST_NOW,
+    resolveLineNumber: async (_p, blockId) => {
+      resolveCalls += 1;
+      if (blockId === "b1") {
+        return new Promise<number>((resolve) => {
+          releaseFirstLine = resolve;
+        });
+      }
+      return 12;
+    },
+  });
+
+  // Start flush #1 (slow), then flush #2 (fast) before flush #1 finishes line lookup
+  const p1 = bridge.flushNow(s1);
+  vaultLabel = "V2";
+  const p2 = bridge.flushNow(s2);
+  assert.equal(await p2, true);
+  releaseFirstLine?.(5);
+  assert.equal(await p1, false, "superseded flush #1 must NOT overwrite newer V2 snapshot");
+  assert.equal(resolveCalls, 2);
+  const finalState = JSON.parse((await host.readText(bridge.statePath))!) as { vaultName: string };
+  assert.equal(finalState.vaultName, "V2");
+
+  // Dispose during pending resolveLineNumber must perform zero disk writes
+  const host2 = new MemoryHostPort();
+  let releaseDisposed: ((line: number) => void) | undefined;
+  const bridge2 = new MenubarBridge({
+    host: host2,
+    runtime,
+    getVaultName: () => "DisposedVault",
+    isEnabled: () => true,
+    debounceMs: 0,
+    now: () => TEST_NOW,
+    resolveLineNumber: async () => new Promise<number>((resolve) => {
+      releaseDisposed = resolve;
+    }),
+  });
+  const pending = bridge2.flushNow(s1);
+  bridge2.dispose();
+  releaseDisposed?.(3);
+  assert.equal(await pending, false);
+  assert.equal(await host2.readText(bridge2.statePath), undefined);
+  bridge.dispose();
+});

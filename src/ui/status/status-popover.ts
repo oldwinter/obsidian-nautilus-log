@@ -213,9 +213,13 @@ export function mountStatusBarPopover(options: StatusPopoverOptions): StatusBarP
         const onUp = (): void => {
           win.removeEventListener("mousemove", onMove);
           win.removeEventListener("mouseup", onUp);
+          win.removeEventListener("blur", onUp);
+          const idx = popoverCleanups.indexOf(onUp);
+          if (idx >= 0) popoverCleanups.splice(idx, 1);
         };
         win.addEventListener("mousemove", onMove);
         win.addEventListener("mouseup", onUp);
+        win.addEventListener("blur", onUp);
         popoverCleanups.push(onUp);
       });
     }

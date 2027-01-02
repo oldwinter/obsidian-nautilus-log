@@ -205,6 +205,16 @@ export class SquadOrchestrator {
     const nowMs = this.#deps.now ? this.#deps.now() : Date.now();
     this.#seq += 1;
     const runId = `sq-${nowMs.toString(36)}-${this.#seq}`;
+    if (this.#disposed) {
+      return Object.freeze({
+        runId,
+        completedWaves: 0,
+        outcomes: Object.freeze([]),
+        stewardSynthesized: false,
+        followUpRoundsExecuted: 0,
+        failedCount: 0,
+      });
+    }
     const blockIds = new Map(
       await writeSquadSubtasksToNote(
         this.#deps.queue,

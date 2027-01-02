@@ -379,9 +379,13 @@ export function buildAgentResumeInvocation(
   customAcp?: CustomAcpProviderEntry,
   commandOverride?: string,
 ): DispatchInvocationSpec {
+  const safeSessionId = sessionId.trim();
+  if (!safeSessionId || safeSessionId.startsWith("-") || /[\r\n\0]/.test(safeSessionId)) {
+    throw new Error(`Unsafe or empty resume session ID: ${JSON.stringify(sessionId)}`);
+  }
   const positionalAnswer = neutralizeLeadingDashOption(answerText);
   if (provider.startsWith("acp:") && customAcp?.command) {
-    const args = [...(customAcp.args ?? []), "--resume", sessionId, "--prompt", positionalAnswer];
+    const args = [...(customAcp.args ?? []), "--resume", safeSessionId, "--prompt", positionalAnswer];
     if (customAcp.sshHost) {
       const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, args);
       return Object.freeze({
@@ -476,6 +480,22 @@ export function buildAgentResumeOnlyInvocation(
   customAcp?: CustomAcpProviderEntry,
   commandOverride?: string,
 ): DispatchInvocationSpec {
+  if (provider.startsWith("acp:") && customAcp?.command) {
+    const args = [...(customAcp.args ?? []), "--resume", sessionId];
+    if (customAcp.sshHost) {
+      const sshInv = buildSshInvocation(customAcp.sshHost, customAcp.command, args);
+      return Object.freeze({
+        command: sshInv.command,
+        args: sshInv.args,
+        ...(cwd ? { cwd } : {}),
+      });
+    }
+    return Object.freeze({
+      command: customAcp.command,
+      args: Object.freeze(args),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
   const withPrompt = buildAgentResumeInvocation(
     provider,
     sessionId,

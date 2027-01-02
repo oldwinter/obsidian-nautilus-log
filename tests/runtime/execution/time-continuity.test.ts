@@ -196,3 +196,76 @@ test("TC-UP-PER-02-005 per-second POMO ticks do not query authoritative sources"
   assert.equal(refreshes, 1);
   ticker.stop();
 });
+
+test("negative divergence, exact 5000ms threshold, monotonic-backwards, reanchor after resolve, and re-entrant ticker restart", () => {
+  // 1. Negative divergence (wall advances slower than monotonic) & exact ±5000ms threshold
+  const clock = new ManualSystemClock(10_000, "UTC", 1_000);
+  const continuity = new TimeContinuity(clock, 5_000);
+  assert.equal(continuity.observe().kind, "trusted");
+
+  // Exact +5000ms and -5000ms stay trusted
+  clock.advanceMonotonicBy(10_000);
+  clock.setWallTime(25_000); // measured = 20_000, divergence = +5_000
+  assert.equal(continuity.observe().kind, "trusted");
+  clock.advanceMonotonicBy(10_000);
+  clock.setWallTime(30_000); // measured = 35_000, divergence = -5_000
+  assert.equal(continuity.observe().kind, "trusted");
+
+  // -9000ms divergence (wall >= lastTrusted.wall, but 9s behind monotonic) triggers review
+  clock.advanceMonotonicBy(10_000);
+  clock.setWallTime(31_000); // measured = 40_000, divergence = -9_000
+  const negReview = continuity.observe();
+  assert.equal(negReview.kind, "time-review-required");
+  if (negReview.kind === "time-review-required") {
+    assert.equal(negReview.reason, "wall-monotonic-divergence");
+    assert.equal(negReview.divergenceMs, -9_000);
+  }
+
+  // 2. Resolving keep-measured or stop-at-trusted reanchors to observed clock so next observe stays trusted
+  for (const choice of ["keep-measured", "stop-at-trusted"] as const) {
+    const c = new ManualSystemClock(10_000, "UTC", 1_000);
+    const tc = new TimeContinuity(c, 5_000);
+    tc.observe();
+    c.advanceMonotonicBy(1_000);
+    c.setWallTime(30_000);
+    tc.observe();
+    tc.resolve(choice);
+    c.advanceBy(100);
+    assert.equal(tc.observe().kind, "trusted", `${choice} must reanchor to observed clock`);
+  }
+
+  // 3. Monotonic rollback marks measuredElapsedAvailable false
+  const backClock = new ManualSystemClock(10_000, "UTC", 5_000);
+  const backCont = new TimeContinuity(backClock);
+  backCont.observe();
+  const monoBack = backCont.observe({ wallEpochMs: 11_000, monotonicMs: 4_000, timeZone: "UTC" });
+  assert.equal(monoBack.kind, "time-review-required");
+  if (monoBack.kind === "time-review-required") {
+    assert.equal(monoBack.reason, "monotonic-backwards");
+    assert.equal(monoBack.measuredElapsedAvailable, false);
+  }
+  assert.equal(backCont.canResolve("keep-measured"), false);
+
+  // 4. Re-entrant stop()+start() inside onTick must not leak a duplicate timer
+  const reClock = new ManualSystemClock(0, "UTC");
+  let reTicks = 0;
+  let restarted = false;
+  let reTicker: ExecutionTicker;
+  reTicker = new ExecutionTicker(reClock, {
+    onTick: () => {
+      reTicks += 1;
+      if (!restarted) {
+        restarted = true;
+        reTicker.stop();
+        reTicker.start();
+      }
+    },
+    onRefresh: () => undefined,
+  });
+  reTicker.start();
+  reClock.advanceBy(3_000);
+  assert.equal(reTicks, 3, "re-entrant stop/start must keep exactly one 1s timer");
+  assert.equal(reClock.pendingTimerCount(), 1);
+  reTicker.stop();
+  assert.equal(reClock.pendingTimerCount(), 0);
+});

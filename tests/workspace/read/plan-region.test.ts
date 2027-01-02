@@ -233,3 +233,36 @@ test("GRI-14 terminal block ID grammar is exact", async () => {
     undefined,
   ]);
 });
+
+test("fence length matching, line-0 BOM fence, list-indented closing fence, code-span backslash, and bounded == highlight", async () => {
+  // 4-backtick outer fence containing an inner 3-backtick line must stay fenced
+  const fourTick = `\`\`\`\`md\n\`\`\`\n${OPEN}\n- [ ] Fake 15m\n${CLOSE}\n\`\`\`\``;
+  assert.equal(scanPrimaryPlanRegion(fourTick).region, undefined);
+
+  // Line-0 BOM before an opening code fence must still fence the region
+  const bomFence = `\uFEFF\`\`\`md\n${OPEN}\n- [ ] Fake 15m\n${CLOSE}\n\`\`\``;
+  assert.equal(scanPrimaryPlanRegion(bomFence).region, undefined);
+
+  // List-indented 4-space closing fence must close so the real Plan Region below is found
+  const listIndented = `  - \`\`\`md\n    example\n    \`\`\`\n${OPEN}\n- [ ] Real task 30m\n${CLOSE}`;
+  assert.ok(scanPrimaryPlanRegion(listIndented).region, "list-indented closing fence must close cleanly");
+
+  // Backslash inside inline code span is literal (CommonMark §6.1) and never escapes closing backtick
+  const codeBackslash = `${OPEN}\n- [ ] Fix \`C:\\\` then check \`90m\` 30m\n${CLOSE}`;
+  const codeRes = await resolve(codeBackslash);
+  const semanticText = codeRes.candidates[0]!.segments
+    .filter((s) => s.kind === "semantic")
+    .map((s) => s.text)
+    .join("");
+  assert.equal(semanticText.includes("90m"), false, "90m inside second code span must stay display-only");
+  assert.equal(semanticText.includes("30m"), true);
+
+  // Unclosed == inside a Markdown link label must not scan past link label end and leak hidden URL text
+  const highlightLeak = `${OPEN}\n- [ ] [a ==b](https://example.test/90m) c== 30m\n${CLOSE}`;
+  const hlRes = await resolve(highlightLeak);
+  const hlSemantic = hlRes.candidates[0]!.segments
+    .filter((s) => s.kind === "semantic")
+    .map((s) => s.text)
+    .join("");
+  assert.equal(hlSemantic.includes("90m"), false, "link destination must not leak into semantic segments");
+});

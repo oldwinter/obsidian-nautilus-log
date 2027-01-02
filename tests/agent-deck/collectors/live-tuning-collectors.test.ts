@@ -395,10 +395,24 @@ test("DeepSeek Harness .zstd v4 sessions and Orca providerHandleChain.handle.nat
   assert.equal(dedup.sessions[0]?.hostedBy, "orca");
 
   // Also verify AgentDeckRuntime innerTrackSpans token sum matches todayMetrics.totalTokens
+  // Use UTC day boundaries so UTC fixture timestamps remain deterministic regardless of runner TZ.
+  const utcDayStart = (ms: number): number => {
+    const d = new Date(ms);
+    const sameDay = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 4, 0, 0, 0);
+    return sameDay <= ms ? sameDay : Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - 1, 4, 0, 0, 0);
+  };
+  const utcDateKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+  const utcMinutesOfDay = (ms: number): number => {
+    const d = new Date(ms);
+    return d.getUTCHours() * 60 + d.getUTCMinutes();
+  };
   const rt = new AgentDeckRuntime({
     host,
     getSettings: () => DEFAULT_V2_SETTINGS,
     now: () => now,
+    dayStartEpochMs: utcDayStart,
+    formatDateKey: utcDateKey,
+    minutesOfDay: utcMinutesOfDay,
   });
   const snap = await rt.scanNow();
   const innerSum = snap.innerTrackSpans.reduce((acc, sp) => acc + (sp.tokens ?? 0), 0);
@@ -455,10 +469,23 @@ test("P1-3, P1-4, P2-1 & P2-6: idle days stay empty, capped multi-day sessions a
     ].join("\n"),
     Date.parse("2026-12-01T10:15:00Z"),
   );
+  const utcDayStart = (ms: number): number => {
+    const d = new Date(ms);
+    const sameDay = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 4, 0, 0, 0);
+    return sameDay <= ms ? sameDay : Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - 1, 4, 0, 0, 0);
+  };
+  const utcDateKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+  const utcMinutesOfDay = (ms: number): number => {
+    const d = new Date(ms);
+    return d.getUTCHours() * 60 + d.getUTCMinutes();
+  };
   const rt = new AgentDeckRuntime({
     host,
     getSettings: () => DEFAULT_V2_SETTINGS,
     now: () => now,
+    dayStartEpochMs: utcDayStart,
+    formatDateKey: utcDateKey,
+    minutesOfDay: utcMinutesOfDay,
   });
   await rt.scanNow();
   assert.deepEqual(

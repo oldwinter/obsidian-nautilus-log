@@ -1022,6 +1022,15 @@ function openStatusMenu(
   return handle;
 }
 
+/**
+ * Closes any currently open floating inline status picker and removes its document listeners.
+ * Called on plugin unload so no floating DOM or capture listeners survive teardown.
+ */
+export function closeActiveStatusMenu(): void {
+  activeStatusMenu?.close();
+  activeStatusMenu = undefined;
+}
+
 class StatusBadgeWidget extends WidgetType {
   readonly #path: string;
   readonly #lineNumber: number;
@@ -2030,7 +2039,11 @@ export function createInlineWidgetsExtension(deps: InlineWidgetsExtensionDepende
                 } catch {
                   queueMicrotask(() => {
                     if (!this.#destroyed) {
-                      view.dispatch({ effects: refreshInlineWidgetsEffect.of(undefined) });
+                      try {
+                        view.dispatch({ effects: refreshInlineWidgetsEffect.of(undefined) });
+                      } catch {
+                        // Editor view was detached or destroyed before the queued refresh ran.
+                      }
                     }
                   });
                 }

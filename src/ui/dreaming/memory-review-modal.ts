@@ -55,6 +55,7 @@ export function mountMemoryReviewModalContent(
 
   let index = 0;
   let busy = false;
+  let destroyed = false;
   container.classList.add("spiral-day-memory-review");
 
   const helperKeyFor = (
@@ -135,12 +136,13 @@ export function mountMemoryReviewModalContent(
     actions.className = "spiral-day-memory-review__actions";
 
     const commitDecision = (chosen: Exclude<MemoryState, "待审阅">): void => {
-      if (busy) return;
+      if (busy || destroyed) return;
       busy = true;
       void Promise.resolve(options.onDecision(item, chosen))
         .then(() => {
-          index += 1;
           busy = false;
+          if (destroyed) return;
+          index += 1;
           if (index >= options.items.length) options.onComplete?.();
           render();
         })
@@ -182,6 +184,7 @@ export function mountMemoryReviewModalContent(
     skipBtn.dataset.memoryAction = "skip";
     skipBtn.textContent = messages.t("insights", "dreaming.skip");
     skipBtn.addEventListener("click", () => {
+      if (busy || destroyed) return;
       index += 1;
       if (index >= options.items.length) options.onComplete?.();
       render();
@@ -194,6 +197,7 @@ export function mountMemoryReviewModalContent(
 
   return Object.freeze({
     destroy() {
+      destroyed = true;
       container.replaceChildren();
       container.classList.remove("spiral-day-memory-review");
     },

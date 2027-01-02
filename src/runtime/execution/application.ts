@@ -329,6 +329,7 @@ export class ExecutionApplication {
   #started = false;
   #stopped = false;
   #generation = 0;
+  #publishSequence = 0;
   #refreshGeneration = 0;
   #refreshAgain = false;
   #refreshPromise: Promise<ExecutionApplicationSnapshot> | undefined;
@@ -418,6 +419,7 @@ export class ExecutionApplication {
     this.#started = true;
     try {
       const runtime = await this.#coordinator.start();
+      if (this.#stopped) return this.#snapshot;
       this.#subscribeToSourceChanges();
       if (runtime.clocks.kind === "degraded"
         && runtime.clocks.code === "clock-index-unavailable"
@@ -522,7 +524,7 @@ export class ExecutionApplication {
       this.#dispatchDepth -= 1;
       if (this.#dispatchDepth === 0 && this.#sourceRefreshPending && !this.#stopped) {
         this.#sourceRefreshPending = false;
-        void this.refresh();
+        void this.refresh().catch(() => undefined);
       }
     }
   }
@@ -595,6 +597,7 @@ export class ExecutionApplication {
   }
 
   async #settle(outcomePromise: Promise<ExecutionCommandOutcome>): Promise<ExecutionCommandOutcome> {
+    this.#refreshGeneration += 1;
     const outcome = await outcomePromise;
     await this.#publishConfirmed(outcome.snapshot);
     return outcome;
@@ -603,7 +606,19 @@ export class ExecutionApplication {
   async #runRefresh(generation: number): Promise<ExecutionApplicationSnapshot> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       this.#refreshAgain = false;
-      const clocks = await this.#clockReader.scan();
+      let clocks: ExecutionClockIndexState;
+      try {
+        clocks = await this.#clockReader.scan();
+      } catch {
+        clocks = Object.freeze({
+          kind: "degraded",
+          generation: this.#snapshot.runtime.clocks.generation + 1,
+          code: "clock-index-unavailable",
+          count: 0,
+          reason: "source-read-failed",
+          clocks: Object.freeze([]),
+        });
+      }
       if (generation !== this.#refreshGeneration || this.#stopped) return this.#snapshot;
       if (this.#refreshAgain) continue;
       const runtime = refreshedRuntime(this.#coordinator.snapshot, clocks);
@@ -623,8 +638,8 @@ export class ExecutionApplication {
         this.#sourceRefreshPending = true;
         return;
       }
-      this.#publish(this.#makeSnapshot(this.#coordinator.snapshot, "stale", "source-changed"));
-      void this.refresh();
+      this.#publish(this.#makeSnapshot(this.#snapshot.runtime, "stale", "source-changed"));
+      void this.refresh().catch(() => undefined);
     });
   }
 
@@ -831,7 +846,7 @@ export class ExecutionApplication {
   }
 
   #clockInAction(reference: ExecutionTargetReference): "clock-in" | "switch-task" {
-    const clocks = this.#coordinator.snapshot.clocks;
+    const clocks = this.#snapshot.runtime.clocks;
     if (clocks.kind !== "active") return "clock-in";
     return reference.ownerId !== null && reference.ownerId === clocks.ownerId
       ? "clock-in"
@@ -1098,6 +1113,7 @@ export class ExecutionApplication {
   }
 
   #publishRuntime(runtime: ExecutionRuntimeSnapshot): void {
+    this.#publishSequence += 1;
     const prior = this.#snapshot.focused;
     const focused = runtime.clocks.kind === "active" && prior?.ownerId === runtime.clocks.ownerId
       ? prior
@@ -1106,6 +1122,7 @@ export class ExecutionApplication {
   }
 
   async #publishConfirmed(runtime: ExecutionRuntimeSnapshot, refreshGeneration?: number): Promise<void> {
+    const sequence = ++this.#publishSequence;
     let focused: ExecutionFocusedTaskSnapshot | undefined;
     let code: string | undefined = runtime.code;
     let status = applicationStatus(runtime);
@@ -1131,8 +1148,9 @@ export class ExecutionApplication {
         code = "focused-task-unavailable";
       }
     }
+    if (this.#stopped || sequence !== this.#publishSequence) return;
     if (refreshGeneration !== undefined
-      && (refreshGeneration !== this.#refreshGeneration || this.#refreshAgain || this.#stopped)) return;
+      && (refreshGeneration !== this.#refreshGeneration || this.#refreshAgain)) return;
     this.#publish(this.#makeSnapshot(runtime, status, code, focused));
   }
 

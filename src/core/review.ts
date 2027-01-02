@@ -176,7 +176,9 @@ function hasRunningClockOnDay(
     && Number.isFinite(clock.startEpochMilliseconds)
     && clock.startEpochMilliseconds <= nowEpochMilliseconds
     && clock.startEpochMilliseconds < day.endEpochMilliseconds
-    && nowEpochMilliseconds >= day.startEpochMilliseconds);
+    && (nowEpochMilliseconds > day.startEpochMilliseconds
+      || (clock.startEpochMilliseconds === day.startEpochMilliseconds
+        && nowEpochMilliseconds === day.startEpochMilliseconds)));
 }
 
 function reviewRow<TTask extends ReviewTask>(

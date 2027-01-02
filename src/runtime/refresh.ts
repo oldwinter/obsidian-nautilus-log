@@ -14,6 +14,7 @@ function isPromiseLike(value: void | PromiseLike<void>): value is PromiseLike<vo
 export class RefreshCoordinator {
   private timer: TimerHandle | null = null;
   private requestPending = false;
+  private immediatePending = false;
   private requestDeadline = 0;
   private editorBurstStartedAt: number | null = null;
   private refreshRunning = false;
@@ -29,10 +30,13 @@ export class RefreshCoordinator {
       this.clearTimer();
       this.editorBurstStartedAt = null;
       this.requestPending = true;
+      this.immediatePending = true;
       this.requestDeadline = now;
       if (!this.refreshRunning) this.runPendingRefresh();
       return;
     }
+
+    if (this.immediatePending) return;
 
     if (kind === "editor" && this.editorBurstStartedAt === null) {
       this.editorBurstStartedAt = now;
@@ -56,6 +60,7 @@ export class RefreshCoordinator {
   cancel(): void {
     this.clearTimer();
     this.requestPending = false;
+    this.immediatePending = false;
     this.requestDeadline = 0;
     this.editorBurstStartedAt = null;
   }
@@ -69,7 +74,7 @@ export class RefreshCoordinator {
   private armTimer(): void {
     this.clearTimer();
     if (!this.requestPending) return;
-    const delay = Math.max(0, this.requestDeadline - this.clock.now());
+    const delay = this.immediatePending ? 0 : Math.max(0, this.requestDeadline - this.clock.now());
     this.timer = this.clock.setTimeout(() => {
       this.timer = null;
       this.runPendingRefresh();
@@ -80,6 +85,7 @@ export class RefreshCoordinator {
     if (!this.requestPending || this.refreshRunning) return;
     this.clearTimer();
     this.requestPending = false;
+    this.immediatePending = false;
     this.editorBurstStartedAt = null;
     this.refreshRunning = true;
 

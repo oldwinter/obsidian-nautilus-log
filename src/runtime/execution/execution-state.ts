@@ -76,6 +76,9 @@ export function projectRecentTasks(
   retentionMinutes: number,
   focusedOwnerId?: string,
 ): readonly RecentTaskProjection[] {
+  if (!Number.isFinite(nowEpochMs)) {
+    throw new TypeError("recent tasks require a finite current time");
+  }
   if (!Number.isFinite(retentionMinutes) || retentionMinutes < 0) {
     throw new RangeError("recent retention must be finite and nonnegative");
   }

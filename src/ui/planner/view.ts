@@ -1837,6 +1837,7 @@ class PlannerSurfaceController implements PlannerSurface {
   }
 
   #clearRenderBindings(): void {
+    this.#lastRendered?.innerLayerCleanup?.();
     this.#lastRendered = undefined;
     this.#liveInnerHighlight = undefined;
     this.#highlightedProvider = null;
@@ -2034,13 +2035,16 @@ class PlannerSurfaceController implements PlannerSurface {
             this.#context.bounds,
             this.#messages,
           ))).then((outcome) => {
+            if (this.#destroyed) return;
             this.#live.announce(this.#messages.t(
               "planner",
               outcome === "copied" ? "announcement.summaryCopied" : "announcement.summaryCopyFailed",
             ), outcome === "copied" ? "polite" : "assertive");
           }).catch(() => {
+            if (this.#destroyed) return;
             this.#live.announce(this.#messages.t("planner", "announcement.summaryCopyFailed"), "assertive");
           }).finally(() => {
+            if (this.#destroyed) return;
             copyButton.removeAttribute("aria-busy");
             copyButton.removeAttribute("aria-disabled");
           });

@@ -247,7 +247,10 @@ export async function scanJsonlIncremental(
     });
   }
 
-  const truncated = previous !== undefined && stat.sizeBytes < previous.byteOffset;
+  const truncated =
+    previous !== undefined
+    && (stat.sizeBytes < previous.byteOffset
+      || (stat.sizeBytes === previous.byteOffset && stat.mtimeMs !== previous.mtimeMs));
   let offset = truncated || !previous ? 0 : previous.byteOffset;
   let carry = truncated || !previous ? "" : previous.carryLine;
   let wasTruncated = truncated;

@@ -7,7 +7,11 @@ import {
 import type { AllowlistRule } from "../../core/v2-types";
 import type { JournalTextPort } from "../../workspace/block-write-queue";
 import type { GuardrailCheckPort, GuardrailEvaluation } from "./acp-dispatcher";
-import { findAgentPermissionBypassFlag } from "./cli-argv";
+import {
+  findAgentPermissionBypassFlag,
+  findAgentPermissionBypassFlagInArgs,
+  neutralizeLeadingDashOption,
+} from "./cli-argv";
 
 export interface GuardrailEnforcerOptions {
   readonly textPort: JournalTextPort;
@@ -90,7 +94,10 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
 
     // Evaluate non-prompt CLI arguments and prompt text independently so prompt text
     // cannot piggyback on unrelated command prefixes or `cwd` paths.
-    const nonPromptArgs = request.args.filter((arg) => arg !== request.prompt);
+    const neutralizedPrompt = neutralizeLeadingDashOption(request.prompt);
+    const nonPromptArgs = request.args.filter(
+      (arg) => arg !== request.prompt && arg !== neutralizedPrompt,
+    );
     const commandOnly = `${request.command} ${nonPromptArgs.join(" ")}`.trim();
     const promptOnly = request.prompt.trim();
 
@@ -132,9 +139,13 @@ export class AcpGuardrailEnforcer implements GuardrailCheckPort {
       }
     }
 
-    // A prompt/answer that starts with an agent permission-bypass flag would be parsed as an
-    // actual CLI option by the target agent (option injection), granting blanket permissions.
-    const bypassFlag = findAgentPermissionBypassFlag(promptOnly);
+    // A prompt/answer or crafted non-auto CLI argument (e.g. sessionId/model) that supplies an agent
+    // permission-bypass flag would grant blanket permissions via option injection.
+    const bypassFlag =
+      findAgentPermissionBypassFlag(promptOnly)
+      ?? (request.permissionMode !== "auto"
+        ? findAgentPermissionBypassFlagInArgs(nonPromptArgs)
+        : undefined);
     const isZh = (this.#options.getLocale?.() ?? "zh-CN").toLowerCase().startsWith("zh");
     if (bypassFlag) {
       return Object.freeze({

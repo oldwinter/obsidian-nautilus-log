@@ -97,7 +97,7 @@ export function parseMemoryNoteMarkdown(path: string, markdown: string): MemoryE
   const bodyRaw = lines
     .slice(fmEnd + 1)
     .join("\n")
-    .replace(/^#[ \t]+[^\n]+\n+/, "")
+    .replace(/^\n*#[ \t]+[^\n]+\n+/, "")
     .trim();
   const title = fields.get("title") || slug;
   const type = normalizeMemoryType(fields.get("type"));
@@ -380,7 +380,7 @@ export async function applyMemoryReviewDecision(
   );
 
   let backlinkOutcome: BlockWriteOutcome<Readonly<{ readonly insertedLineNumber: number }>> | undefined;
-  if (decision === "有效" && updated.sourceLink) {
+  if (noteSaved && decision === "有效" && updated.sourceLink) {
     const parsedSource = parseSourceLinkRef(updated.sourceLink);
     if (parsedSource?.blockId) {
       const targetNoExt = updated.path.replace(/\.md$/i, "");

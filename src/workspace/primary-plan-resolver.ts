@@ -514,8 +514,7 @@ function projectInline(
     let closing = content.indexOf(delimiter, start);
     while (closing >= 0 && closing + delimiter.length <= limit) {
       if (
-        !isEscaped(closing)
-        && content[closing - 1] !== "`"
+        content[closing - 1] !== "`"
         && content[closing + delimiter.length] !== "`"
       ) return closing;
       closing = content.indexOf(delimiter, closing + delimiter.length);
@@ -649,9 +648,10 @@ function projectInline(
         ).canOpen
       );
       if (delimiter && validOpener) {
-        const closing = standardEmphasis
+        const rawClosing = standardEmphasis
           ? findClosingDelimiter(delimiter, index + delimiter.length, end)
           : content.indexOf(delimiter, index + delimiter.length);
+        const closing = rawClosing >= 0 && rawClosing + delimiter.length <= end ? rawClosing : -1;
         const innerStart = index + delimiter.length;
         if (
           closing > innerStart

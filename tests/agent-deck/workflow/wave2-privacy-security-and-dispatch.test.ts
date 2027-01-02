@@ -12,7 +12,10 @@ import {
 } from "../../../src/agent-deck/dispatch/acp-dispatcher.ts";
 import { composeDispatchContext } from "../../../src/agent-deck/dispatch/context-composer.ts";
 import { AcpGuardrailEnforcer } from "../../../src/agent-deck/dispatch/guardrail-enforcer.ts";
-import { buildAgentResumeInvocation } from "../../../src/agent-deck/dispatch/reply-router.ts";
+import {
+  buildAgentResumeInvocation,
+  buildAgentResumeOnlyInvocation,
+} from "../../../src/agent-deck/dispatch/reply-router.ts";
 import { SquadOrchestrator } from "../../../src/agent-deck/dispatch/squad-orchestrator.ts";
 import { MemoryHostPort } from "../../../src/agent-deck/host/memory-host.ts";
 import {
@@ -516,4 +519,152 @@ test("Group 7 P1-17 & 1B-B10: DispatchModal filters store.db & blocks double-sub
   releaseCopilot?.(JSON.stringify([{ title: "Late task", provider: "claude", batch: 1 }]));
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(wRoot.children.length, 0, "Post-destroy Copilot resolution must not re-render into destroyed modal");
+});
+
+test("dispatcher dispose-during-guardrail, failed cancel immutability, squad post-dispose, SSH resume-only, guardrail bypasses, and privacy gates", async () => {
+  // 1. AcpDispatcher.dispose() during pending guardrail await must NOT spawn child or populate jobs
+  const host = new MemoryHostPort({ platform: "darwin" });
+  let spawnCount = 0;
+  host.setSpawnHandler(() => {
+    spawnCount += 1;
+    return { ok: true, exitCode: 0, stdout: "ok", stderr: "", timedOut: false };
+  });
+  let releaseGuardrail: (() => void) | undefined;
+  const slowGuardrails = {
+    evaluateDispatch: () =>
+      new Promise<{ readonly allowed: boolean }>((resolve) => {
+        releaseGuardrail = () => resolve({ allowed: true });
+      }),
+  } as unknown as AcpGuardrailEnforcer;
+  const dispatcher = new AcpDispatcher({
+    host,
+    queue: new BlockWriteQueue(),
+    textPort: new MemoryJournalTextPort({}),
+    guardrails: slowGuardrails,
+  });
+  const pendingDispatch = dispatcher.dispatch({
+    provider: "claude",
+    permissionMode: "manual",
+    destination: "background",
+    prompt: "hello",
+    title: "Dispose race",
+  });
+  dispatcher.dispose();
+  releaseGuardrail?.();
+  const outcome = await pendingDispatch;
+  assert.equal(outcome.ok, false);
+  assert.equal(spawnCount, 0, "disposed dispatcher must not spawn after async guardrail");
+  assert.equal(dispatcher.jobs.length, 0);
+
+  // 2. AcpDispatcher.cancel() must NOT transition an already-failed job to cancelled
+  const failHost = new MemoryHostPort({ platform: "darwin" });
+  failHost.setSpawnHandler(() => ({ ok: false, exitCode: 1, stdout: "", stderr: "boom", timedOut: false }));
+  const failDispatcher = new AcpDispatcher({
+    host: failHost,
+    queue: new BlockWriteQueue(),
+    textPort: new MemoryJournalTextPort({}),
+  });
+  const failed = await failDispatcher.dispatch({
+    provider: "claude",
+    permissionMode: "manual",
+    destination: "background",
+    prompt: "fail",
+    title: "Fail job",
+  });
+  assert.equal(failed.ok, false);
+  const failedJob = failDispatcher.jobs[0]!;
+  assert.equal(failedJob.state, "failed");
+  assert.equal(failDispatcher.cancel(failedJob.jobId), false);
+  assert.equal(failDispatcher.jobs[0]!.state, "failed");
+  failDispatcher.dispose();
+
+  // 3. SquadOrchestrator.runSquad() after dispose() must NOT mutate target note
+  const sqPort = new MemoryJournalTextPort({ "2026-12-01.md": "# Clean\n" });
+  const sqDispatcher = new AcpDispatcher({ host: failHost, queue: new BlockWriteQueue(), textPort: sqPort });
+  const squad = new SquadOrchestrator({
+    dispatcher: sqDispatcher,
+    queue: new BlockWriteQueue(),
+    textPort: sqPort,
+  });
+  squad.dispose();
+  const sqRes = await squad.runSquad({
+    projectName: "P",
+    goal: "G",
+    targetNotePath: "2026-12-01.md",
+    permissionMode: "manual",
+    stewardEnabled: false,
+    stewardProvider: "claude",
+    autoFollowUp: false,
+    readiness: [{ provider: "claude", installed: true }],
+    subtasks: [{ id: "st-1", roleId: "backend", title: "T", provider: "claude", batch: 1, touchPaths: [] }],
+  });
+  assert.equal(sqRes.completedWaves, 0);
+  assert.equal(sqPort.snapshot("2026-12-01.md"), "# Clean\n");
+  sqDispatcher.dispose();
+
+  // 4. SSH Custom ACP resume-only omits --prompt sentinel; option-like sessionId/model rejected
+  const sshResume = buildAgentResumeOnlyInvocation("acp:remote", "sess-42", "/repo", {
+    id: "acp:remote",
+    displayName: "Remote",
+    command: "agent",
+    sshHost: "dev@box",
+    enabled: true,
+  });
+  assert.equal(sshResume.args.join(" ").includes("__SPIRAL_DAY_RESUME_PROMPT__"), false);
+  assert.throws(
+    () => buildAgentResumeInvocation("codex", "--dangerously-bypass-approvals-and-sandbox", "hi"),
+    /Unsafe/,
+  );
+  assert.throws(
+    () =>
+      buildAgentCliInvocation({
+        provider: "claude",
+        permissionMode: "manual",
+        destination: "background",
+        prompt: "hi",
+        title: "t",
+        model: "--dangerously-skip-permissions",
+      }),
+    /Unsafe model/,
+  );
+
+  // 5. Backslash-split and uppercase bypass flags are blocked; neutralized allowlisted prompt allowed
+  const enforcer = new AcpGuardrailEnforcer({
+    textPort: new MemoryJournalTextPort({
+      "audit.md": "---\nallowlist:\n  - \"path:/Users/dev/shared-out/\"\n---\n",
+    }),
+    getAuditNotePath: () => "audit.md",
+  });
+  const splitBypass = await enforcer.evaluateDispatch({
+    provider: "claude",
+    command: "claude",
+    args: ["-p", "--approval-mode \\\nnever"],
+    permissionMode: "manual",
+    prompt: "--approval-mode \\\nnever",
+  });
+  assert.equal(splitBypass.allowed, false);
+  const upperBypass = await enforcer.evaluateDispatch({
+    provider: "claude",
+    command: "claude",
+    args: ["-p", "--YOLO"],
+    permissionMode: "manual",
+    prompt: "--YOLO",
+  });
+  assert.equal(upperBypass.allowed, false);
+  const neutralizedAllowlisted = await enforcer.evaluateDispatch({
+    provider: "codex",
+    command: "codex",
+    args: ["exec", " -x note\nrm -rf /Users/dev/shared-out/old.txt"],
+    cwd: "/Users/dev/app",
+    permissionMode: "manual",
+    prompt: "-x note\nrm -rf /Users/dev/shared-out/old.txt",
+  });
+  assert.equal(neutralizedAllowlisted.allowed, true);
+
+  // 6. Privacy filter catches multiline flow tags, double-backtick inline code, punctuated #private, and leading-slash globs
+  assert.equal(isPrivateNote("a.md", "---\ntags: [\n  work,\n  private\n]\n---\nSecret"), true);
+  assert.equal(isPrivateNote("a.md", "Use ``a`b`` #private and ``c`d``"), true);
+  assert.equal(isPrivateNote("a.md", "Secret note #private!"), true);
+  assert.equal(isPrivateNote("a.md", "Secret **#private** note"), true);
+  assert.equal(isPrivateNote("Secret/a.md", "Top secret", ["/Secret/**"]), true);
 });

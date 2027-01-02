@@ -318,6 +318,8 @@ export class V2SettingsStore {
   #settings: V2Settings;
   readonly #listeners = new Set<V2SettingsListener>();
   readonly #persist?: (settings: V2Settings) => Promise<void>;
+  #saveTail: Promise<void> = Promise.resolve();
+  #disposed = false;
 
   constructor(
     initial?: unknown,
@@ -332,19 +334,27 @@ export class V2SettingsStore {
   }
 
   subscribe(listener: V2SettingsListener): () => void {
+    if (this.#disposed) return () => undefined;
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
 
-  async update(patch: Partial<V2Settings>): Promise<V2Settings> {
-    const validated = validateV2Settings({ ...this.#settings, ...patch }).settings;
-    if (this.#persist) await this.#persist(validated);
-    this.#settings = validated;
-    for (const listener of [...this.#listeners]) listener(validated);
-    return validated;
+  update(patch: Partial<V2Settings>): Promise<V2Settings> {
+    const operation = this.#saveTail.catch(() => undefined).then(async () => {
+      if (this.#disposed) return this.#settings;
+      const validated = validateV2Settings({ ...this.#settings, ...patch }).settings;
+      if (this.#persist) await this.#persist(validated);
+      if (this.#disposed) return this.#settings;
+      this.#settings = validated;
+      for (const listener of [...this.#listeners]) listener(validated);
+      return validated;
+    });
+    this.#saveTail = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 
   dispose(): void {
+    this.#disposed = true;
     this.#listeners.clear();
   }
 }

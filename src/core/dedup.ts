@@ -51,6 +51,18 @@ interface IndexedNativeFuzzy {
   readonly fp: string;
 }
 
+function resolvedUsageTotal(usage: CollectedSession["usage"]): number {
+  if (usage.totalTokens !== undefined && Number.isFinite(usage.totalTokens)) {
+    return usage.totalTokens;
+  }
+  let sum = 0;
+  if (usage.inputTokens !== undefined && Number.isFinite(usage.inputTokens)) sum += usage.inputTokens;
+  if (usage.outputTokens !== undefined && Number.isFinite(usage.outputTokens)) sum += usage.outputTokens;
+  if (usage.cacheReadTokens !== undefined && Number.isFinite(usage.cacheReadTokens)) sum += usage.cacheReadTokens;
+  if (usage.cacheWriteTokens !== undefined && Number.isFinite(usage.cacheWriteTokens)) sum += usage.cacheWriteTokens;
+  return sum;
+}
+
 function mergeNativeWithContainer(
   nativeSession: CollectedSession,
   containerSession: CollectedSession,
@@ -71,12 +83,14 @@ function mergeNativeWithContainer(
       ? baseSession.rounds
       : containerSession.rounds;
   const mergedUsage =
-    (baseSession.usage.totalTokens ?? 0) >= (containerSession.usage.totalTokens ?? 0)
+    resolvedUsageTotal(baseSession.usage) >= resolvedUsageTotal(containerSession.usage)
       ? baseSession.usage
       : containerSession.usage;
   const startedAtEpochMs = Math.min(baseSession.startedAtEpochMs, containerSession.startedAtEpochMs);
   const lastActiveAtEpochMs = Math.max(baseSession.lastActiveAtEpochMs, containerSession.lastActiveAtEpochMs);
   const activeMinutes = Math.max(baseSession.activeMinutes, containerSession.activeMinutes);
+  const boundBlockId = baseSession.boundBlockId ?? containerSession.boundBlockId;
+  const boundNotePath = baseSession.boundNotePath ?? containerSession.boundNotePath;
 
   return Object.freeze({
     ...baseSession,
@@ -87,6 +101,8 @@ function mergeNativeWithContainer(
     ...(baseSession.workspacePath ?? containerSession.workspacePath
       ? { workspacePath: baseSession.workspacePath ?? containerSession.workspacePath! }
       : {}),
+    ...(boundBlockId !== undefined ? { boundBlockId } : {}),
+    ...(boundNotePath !== undefined ? { boundNotePath } : {}),
     startedAtEpochMs,
     lastActiveAtEpochMs,
     activeMinutes,
@@ -307,16 +323,11 @@ export function deduplicateCollectedSessions(
       ? provisional
       : provisional.map((session) => {
           let count = 0;
-          if (
-            session.mergedSourceSessionIds.length === 1
-            && session.mergedSourceSessionIds[0] === session.sessionId
-          ) {
-            count = childCounts.get(session.sessionId) ?? 0;
-          } else {
-            const uniqueIds = new Set<string>([session.sessionId, ...session.mergedSourceSessionIds]);
-            for (const id of uniqueIds) {
-              count += childCounts.get(id) ?? 0;
-            }
+          const uniqueIds = new Set<string>([session.sessionId, ...session.mergedSourceSessionIds]);
+          if (session.nativeSessionId) uniqueIds.add(session.nativeSessionId);
+          if (session.sessionUuid) uniqueIds.add(session.sessionUuid);
+          for (const id of uniqueIds) {
+            count += childCounts.get(id) ?? 0;
           }
           if (count === session.subsessionCount) return session;
           return Object.freeze({ ...session, subsessionCount: count });

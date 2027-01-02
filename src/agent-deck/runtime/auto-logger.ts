@@ -334,16 +334,20 @@ function questionBlockId(session: CollectedSession): string {
   return `ad-q-${prov}-${compactSessionId(session)}`;
 }
 
+function boundedConclusionSummary(round: CollectedRound): string {
+  const raw = sanitizeInlineMarkdown(round.conclusion)
+    || sanitizeInlineMarkdown(round.taskSummary)
+    || "已完成";
+  return raw.length > 120 ? `${raw.slice(0, 119)}…` : raw;
+}
+
 function formatConclusionRoundLine(
   round: CollectedRound,
   providerLabel: string,
   offloadLink: string | undefined,
   forceProviderBadge: boolean,
 ): string {
-  const raw = sanitizeInlineMarkdown(round.conclusion)
-    || sanitizeInlineMarkdown(round.taskSummary)
-    || "已完成";
-  const bounded = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw;
+  const bounded = boundedConclusionSummary(round);
   const prefix = forceProviderBadge ? `[${providerLabel}] ` : "";
   const offloadSuffix = offloadLink ? ` · ${offloadLink}` : "";
   const tokenSuffix = round.tokens !== undefined && round.tokens > 0
@@ -510,7 +514,8 @@ async function offloadLongReplies(
   for (const round of deduplicateRounds(session.rounds)) {
     const reply = round.assistantReply;
     if (!reply || reply.length <= maxInlineReplyChars) continue;
-    const slug = `${sanitizeSlug(safeTitle)}-${sanitizeSlug(session.sessionId).slice(-8)}-r${round.roundNumber}`;
+    const idSuffix = sanitizeSlug(session.sessionId.replace(/[^A-Za-z0-9_-]/g, "").slice(-8));
+    const slug = `${sanitizeSlug(safeTitle)}-${idSuffix}-r${round.roundNumber}`;
     const notePath = `${longReplyFolder.replace(/\/+$/, "")}/${slug}.md`;
     const noteContent = [
       "---",
@@ -995,10 +1000,12 @@ export async function syncSessionToJournal(
           if (parsedConclusion.provider === session.provider) {
             continue;
           }
+          const normalizedSummary = normalizeMatchText(parsedConclusion.summary);
           const matchesOwnRound = uniqueRounds.some(
             (round) =>
-              normalizeMatchText(round.conclusion) === normalizeMatchText(parsedConclusion.summary)
-              || normalizeMatchText(round.taskSummary) === normalizeMatchText(parsedConclusion.summary),
+              normalizeMatchText(boundedConclusionSummary(round)) === normalizedSummary
+              || normalizeMatchText(round.conclusion) === normalizedSummary
+              || normalizeMatchText(round.taskSummary) === normalizedSummary,
           );
           if (matchesOwnRound) continue;
           otherManualLines.push(line);

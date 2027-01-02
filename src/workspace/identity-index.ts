@@ -188,6 +188,36 @@ async function* physicalLines(
   yield { start, end: text.length, line, content: text.slice(start) };
 }
 
+function hasClosedFrontmatter(text: string): boolean {
+  let offset = text.startsWith("\uFEFF") ? 1 : 0;
+  let firstEnd = offset;
+  while (firstEnd < text.length && text.charCodeAt(firstEnd) !== 10 && text.charCodeAt(firstEnd) !== 13) {
+    firstEnd += 1;
+  }
+  if (text.slice(offset, firstEnd) !== "---") return false;
+  if (firstEnd >= text.length) return false;
+  offset = firstEnd + 1;
+  if (text.charCodeAt(firstEnd) === 13 && text.charCodeAt(offset) === 10) offset += 1;
+  while (offset < text.length) {
+    let lineEnd = offset;
+    while (lineEnd < text.length && text.charCodeAt(lineEnd) !== 10 && text.charCodeAt(lineEnd) !== 13) {
+      lineEnd += 1;
+    }
+    const line = text.slice(offset, lineEnd);
+    if (line === "---" || line === "...") return true;
+    if (lineEnd >= text.length) break;
+    offset = lineEnd + 1;
+    if (text.charCodeAt(lineEnd) === 13 && text.charCodeAt(offset) === 10) offset += 1;
+  }
+  return false;
+}
+
+function isTableInterruptingLine(content: string): boolean {
+  return /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+/.test(content)
+    || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(content)
+    || /^ {0,3}(?:`{3,}|~{3,})/.test(content);
+}
+
 async function* outsideFenceLines(
   text: string,
   checkpoint: AsyncCheckpoint,
@@ -202,6 +232,7 @@ async function* outsideFenceLines(
     readonly endsOnBlank: boolean;
     readonly quoteDepth: number;
   } | undefined;
+  const closedFrontmatter = hasClosedFrontmatter(text);
   let frontmatter = false;
   let firstLine = true;
   let separatedByBlank = false;
@@ -214,7 +245,7 @@ async function* outsideFenceLines(
     const firstContent = firstLine && line.content.startsWith("\uFEFF")
       ? line.content.slice(1)
       : line.content;
-    if (firstLine && firstContent === "---") {
+    if (firstLine && closedFrontmatter && firstContent === "---") {
       frontmatter = true;
       firstLine = false;
       continue;
@@ -235,7 +266,7 @@ async function* outsideFenceLines(
       pendingTableHeader = undefined;
     }
     if (inTable) {
-      if (isTableRow(container.content)) continue;
+      if (!isTableInterruptingLine(container.content) && isTableRow(container.content)) continue;
       inTable = false;
     }
     if (container.quoteDepth !== listQuoteDepth) {

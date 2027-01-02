@@ -2,7 +2,7 @@ import type { WriteResultCode } from "../../workspace/conflicts";
 import type { MutationExpectation } from "../../workspace/expectation";
 import type { MutationAction, MutationPlan } from "../../workspace/mutations";
 import { isCommitReceipt, type CommitOutcome, type CommitReceipt } from "../../workspace/receipt";
-import type { PluginDataStore } from "../plugin-data";
+import { PluginDataStoppedError, type PluginDataStore } from "../plugin-data";
 import type { ClockSample, PairedSystemClock } from "../system-clock";
 import type {
   ExecutionClockDiagnosticCode,
@@ -123,6 +123,8 @@ const POMO_END_ACTIONS: ReadonlySet<MutationAction> = new Set([
   "complete",
   "delete-clock",
   "stop-at-trusted-time",
+  "advance-progress",
+  "repair-done-owner-clock",
 ]);
 
 function initialClockState(): ExecutionClockIndexState {
@@ -278,7 +280,7 @@ export class ExecutionCoordinator {
 
   startStandalonePomo(intentId: string): Promise<ExecutionCommandOutcome> {
     return this.#enqueue(intentId, async () => {
-      const rejected = this.#admissionRejection(intentId);
+      const rejected = this.#admissionRejection(intentId, { allowIdleTimeReanchor: true });
       if (rejected) return rejected;
       const clocks = await this.#safeScan();
       if (clocks.kind !== "idle") {
@@ -310,7 +312,10 @@ export class ExecutionCoordinator {
         }
         const snapshot = this.#setSnapshot("ready", confirmedClocks);
         return this.#outcome(intentId, changed ? "applied" : "already-applied", snapshot);
-      } catch {
+      } catch (error) {
+        if (this.#stopping || error instanceof PluginDataStoppedError) {
+          return this.#reject(intentId, clocks, "runtime-stopping");
+        }
         this.#sessionBlocked = true;
         return this.#reject(intentId, clocks, "plugin-data-failed", "uncertain", true);
       }
@@ -332,7 +337,10 @@ export class ExecutionCoordinator {
         const changed = await this.#pomo.stopStandalone();
         const snapshot = this.#setSnapshot("ready", clocks);
         return this.#outcome(intentId, changed ? "applied" : "already-applied", snapshot);
-      } catch {
+      } catch (error) {
+        if (this.#stopping || error instanceof PluginDataStoppedError) {
+          return this.#reject(intentId, clocks, "runtime-stopping");
+        }
         this.#sessionBlocked = true;
         return this.#reject(intentId, clocks, "plugin-data-failed", "uncertain", true);
       }
@@ -376,7 +384,10 @@ export class ExecutionCoordinator {
           changed ? "applied" : "already-applied",
           this.#setSnapshot("ready", clocks),
         );
-      } catch {
+      } catch (error) {
+        if (this.#stopping || error instanceof PluginDataStoppedError) {
+          return this.#reject(intentId, clocks, "runtime-stopping");
+        }
         this.#sessionBlocked = true;
         return this.#reject(intentId, clocks, "plugin-data-failed", "uncertain", true);
       }
@@ -399,7 +410,10 @@ export class ExecutionCoordinator {
           settings: { ...current.settings, executionEnabled: true },
         }));
         return this.#outcome(intentId, "applied", this.#setSnapshot("ready", clocks));
-      } catch {
+      } catch (error) {
+        if (this.#stopping || error instanceof PluginDataStoppedError) {
+          return this.#reject(intentId, clocks, "runtime-stopping");
+        }
         this.#sessionBlocked = true;
         return this.#reject(intentId, clocks, "plugin-data-failed", "uncertain", true);
       }
@@ -423,7 +437,11 @@ export class ExecutionCoordinator {
           prepare: intent.prepareClose,
         }, false);
         clocks = closeOutcome.snapshot.clocks;
-        if (!closeOutcome.receipt || !receiptSucceeded(closeOutcome.receipt) || clocks.kind !== "idle") {
+        const closeSucceeded =
+          clocks.kind === "idle"
+          && (closeOutcome.outcome === "already-applied"
+            || (closeOutcome.receipt !== undefined && receiptSucceeded(closeOutcome.receipt)));
+        if (!closeSucceeded) {
           return closeOutcome;
         }
       }
@@ -446,7 +464,10 @@ export class ExecutionCoordinator {
           this.#setSnapshot("ready", clocks),
           closeOutcome?.receipt,
         );
-      } catch {
+      } catch (error) {
+        if (this.#stopping || error instanceof PluginDataStoppedError) {
+          return this.#reject(intent.intentId, clocks, "runtime-stopping");
+        }
         const snapshot = this.#setSnapshot("degraded", clocks, "plugin-data-failed");
         return this.#outcome(
           intent.intentId,
@@ -488,6 +509,7 @@ export class ExecutionCoordinator {
     const recoveryChoice = TIME_RECOVERY_ACTIONS.get(intent.action);
     const rejected = this.#admissionRejection(intent.intentId, {
       allowTimeReview: recoveryChoice !== undefined,
+      allowIdleTimeReanchor: true,
     });
     if (rejected) return rejected;
     const clocks = await this.#safeScan();
@@ -545,14 +567,30 @@ export class ExecutionCoordinator {
       if (!sameConfirmedClockState(clocks, confirmed)) {
         return this.#reject(intent.intentId, confirmed, "action-no-longer-applicable");
       }
+      let pluginDataWarning = false;
+      if (managePomo
+        && intent.action === "clock-in"
+        && prepared.reason === "already-focused"
+        && confirmed.kind === "active"
+        && this.#pluginData.data.standalonePomoStartEpochMs !== null) {
+        try {
+          await this.#pomo.afterClockIn(confirmed.startEpochMs);
+        } catch {
+          pluginDataWarning = true;
+        }
+      }
+      const code = pluginDataWarning
+        ? "plugin-data-failed"
+        : prepared.reason === "already-idle" || prepared.reason === "already-focused"
+          ? prepared.reason
+          : undefined;
       return this.#outcome(
         intent.intentId,
         "already-applied",
-        this.#setSnapshot("ready", confirmed),
+        this.#setSnapshot(pluginDataWarning ? "degraded" : "ready", confirmed, code),
         undefined,
-        prepared.reason === "already-idle" || prepared.reason === "already-focused"
-          ? prepared.reason
-          : undefined,
+        code,
+        pluginDataWarning,
       );
     }
     const { plan, expectation } = prepared.mutation;
@@ -673,6 +711,7 @@ export class ExecutionCoordinator {
     options: {
       readonly allowDisabled?: boolean;
       readonly allowTimeReview?: boolean;
+      readonly allowIdleTimeReanchor?: boolean;
     } = {},
   ): ExecutionCommandOutcome | undefined {
     if (!this.#started) return this.#reject(intentId, this.#snapshot.clocks, "runtime-not-started");
@@ -681,7 +720,9 @@ export class ExecutionCoordinator {
     }
     if (this.#hardBlocked) return this.#reject(intentId, this.#snapshot.clocks, "write-outcome-uncertain");
     if (this.#sessionBlocked) return this.#reject(intentId, this.#snapshot.clocks, "plugin-data-failed");
-    if (!options.allowTimeReview && this.#continuity.state?.kind === "time-review-required") {
+    if (!options.allowTimeReview
+      && !options.allowIdleTimeReanchor
+      && this.#continuity.state?.kind === "time-review-required") {
       return this.#reject(intentId, this.#snapshot.clocks, "time-review-required");
     }
     if (!options.allowDisabled && !this.#pluginData.data.settings.executionEnabled) {

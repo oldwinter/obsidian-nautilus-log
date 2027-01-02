@@ -152,8 +152,17 @@ function compileConfiguration(
       return compilationFailure("invalid-config", "Daily Note date format has an invalid literal");
     }
 
-    if (format.startsWith("YY", offset) && !format.startsWith("YYYY", offset)) {
-      return compilationFailure("ambiguous-config", "Daily Note date format must contain a four-digit year");
+    if (format[offset] === "Y" || format[offset] === "M" || format[offset] === "D") {
+      const ch = format[offset]!;
+      let runEnd = offset + 1;
+      while (runEnd < format.length && format[runEnd] === ch) runEnd += 1;
+      const runLength = runEnd - offset;
+      if (ch === "Y" && runLength === 2) {
+        return compilationFailure("ambiguous-config", "Daily Note date format must contain a four-digit year");
+      }
+      if ((ch === "Y" && runLength !== 4) || ((ch === "M" || ch === "D") && runLength > 2)) {
+        return compilationFailure("invalid-config", `Unsupported Daily Note date token at offset ${offset}`);
+      }
     }
     const token = tokenAt(format, offset);
     if (token) {

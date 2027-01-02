@@ -1479,7 +1479,14 @@ export async function scanJsonlSessionIncremental(
   const cached = store?.getSessionEntry(filePath);
   const auxMatches = cached !== undefined && cached.auxStamp === spec.auxStamp;
 
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.sizeBytes === stat.sizeBytes && auxMatches) {
+  const cursorAtEof = store?.get(filePath)?.byteOffset === stat.sizeBytes;
+  if (
+    cached
+    && cursorAtEof
+    && cached.mtimeMs === stat.mtimeMs
+    && cached.sizeBytes === stat.sizeBytes
+    && auxMatches
+  ) {
     if (!cached.session) return undefined;
     const refreshed = refreshSessionStatusForNow(
       cached.session,

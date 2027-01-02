@@ -51,65 +51,88 @@ export class PomoController {
     runningClockStartEpochMs?: number,
     maximumStartEpochMs?: number,
   ): Promise<PluginDataSnapshot | undefined> {
-    const current = this.#store.data;
-    const persistedTask = maximumStartEpochMs !== undefined
-      && current.taskPomoStartEpochMs !== null
-      && current.taskPomoStartEpochMs > maximumStartEpochMs
-      ? null
-      : current.taskPomoStartEpochMs;
-    const task = runningClockStartEpochMs === undefined
-      ? null
-      : persistedTask ?? runningClockStartEpochMs;
-    const standalone = runningClockStartEpochMs === undefined
-      ? current.standalonePomoStartEpochMs
-      : null;
-    return this.#set(task, standalone);
+    return this.#update((current) => {
+      const persistedTask = maximumStartEpochMs !== undefined
+        && current.taskPomoStartEpochMs !== null
+        && current.taskPomoStartEpochMs > maximumStartEpochMs
+        ? null
+        : current.taskPomoStartEpochMs;
+      const task = runningClockStartEpochMs === undefined
+        ? null
+        : persistedTask ?? runningClockStartEpochMs;
+      const standalone = runningClockStartEpochMs === undefined
+        ? current.standalonePomoStartEpochMs
+        : null;
+      return { task, standalone };
+    });
   }
 
   startStandalone(nowEpochMs: number, hasRunningClock: boolean): Promise<PluginDataSnapshot | undefined> {
     if (!Number.isFinite(nowEpochMs)) throw new TypeError("POMO start must be finite");
-    if (hasRunningClock || this.#store.data.standalonePomoStartEpochMs !== null) {
-      return Promise.resolve(undefined);
-    }
-    return this.#set(null, nowEpochMs);
+    if (hasRunningClock) return Promise.resolve(undefined);
+    return this.#update((current) => (
+      current.standalonePomoStartEpochMs !== null
+        ? undefined
+        : { task: null, standalone: nowEpochMs }
+    ));
   }
 
   stopStandalone(): Promise<PluginDataSnapshot | undefined> {
-    return this.#set(this.#store.data.taskPomoStartEpochMs, null);
+    return this.#update((current) => ({
+      task: current.taskPomoStartEpochMs,
+      standalone: null,
+    }));
   }
 
   afterClockIn(nowEpochMs: number): Promise<PluginDataSnapshot | undefined> {
     if (!Number.isFinite(nowEpochMs)) throw new TypeError("POMO start must be finite");
-    return this.#set(this.#store.data.taskPomoStartEpochMs ?? nowEpochMs, null);
+    return this.#update((current) => ({
+      task: current.taskPomoStartEpochMs ?? nowEpochMs,
+      standalone: null,
+    }));
   }
 
   rebaseStandalone(startEpochMs: number): Promise<PluginDataSnapshot | undefined> {
     if (!Number.isFinite(startEpochMs)) throw new TypeError("POMO start must be finite");
-    if (this.#store.data.standalonePomoStartEpochMs === null) {
-      return Promise.resolve(undefined);
-    }
-    return this.#set(null, startEpochMs);
+    return this.#update((current) => (
+      current.standalonePomoStartEpochMs === null
+        ? undefined
+        : { task: null, standalone: startEpochMs }
+    ));
   }
 
   clearTask(): Promise<PluginDataSnapshot | undefined> {
-    return this.#set(null, this.#store.data.standalonePomoStartEpochMs);
+    return this.#update((current) => ({
+      task: null,
+      standalone: current.standalonePomoStartEpochMs,
+    }));
   }
 
   clearAll(): Promise<PluginDataSnapshot | undefined> {
-    return this.#set(null, null);
+    return this.#update(() => ({ task: null, standalone: null }));
   }
 
-  #set(
-    taskPomoStartEpochMs: number | null,
-    standalonePomoStartEpochMs: number | null,
+  async #update(
+    compute: (current: PluginDataDocument) => {
+      readonly task: number | null;
+      readonly standalone: number | null;
+    } | undefined,
   ): Promise<PluginDataSnapshot | undefined> {
-    if (samePomo(this.#store.data, taskPomoStartEpochMs, standalonePomoStartEpochMs)) {
-      return Promise.resolve(undefined);
+    const preflight = compute(this.#store.data);
+    if (!preflight || samePomo(this.#store.data, preflight.task, preflight.standalone)) {
+      return undefined;
     }
-    return this.#store.update((current) => ({
-      ...current,
-      taskPomoStartEpochMs,
-      standalonePomoStartEpochMs,
-    }));
+    let mutated = false;
+    const snapshot = await this.#store.update((current) => {
+      const next = compute(current);
+      if (!next || samePomo(current, next.task, next.standalone)) return current;
+      mutated = true;
+      return {
+        ...current,
+        taskPomoStartEpochMs: next.task,
+        standalonePomoStartEpochMs: next.standalone,
+      };
+    });
+    return mutated ? snapshot : undefined;
   }
 }

@@ -976,7 +976,11 @@ export function createFractalKanbanExtension(deps: FractalKanbanExtensionDepende
           } catch {
             queueMicrotask(() => {
               if (!this.#destroyed) {
-                view.dispatch({ effects: refreshFractalKanbanEffect.of(undefined) });
+                try {
+                  view.dispatch({ effects: refreshFractalKanbanEffect.of(undefined) });
+                } catch {
+                  // Editor view was detached or destroyed before the queued refresh ran.
+                }
               }
             });
           }

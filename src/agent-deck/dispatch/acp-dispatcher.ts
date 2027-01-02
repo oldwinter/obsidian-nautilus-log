@@ -128,6 +128,12 @@ export function buildAgentCliInvocation(request: DispatchRequest): DispatchInvoc
     );
   }
 
+  if (model !== undefined && (model.trim().startsWith("-") || /[\r\n\0]/.test(model))) {
+    throw new Error(`Unsafe model option: ${JSON.stringify(model)}`);
+  }
+  if (effort !== undefined && (effort.trim().startsWith("-") || /[\r\n\0]/.test(effort))) {
+    throw new Error(`Unsafe effort option: ${JSON.stringify(effort)}`);
+  }
   const positionalPrompt = neutralizeLeadingDashOption(prompt);
 
   if (provider.startsWith("acp:") && customAcp?.command) {
@@ -462,6 +468,13 @@ export class AcpDispatcher {
     let effectivePrompt = request.prompt;
     if (request.draftPath && !request.preferRequestPrompt) {
       const liveDraft = await this.#deps.textPort.read(request.draftPath);
+      if (this.#disposed) {
+        return Object.freeze({
+          ok: false,
+          code: "host-unavailable",
+          reason: "Dispatcher has been disposed.",
+        });
+      }
       if (liveDraft && liveDraft.trim().length > 0) effectivePrompt = liveDraft;
     }
 
@@ -486,6 +499,13 @@ export class AcpDispatcher {
         permissionMode: effectiveReq.permissionMode,
         prompt: effectivePrompt,
       });
+      if (this.#disposed) {
+        return Object.freeze({
+          ok: false,
+          code: "host-unavailable",
+          reason: "Dispatcher has been disposed.",
+        });
+      }
       if (!check.allowed) {
         return Object.freeze({
           ok: false,
@@ -536,6 +556,13 @@ export class AcpDispatcher {
         effectiveReq.title,
         sessionId,
       );
+      if (this.#disposed) {
+        return Object.freeze({
+          ok: false,
+          code: "host-unavailable",
+          reason: "Dispatcher has been disposed.",
+        });
+      }
       // A stale anchor / CAS mismatch must fail closed before spawning: otherwise the CLI runs
       // with no journal link and the user gets an orphaned agent with no conflict notice.
       if (!delegationMeta) {
@@ -572,6 +599,14 @@ export class AcpDispatcher {
 
     if (effectiveReq.destination === "desktop-handoff" && invocation.cwd) {
       await this.#deps.host.openExternalPath(invocation.cwd);
+      if (this.#disposed || this.#cancelled.has(jobId)) {
+        this.#controllers.delete(jobId);
+        return Object.freeze({
+          ok: false,
+          code: "spawn-failed",
+          reason: "Dispatcher disposed before job started",
+        });
+      }
     }
 
     const timeoutMs = Math.max(
@@ -693,7 +728,14 @@ export class AcpDispatcher {
 
   cancel(jobId: string): boolean {
     const existing = this.#jobs.get(jobId);
-    if (!existing || existing.state === "completed" || existing.state === "cancelled") return false;
+    if (
+      !existing
+      || existing.state === "completed"
+      || existing.state === "failed"
+      || existing.state === "cancelled"
+    ) {
+      return false;
+    }
     this.#cancelled.add(jobId);
     const controller = this.#controllers.get(jobId);
     if (controller) {

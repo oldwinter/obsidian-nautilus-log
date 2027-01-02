@@ -378,3 +378,98 @@ test("computeSwimlaneTracks produces normalized provider lanes + optional human 
   assert.equal(noHuman.length, 2);
   assert.equal(noHuman.some((t) => t.key === "human"), false);
 });
+
+test("back-to-back intervals keep peakConcurrency=1, idle intermediate days stay null, and swimlane segments ending at dayEndEpochMs survive", () => {
+  const dayStart = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const dayEnd = Date.UTC(2026, 11, 2, 0, 0, 0);
+  const atMin = (minutes: number) => dayStart + minutes * 60_000;
+
+  // 1. Touching intervals [10:00..10:30] and [10:30..11:00] must NOT inflate peakConcurrency to 2
+  const touching: readonly CollectedSession[] = [
+    makeSession({
+      sessionId: "touch-1",
+      provider: "claude",
+      startedAtEpochMs: atMin(10 * 60),
+      lastActiveAtEpochMs: atMin(10 * 60 + 30),
+      activeMinutes: 30,
+      usage: { totalTokens: 10_000 },
+    }),
+    makeSession({
+      sessionId: "touch-2",
+      provider: "codex",
+      startedAtEpochMs: atMin(10 * 60 + 30),
+      lastActiveAtEpochMs: atMin(11 * 60),
+      activeMinutes: 30,
+      usage: { totalTokens: 20_000 },
+    }),
+  ];
+  const touchMetrics = computeAgentDeckDayMetrics(touching, {
+    dayStartEpochMs: dayStart,
+    dayEndEpochMs: dayEnd,
+    hourOfEpochMs: (ms) => new Date(ms).getUTCHours(),
+  });
+  assert.equal(touchMetrics.maxConcurrency, 1);
+  assert.equal(touchMetrics.hourlyBuckets[10]!.peakConcurrency, 1);
+  assert.equal(touchMetrics.hourlyBuckets[10]!.concurrentMinutes, 0);
+  assert.equal(touchMetrics.hourlyBuckets[10]!.activeMinutes, 60);
+
+  // 2. Multi-burst session (Nov 27 + Dec 1) must report sessionCount=0 and totalTokens=null on idle day Nov 29
+  const multiBurst = makeSession({
+    sessionId: "multi-burst",
+    provider: "claude",
+    startedAtEpochMs: Date.UTC(2026, 10, 27, 9, 0),
+    lastActiveAtEpochMs: Date.UTC(2026, 11, 1, 10, 15),
+    activeMinutes: 25,
+    intervals: [
+      { startMs: Date.UTC(2026, 10, 27, 9, 0), endMs: Date.UTC(2026, 10, 27, 9, 10) },
+      { startMs: Date.UTC(2026, 11, 1, 10, 0), endMs: Date.UTC(2026, 11, 1, 10, 15) },
+    ],
+    usage: { totalTokens: 50_000 },
+  });
+  const idleDay = computeAgentDeckDayMetrics([multiBurst], {
+    dayStartEpochMs: Date.UTC(2026, 10, 29, 0, 0),
+    dayEndEpochMs: Date.UTC(2026, 10, 30, 0, 0),
+  });
+  assert.equal(idleDay.sessionCount, 0);
+  assert.equal(idleDay.dedupActiveMinutes, 0);
+  assert.equal(idleDay.totalTokens, null);
+
+  // 3. Session ending at exact midnight [Nov 30 23:30 .. Dec 1 00:00] must not spill onto Dec 1
+  const exactMidnight = makeSession({
+    sessionId: "exact-midnight",
+    provider: "claude",
+    startedAtEpochMs: dayStart - 30 * 60_000,
+    lastActiveAtEpochMs: dayStart,
+    activeMinutes: 30,
+    usage: { totalTokens: 12_000 },
+  });
+  const nextDay = computeAgentDeckDayMetrics([exactMidnight], {
+    dayStartEpochMs: dayStart,
+    dayEndEpochMs: dayEnd,
+  });
+  assert.equal(nextDay.sessionCount, 0);
+  assert.equal(nextDay.totalTokens, null);
+
+  // 4. Swimlane segment running right up to dayEndEpochMs (e.g. 23:00..24:00) must NOT be dropped
+  const lateSession = makeSession({
+    sessionId: "late-midnight",
+    provider: "claude",
+    startedAtEpochMs: atMin(23 * 60),
+    lastActiveAtEpochMs: dayEnd,
+    activeMinutes: 60,
+    usage: { totalTokens: 30_000 },
+  });
+  const lateTracks = computeSwimlaneTracks([lateSession], [], {
+    dayStartEpochMs: dayStart,
+    dayEndEpochMs: dayEnd,
+    startMinutes: 0,
+    endMinutes: 1440,
+    epochMsToMinute: (ms) => {
+      const d = new Date(ms);
+      return d.getUTCHours() * 60 + d.getUTCMinutes();
+    },
+  });
+  assert.equal(lateTracks.length, 1);
+  assert.equal(lateTracks[0]!.segments[0]!.startMinutes, 23 * 60);
+  assert.equal(lateTracks[0]!.segments[0]!.endMinutes, 24 * 60);
+});

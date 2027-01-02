@@ -251,3 +251,81 @@ test("Wave 5C (5A P1-3): sibling provider preserves prior unbadged rounds and mu
     assert.equal((md.match(/Implement API/g) ?? []).length, 1, `${prov} must not self-duplicate rounds`);
   }
 });
+
+test("concise recordAllRounds resyncs with >120-char or empty conclusions stay idempotent and long sessionIds get unique offload slugs", async () => {
+  const queue = new BlockWriteQueue();
+  const dailyPath = "2026-12-01.md";
+  const baseMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const at = (h: number, m: number) => baseMs + (h * 60 + m) * 60_000;
+  const toMin = (ms: number) => Math.floor((ms - baseMs) / 60_000);
+
+  const longConclusion = "Implemented full incremental indexing pipeline ".repeat(5).trim();
+  assert.ok(longConclusion.length > 120);
+  const port = new MemoryJournalTextPort({
+    [dailyPath]: "# 2026-12-01\n- DOING Long summary task ^blk-long\n",
+  });
+  const sess: CollectedSession = {
+    sessionId: "sess-long-concise-1",
+    provider: "claude",
+    title: "Long summary task",
+    status: "completed",
+    boundBlockId: "blk-long",
+    startedAtEpochMs: at(9, 0),
+    lastActiveAtEpochMs: at(9, 15),
+    activeMinutes: 15,
+    usage: { totalTokens: 12_000 },
+    rounds: [
+      { roundNumber: 1, userPrompt: "run", taskSummary: "Build", conclusion: longConclusion, toolCalls: [] },
+      { roundNumber: 2, userPrompt: "verify", taskSummary: "", conclusion: "", toolCalls: [] },
+    ],
+    toolCalls: [],
+  };
+
+  for (let i = 0; i < 3; i += 1) {
+    await syncSessionToJournal(queue, port, dailyPath, sess, {
+      verbosity: "concise",
+      recordAllRounds: true,
+      minutesOfDayFromEpoch: toMin,
+    });
+  }
+  const md = port.snapshot(dailyPath)!;
+  const conclusionBullets = md.split("\n").filter((l) => l.includes("- 💬 "));
+  assert.equal(conclusionBullets.length, 2, "repeated concise resyncs must not duplicate truncated or fallback - 💬 lines");
+
+  // Long sessionIds sharing a >48-char prefix must produce distinct offload paths
+  const prefix = "11111111-2222-3333-4444-555555555555-extra-padding-shared";
+  const offloadPort = new MemoryJournalTextPort({ [dailyPath]: "# 2026-12-01\n" });
+  const makeLongReplySess = (suffix: string): CollectedSession => ({
+    sessionId: `${prefix}-${suffix}`,
+    provider: "claude",
+    title: "Shared long reply",
+    status: "completed",
+    startedAtEpochMs: at(10, 0),
+    lastActiveAtEpochMs: at(10, 10),
+    activeMinutes: 10,
+    usage: {},
+    rounds: [{
+      roundNumber: 1,
+      userPrompt: "write",
+      taskSummary: "Write",
+      conclusion: "Done",
+      assistantReply: `Reply ${suffix} ` + "x".repeat(1_500),
+      toolCalls: [],
+    }],
+    toolCalls: [],
+  });
+  const o1 = await syncSessionToJournal(queue, offloadPort, dailyPath, makeLongReplySess("sub1"), {
+    maxInlineReplyChars: 200,
+    minutesOfDayFromEpoch: toMin,
+  });
+  const o2 = await syncSessionToJournal(queue, offloadPort, dailyPath, makeLongReplySess("sub2"), {
+    maxInlineReplyChars: 200,
+    minutesOfDayFromEpoch: toMin,
+  });
+  assert.equal(o1.ok, true);
+  assert.equal(o2.ok, true);
+  if (!o1.ok || !o2.ok) throw new Error("expected offload syncs to succeed");
+  assert.equal(o1.offloadedPaths.length, 1);
+  assert.equal(o2.offloadedPaths.length, 1);
+  assert.notEqual(o1.offloadedPaths[0], o2.offloadedPaths[0]);
+});

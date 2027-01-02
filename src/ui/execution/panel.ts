@@ -266,6 +266,7 @@ export function mountExecutionPanel(
   const dispatch = (input: ExecutionApplicationIntent): void => {
     const key = pendingKey(input);
     if (pending.has(key) || destroyed) return;
+    if (input.type !== "delete-clock") clearDeleteActivation(false);
     const requestedAt = port.now();
     const context = input.type === "clock-out"
       ? executionClockOutContext(execution?.focused, requestedAt)
@@ -276,8 +277,10 @@ export function mountExecutionPanel(
     pending.add(key);
     render();
     void port.dispatch(input).then((outcome) => {
+      if (destroyed) return;
       showFeedback(port.outcomeFeedback(outcome, context));
     }, (error: unknown) => {
+      if (destroyed) return;
       showFeedback({
         message: options.messages.t("execution", "error.generic"),
         level: "warning",
@@ -285,23 +288,27 @@ export function mountExecutionPanel(
       options.onError?.(error);
     }).finally(() => {
       pending.delete(key);
-      render();
+      if (!destroyed) render();
     });
   };
 
   const refreshExecution = (): void => {
     if (pending.has("refresh") || destroyed) return;
+    clearDeleteActivation(false);
     pending.add("refresh");
     feedback.hidden = true;
     feedback.textContent = "";
+    delete feedback.dataset.kind;
     render();
     void Promise.resolve().then(() => port.refresh()).then((snapshot) => {
+      if (destroyed) return;
       const recovered = snapshot.status === "ready";
       showFeedback({
         message: options.messages.t("execution", recovered ? "notice.refreshed" : "error.refresh"),
         level: recovered ? "info" : "warning",
       });
     }, (error: unknown) => {
+      if (destroyed) return;
       showFeedback({
         message: options.messages.t("execution", "error.refresh"),
         level: "warning",
@@ -309,7 +316,7 @@ export function mountExecutionPanel(
       options.onError?.(error);
     }).finally(() => {
       pending.delete("refresh");
-      render();
+      if (!destroyed) render();
     });
   };
 
@@ -317,6 +324,7 @@ export function mountExecutionPanel(
     const now = port.now();
     if (!deleteActivation
       || deleteActivation.key !== clock.targetKey
+      || now < deleteActivation.epochMs
       || now - deleteActivation.epochMs > DELETE_CONFIRMATION_WINDOW_MS) {
       clearDeleteActivation(false);
       deleteActivation = Object.freeze({ key: clock.targetKey, epochMs: now });
@@ -372,11 +380,14 @@ export function mountExecutionPanel(
           ownerId: task.ownerId,
           sourceOrder: task.sourceOrder,
         }, task.label).then((result) => {
+          if (destroyed) return;
           showFeedback({
             message: options.messages.t("execution", result.kind === "copied" ? "notice.taskLinkCopied" : "error.copyTaskLink"),
             level: result.kind === "copied" ? "info" : "warning",
           });
-        }).catch(options.onError);
+        }).catch((error: unknown) => {
+          if (!destroyed) options.onError?.(error);
+        });
       } } : {}),
       navigateTask: (target, location) => void Promise.resolve(port.navigateTask(target, location)).catch(options.onError),
       requestDelete,
@@ -395,13 +406,16 @@ export function mountExecutionPanel(
       ...(port.copyTaskLink ? {
         copyTaskLink: (target: { readonly path: string; readonly ownerId: string; readonly sourceOrder: number }, label: string) => {
           void port.copyTaskLink!(target, label).then((result) => {
+            if (destroyed) return;
             showFeedback({
               message: options.messages.t("execution", result.kind === "copied"
                 ? "notice.taskLinkCopied"
                 : "error.copyTaskLink"),
               level: result.kind === "copied" ? "info" : "warning",
             });
-          }).catch(options.onError);
+          }).catch((error: unknown) => {
+            if (!destroyed) options.onError?.(error);
+          });
         },
       } : {}),
       ...(port.insertPrimaryPlan
@@ -461,6 +475,9 @@ export function mountExecutionPanel(
 
   const unsubscribeExecution = port.subscribeExecution((snapshot) => {
     execution = snapshot;
+    if (deleteActivation && snapshot.focused?.clock.targetKey !== deleteActivation.key) {
+      clearDeleteActivation(true);
+    }
     render();
   });
   const unsubscribePlan = port.subscribePlan((snapshot) => {

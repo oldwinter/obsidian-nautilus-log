@@ -794,3 +794,55 @@ test("an entered commit settles on unload without stale publication or a false r
   assert.equal(port.saveCount, 0);
   assert.equal(coordinator.snapshot.status, "stopped");
 });
+
+test("advance-progress completing the active task clears task POMO, and disableExecution succeeds after external CLOCK close", async () => {
+  const advanceRuntime = harness({
+    states: [active(), active("task-a", 1_000, CLOCK_A, 2), idle(3)],
+    receipts: [commitReceipt("advance-to-done", "advance-progress", "applied")],
+    data: pluginData({ task: 500 }),
+  });
+  await advanceRuntime.coordinator.start();
+  const advanceOutcome = await advanceRuntime.coordinator.dispatchMutation(
+    mutation("advance-to-done", "advance-progress"),
+  );
+  assert.equal(advanceOutcome.outcome, "applied");
+  assert.equal(advanceRuntime.store.data.taskPomoStartEpochMs, null);
+
+  // External CLOCK close between disableExecution scan (active) and close attempt (idle) returns
+  // confirmed-no-op("already-idle") -> already-applied + idle; disableExecution must still persist off.
+  const disableRuntime = harness({
+    states: [active(), active("task-a", 1_000, CLOCK_A, 2), idle(3), idle(4)],
+    receipts: [],
+    data: pluginData({ task: 500, standalone: 400 }),
+  });
+  await disableRuntime.coordinator.start();
+  let prepareCloseCalled = 0;
+  const disableOutcome = await disableRuntime.coordinator.disableExecution({
+    intentId: "disable-externally-closed",
+    prepareClose: () => {
+      prepareCloseCalled += 1;
+      return { kind: "confirmed-no-op", reason: "already-idle" };
+    },
+  });
+  assert.equal(prepareCloseCalled, 1);
+  assert.equal(disableOutcome.outcome, "applied");
+  assert.equal(disableRuntime.store.data.settings.executionEnabled, false);
+  assert.equal(disableRuntime.store.data.taskPomoStartEpochMs, null);
+  assert.equal(disableRuntime.store.data.standalonePomoStartEpochMs, null);
+
+  // External CLOCK open while standalone POMO is running followed by confirmed-no-op("already-focused")
+  // must clear stale standalone POMO.
+  const alreadyFocusedRuntime = harness({
+    states: [idle(), active("task-a", 1_000, CLOCK_A, 2), active("task-a", 1_000, CLOCK_A, 3)],
+    receipts: [],
+    data: pluginData({ standalone: 400 }),
+  });
+  await alreadyFocusedRuntime.coordinator.start();
+  assert.equal(alreadyFocusedRuntime.store.data.standalonePomoStartEpochMs, 400);
+  const focusedOutcome = await alreadyFocusedRuntime.coordinator.dispatchMutation({
+    ...mutation("focus-already", "clock-in"),
+    prepare: () => ({ kind: "confirmed-no-op", reason: "already-focused" }),
+  });
+  assert.equal(focusedOutcome.outcome, "already-applied");
+  assert.equal(alreadyFocusedRuntime.store.data.standalonePomoStartEpochMs, null);
+});

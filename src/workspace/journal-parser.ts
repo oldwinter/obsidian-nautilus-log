@@ -224,7 +224,8 @@ export function parseJournalDocument(path: string, markdown: string): JournalDoc
   let openFence: { char: "`" | "~"; length: number; insideTask: boolean } | undefined;
 
   for (let lineNumber = frontmatterEndLine + 1; lineNumber < lines.length; lineNumber += 1) {
-    const line = lines[lineNumber]!;
+    const rawLine = lines[lineNumber]!;
+    const line = lineNumber === 0 && rawLine.startsWith("\uFEFF") ? rawLine.slice(1) : rawLine;
     if (openFence) {
       if (openFence.insideTask && taskStack.length > 0) {
         extendStackEndLines(taskStack, lineNumber);
@@ -564,14 +565,17 @@ export function extractInnerTrackSpansFromJournal(
         cutoffMin > 0 && task.timeRange.endMinutes < cutoffMin
           ? task.timeRange.endMinutes + 1440
           : task.timeRange.endMinutes;
+      const dayEndMinute = 1440 + cutoffMin;
       const effectiveEnd =
         mappedEnd > startMinutes
           ? mappedEnd
           : task.timeRange.endMinutes < task.timeRange.startMinutes
             ? cutoffMin > 0
-              ? task.timeRange.endMinutes + 1440
+              ? Math.min(dayEndMinute, task.timeRange.endMinutes + 1440)
               : 1440
-            : mappedEnd;
+            : cutoffMin > 0 && task.timeRange.startMinutes < cutoffMin && task.timeRange.endMinutes >= cutoffMin
+              ? dayEndMinute
+              : mappedEnd;
       if (effectiveEnd > startMinutes) {
         spans.push(
           Object.freeze({

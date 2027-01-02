@@ -112,6 +112,18 @@ function parseDateKeyWindow(
   return Object.freeze({ startMs, endMs });
 }
 
+function sessionOverlapsDayWindow(
+  session: DeduplicatedSession,
+  startMs: number,
+  endMs: number,
+): boolean {
+  const intervals = extractSessionIntervals(session);
+  if (intervals.length > 0) {
+    return intervals.some((iv) => Math.min(endMs, iv.endMs) > Math.max(startMs, iv.startMs));
+  }
+  return session.lastActiveAtEpochMs >= startMs && session.lastActiveAtEpochMs < endMs;
+}
+
 function sessionMatchesQuery(session: DeduplicatedSession, lowerQuery: string): boolean {
   if (!lowerQuery) return true;
   if (session.sessionId.toLowerCase().includes(lowerQuery)) return true;
@@ -253,28 +265,52 @@ export class AgentDeckRuntime {
     );
   }
 
-  sessionsForDateKey(dateKey: string): readonly DeduplicatedSession[] {
+  #resolveWindowForDateKey(
+    dateKey: string,
+  ): Readonly<{ readonly startMs: number; readonly endMs: number }> | undefined {
     const entry =
       this.#snapshot.fourteenDayHistory.find((day) => day.dateKey === dateKey)
       ?? this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
-    const window = entry
-      ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
-      : parseDateKeyWindow(dateKey, this.#cutoffHour());
+    if (entry) {
+      return { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) };
+    }
+    if (this.#deps.dayStartEpochMs) {
+      const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(dateKey.trim());
+      if (!match) return undefined;
+      const targetUtcMs = Date.UTC(
+        Number.parseInt(match[1]!, 10),
+        Number.parseInt(match[2]!, 10) - 1,
+        Number.parseInt(match[3]!, 10),
+      );
+      const todayStart = this.#dayStart(this.#now());
+      const todayKey = this.#dateKey(todayStart);
+      const todayMatch = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(todayKey.trim());
+      if (todayMatch) {
+        const todayUtcMs = Date.UTC(
+          Number.parseInt(todayMatch[1]!, 10),
+          Number.parseInt(todayMatch[2]!, 10) - 1,
+          Number.parseInt(todayMatch[3]!, 10),
+        );
+        const offsetDays = Math.round((targetUtcMs - todayUtcMs) / 86_400_000);
+        const startMs = this.#shiftDay(todayStart, offsetDays);
+        return { startMs, endMs: this.#nextDayStart(startMs) };
+      }
+    }
+    return parseDateKeyWindow(dateKey, this.#cutoffHour());
+  }
+
+  sessionsForDateKey(dateKey: string): readonly DeduplicatedSession[] {
+    const window = this.#resolveWindowForDateKey(dateKey);
     if (!window) return Object.freeze([]);
     return Object.freeze(
-      this.#snapshot.allSessions.filter(
-        (s) => s.lastActiveAtEpochMs >= window.startMs && s.startedAtEpochMs < window.endMs,
+      this.#snapshot.allSessions.filter((s) =>
+        sessionOverlapsDayWindow(s, window.startMs, window.endMs),
       ),
     );
   }
 
   innerTrackSpansForDateKey(dateKey: string): readonly InnerTrackSpan[] {
-    const entry =
-      this.#snapshot.fourteenDayHistory.find((day) => day.dateKey === dateKey)
-      ?? this.#snapshot.sevenDayHistory.find((day) => day.dateKey === dateKey);
-    const window = entry
-      ? { startMs: entry.dayStartEpochMs, endMs: this.#nextDayStart(entry.dayStartEpochMs) }
-      : parseDateKeyWindow(dateKey, this.#cutoffHour());
+    const window = this.#resolveWindowForDateKey(dateKey);
     if (!window) return Object.freeze([]);
     return this.#toInnerTrackSpans(this.sessionsForDateKey(dateKey), window.startMs, window.endMs);
   }
@@ -404,6 +440,7 @@ export class AgentDeckRuntime {
       endHour: settings.customEndHour,
       cutoffHour: settings.dayCutoffHour,
     });
+    const dayEndMinute = 1440 + cutoffConfig.cutoffHour * 60;
     return computeSwimlaneTracks(
       sessions,
       this.#deps.humanBlocks ? this.#deps.humanBlocks() : [],
@@ -412,9 +449,11 @@ export class AgentDeckRuntime {
         dayEndEpochMs: todayEndEpochMs,
         cutoffHour: cutoffConfig.cutoffHour,
         startMinutes: cutoffConfig.cutoffHour * 60,
-        endMinutes: 1440 + cutoffConfig.cutoffHour * 60,
+        endMinutes: dayEndMinute,
         epochMsToMinute: (epochMs) =>
-          mapToExtendedDayMinute(this.#minutesOfDay(epochMs), cutoffConfig),
+          epochMs >= todayEndEpochMs
+            ? dayEndMinute
+            : mapToExtendedDayMinute(this.#minutesOfDay(epochMs), cutoffConfig),
       },
     );
   }
@@ -507,102 +546,114 @@ export class AgentDeckRuntime {
   }
 
   async #executeScan(): Promise<AgentDeckRuntimeSnapshot> {
-    const settings = this.#deps.getSettings();
-    const nowEpochMs = this.#now();
-    const todayStartEpochMs = this.#dayStart(nowEpochMs);
-    const todayEndEpochMs = this.#nextDayStart(todayStartEpochMs);
     this.#snapshot = Object.freeze({ ...this.#snapshot, scanning: true });
     this.#emit();
 
-    const collectors = createCollectorRegistry(settings.customAcpProviders);
-    const installedProviders = await detectInstalledProviders(
-      this.#deps.host,
-      settings.customAcpProviders,
-      settings.primaryAgents,
-    );
-    const installedIds = new Set<AgentProviderId>(
-      installedProviders.filter((p) => p.installed).map((p) => p.catalog.id),
-    );
-    // Scan at least 8 calendar days so the 7-day delta averages 7 FULL prior days!
-    const effectiveHistoryWindow = Math.max(8, settings.historyWindowDays);
-    const windows = resolveCollectorScanWindows(
-      collectors.filter((c) => installedIds.has(c.catalog.id)),
-      settings.primaryAgents,
-      todayStartEpochMs,
-      effectiveHistoryWindow,
-    );
+    let completed = false;
+    try {
+      const settings = this.#deps.getSettings();
+      const nowEpochMs = this.#now();
+      const todayStartEpochMs = this.#dayStart(nowEpochMs);
+      const todayEndEpochMs = this.#nextDayStart(todayStartEpochMs);
 
-    const results = await Promise.all(
-      windows.map((win) =>
-        win.collector
-          .scan(this.#deps.host, {
-            nowEpochMs,
-            sinceEpochMs: win.sinceEpochMs,
-            cursorStore: this.#cursorStore,
-          })
-          .catch((error) =>
-            Object.freeze({
-              provider: win.collector.catalog.id,
-              installed: true,
-              sessions: Object.freeze([]),
-              scannedFiles: 0,
-              durationMs: 0,
-              warning: error instanceof Error ? error.message : String(error),
-            }),
-          ),
-      ),
-    );
+      const collectors = createCollectorRegistry(settings.customAcpProviders);
+      const installedProviders = await detectInstalledProviders(
+        this.#deps.host,
+        settings.customAcpProviders,
+        settings.primaryAgents,
+      );
+      const installedIds = new Set<AgentProviderId>(
+        installedProviders.filter((p) => p.installed).map((p) => p.catalog.id),
+      );
+      // Scan at least 8 calendar days so the 7-day delta averages 7 FULL prior days!
+      const effectiveHistoryWindow = Math.max(8, settings.historyWindowDays);
+      const fullHistorySince = this.#shiftDay(todayStartEpochMs, -(effectiveHistoryWindow - 1));
+      const windows = resolveCollectorScanWindows(
+        collectors.filter((c) => installedIds.has(c.catalog.id)),
+        settings.primaryAgents,
+        todayStartEpochMs,
+        effectiveHistoryWindow,
+        fullHistorySince,
+      );
 
-    if (this.#disposed) return this.#snapshot;
+      const results = await Promise.all(
+        windows.map((win) =>
+          win.collector
+            .scan(this.#deps.host, {
+              nowEpochMs,
+              sinceEpochMs: win.sinceEpochMs,
+              cursorStore: this.#cursorStore,
+            })
+            .catch((error) =>
+              Object.freeze({
+                provider: win.collector.catalog.id,
+                installed: true,
+                sessions: Object.freeze([]),
+                scannedFiles: 0,
+                durationMs: 0,
+                warning: error instanceof Error ? error.message : String(error),
+              }),
+            ),
+        ),
+      );
 
-    // Prune cursor/session entries older than the active history window to keep long-lived heap bounded
-    const pruneCutoffMs = this.#shiftDay(todayStartEpochMs, -(effectiveHistoryWindow + 1));
-    this.#cursorStore.pruneStale(pruneCutoffMs);
+      if (this.#disposed) return this.#snapshot;
 
-    const rawSessions = results.flatMap((r) => [...r.sessions]);
-    const warnings = results
-      .map((r) => r.warning)
-      .filter((w): w is string => typeof w === "string" && w.length > 0);
+      // Prune cursor/session entries older than the active history window to keep long-lived heap bounded
+      const pruneCutoffMs = this.#shiftDay(todayStartEpochMs, -(effectiveHistoryWindow + 1));
+      this.#cursorStore.pruneStale(pruneCutoffMs);
 
-    const dedup = deduplicateCollectedSessions(rawSessions);
-    // Compute 8 calendar days: prior 7 FULL days (`slice(0, 7)`) for 7-day baseline, latest 7 days (`slice(1)`) for UI pills
-    const eightDayHistory = this.#buildHistoryDays(dedup.sessions, todayStartEpochMs, 8);
-    const previousSevenFullDays = eightDayHistory.slice(0, 7).map((d) => d.activeMinutes);
-    const sevenDayHistory = Object.freeze(eightDayHistory.slice(1));
-    const dayMetrics = computeAgentDeckDayMetrics(dedup.sessions, {
-      dayStartEpochMs: todayStartEpochMs,
-      dayEndEpochMs: todayEndEpochMs,
-      previousSevenDayDailyMinutes: previousSevenFullDays,
-      hourOfEpochMs: (ms) => Math.floor(this.#minutesOfDay(ms) / 60),
-    });
-    const todaySessions = Object.freeze(
-      dedup.sessions.filter(
-        (s) => s.lastActiveAtEpochMs >= todayStartEpochMs && s.startedAtEpochMs < todayEndEpochMs,
-      ),
-    );
-    const innerTrackSpans = this.#toInnerTrackSpans(todaySessions, todayStartEpochMs, todayEndEpochMs);
-    const fourteenDayHistory = this.#buildFourteenDayHistory(dedup.sessions, todayStartEpochMs);
-    const swimlaneTracks = this.#buildSwimlaneTracks(
-      todaySessions,
-      todayStartEpochMs,
-      todayEndEpochMs,
-    );
+      const rawSessions = results.flatMap((r) => [...r.sessions]);
+      const warnings = results
+        .map((r) => r.warning)
+        .filter((w): w is string => typeof w === "string" && w.length > 0);
 
-    this.#snapshot = Object.freeze({
-      scanning: false,
-      lastScanEpochMs: nowEpochMs,
-      deduplicatedCount: dedup.deduplicatedCount,
-      installedProviders,
-      allSessions: dedup.sessions,
-      todaySessions,
-      dayMetrics,
-      innerTrackSpans,
-      sevenDayHistory,
-      fourteenDayHistory,
-      swimlaneTracks,
-      warnings: Object.freeze(warnings),
-    });
-    this.#emit();
-    return this.#snapshot;
+      const dedup = deduplicateCollectedSessions(rawSessions);
+      // Compute 8 calendar days: prior 7 FULL days (`slice(0, 7)`) for 7-day baseline, latest 7 days (`slice(1)`) for UI pills
+      const eightDayHistory = this.#buildHistoryDays(dedup.sessions, todayStartEpochMs, 8);
+      const previousSevenFullDays = eightDayHistory.slice(0, 7).map((d) => d.activeMinutes);
+      const sevenDayHistory = Object.freeze(eightDayHistory.slice(1));
+      const dayMetrics = computeAgentDeckDayMetrics(dedup.sessions, {
+        dayStartEpochMs: todayStartEpochMs,
+        dayEndEpochMs: todayEndEpochMs,
+        previousSevenDayDailyMinutes: previousSevenFullDays,
+        hourOfEpochMs: (ms) => Math.floor(this.#minutesOfDay(ms) / 60),
+      });
+      const todaySessions = Object.freeze(
+        dedup.sessions.filter((s) =>
+          sessionOverlapsDayWindow(s, todayStartEpochMs, todayEndEpochMs),
+        ),
+      );
+      const innerTrackSpans = this.#toInnerTrackSpans(todaySessions, todayStartEpochMs, todayEndEpochMs);
+      const fourteenDayHistory = this.#buildFourteenDayHistory(dedup.sessions, todayStartEpochMs);
+      const swimlaneTracks = this.#buildSwimlaneTracks(
+        todaySessions,
+        todayStartEpochMs,
+        todayEndEpochMs,
+      );
+
+      this.#snapshot = Object.freeze({
+        scanning: false,
+        lastScanEpochMs: nowEpochMs,
+        deduplicatedCount: dedup.deduplicatedCount,
+        installedProviders,
+        allSessions: dedup.sessions,
+        todaySessions,
+        dayMetrics,
+        innerTrackSpans,
+        sevenDayHistory,
+        fourteenDayHistory,
+        swimlaneTracks,
+        warnings: Object.freeze(warnings),
+      });
+      completed = true;
+      this.#emit();
+      return this.#snapshot;
+    } finally {
+      if (!completed && this.#snapshot.scanning) {
+        this.#snapshot = Object.freeze({ ...this.#snapshot, scanning: false });
+        if (!this.#disposed) this.#emit();
+      }
+    }
   }
 }

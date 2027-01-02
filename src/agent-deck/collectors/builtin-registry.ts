@@ -94,10 +94,12 @@ export function resolveCollectorScanWindows(
   primaryAgents: readonly AgentProviderId[],
   todayStartEpochMs: number,
   historyDays: number,
+  fullHistorySinceEpochMs?: number,
 ): readonly CollectorScanWindow[] {
   const primaries = new Set(normalizePrimaryAgents(primaryAgents));
   const safeDays = Math.max(1, Math.min(365, Math.floor(historyDays)));
-  const fullHistorySince = todayStartEpochMs - (safeDays - 1) * 86_400_000;
+  const fullHistorySince =
+    fullHistorySinceEpochMs ?? (todayStartEpochMs - (safeDays - 1) * 86_400_000);
 
   return Object.freeze(
     collectors.map((collector) => {

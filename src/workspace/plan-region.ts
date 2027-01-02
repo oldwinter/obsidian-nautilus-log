@@ -157,30 +157,40 @@ function markersOutsideFences(content: string): readonly Marker[] {
   const markers: Marker[] = [];
   let fenceCharacter: "`" | "~" | undefined;
   let fenceLength = 0;
+  let fenceCloseMaxIndent = 3;
 
   let index = 0;
   for (const line of iteratePhysicalLines(content)) {
     const allowBom = index === 0;
     index += 1;
+    const scanText = allowBom && line.text.startsWith("\uFEFF") ? line.text.slice(1) : line.text;
     if (fenceCharacter) {
-      const close = /^ {0,3}(`+|~+)[ \t]*$/.exec(line.text);
-      if (close && close[1]![0] === fenceCharacter && close[1]!.length >= fenceLength) {
+      const close = /^( *)(`+|~+)[ \t]*$/.exec(scanText);
+      if (
+        close
+        && close[1]!.length <= fenceCloseMaxIndent
+        && close[2]![0] === fenceCharacter
+        && close[2]!.length >= fenceLength
+      ) {
         fenceCharacter = undefined;
         fenceLength = 0;
+        fenceCloseMaxIndent = 3;
       }
       continue;
     }
 
-    const openFence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.text);
+    const openFence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(scanText);
     if (openFence && !(openFence[1]![0] === "`" && openFence[2]!.includes("`"))) {
       fenceCharacter = openFence[1]![0] as "`" | "~";
       fenceLength = openFence[1]!.length;
+      fenceCloseMaxIndent = 3;
       continue;
     }
-    const listFence = /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+(`{3,}|~{3,})(.*)$/.exec(line.text);
-    if (listFence && !(listFence[1]![0] === "`" && listFence[2]!.includes("`"))) {
-      fenceCharacter = listFence[1]![0] as "`" | "~";
-      fenceLength = listFence[1]!.length;
+    const listFence = /^( {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)(`{3,}|~{3,})(.*)$/.exec(scanText);
+    if (listFence && !(listFence[2]![0] === "`" && listFence[3]!.includes("`"))) {
+      fenceCharacter = listFence[2]![0] as "`" | "~";
+      fenceLength = listFence[2]!.length;
+      fenceCloseMaxIndent = listFence[1]!.length + 3;
       continue;
     }
 
