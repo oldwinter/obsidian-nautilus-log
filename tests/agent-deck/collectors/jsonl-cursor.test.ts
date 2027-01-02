@@ -62,3 +62,26 @@ test("IncrementalJsonlCursorStore skips unchanged files, reads only appended byt
   assert.equal(allAfterTrunc.length, 1);
   assert.equal(allAfterTrunc[0]!.sessionId, "s1-rotated");
 });
+
+test("scanJsonlIncremental detects same-size overwrites with newer mtimeMs and parses complete trailing line without newline", async () => {
+  const host = new MemoryHostPort({ homedir: "/home/u" });
+  const store = new IncrementalJsonlCursorStore();
+  const file = "/home/u/.claude/projects/p1/same-size.jsonl";
+
+  // 1. Complete JSON line without trailing newline is parsed immediately
+  const firstPayload = JSON.stringify({ sessionId: "s-eq", role: "user", content: "Prompt AAAA" });
+  host.setFile(file, firstPayload, 1_000);
+  const r1 = await scanJsonlIncremental(host, file, store);
+  assert.equal(r1.records.length, 1);
+  assert.equal(r1.records[0]!.content, "Prompt AAAA");
+
+  // 2. Same-byte-length overwrite with newer mtimeMs resets offset and re-reads updated content
+  const secondPayload = JSON.stringify({ sessionId: "s-eq", role: "user", content: "Prompt BBBB" });
+  assert.equal(secondPayload.length, firstPayload.length);
+  host.setFile(file, secondPayload, 2_000);
+  const r2 = await scanJsonlIncremental(host, file, store);
+  assert.equal(r2.changed, true);
+  assert.equal(r2.truncated, true);
+  assert.equal(r2.records.length, 1);
+  assert.equal(r2.records[0]!.content, "Prompt BBBB");
+});

@@ -80,7 +80,7 @@ export class TimeContinuity {
         observed,
         measuredWallEpochMs,
         divergenceMs,
-        measuredElapsedAvailable: true,
+        measuredElapsedAvailable: reason !== "monotonic-backwards",
       });
     } else {
       this.#state = Object.freeze({ kind: "trusted", sample: observed });
@@ -106,7 +106,10 @@ export class TimeContinuity {
 
   resolve(choice: TimeRecoveryChoice): ClockSample {
     const sample = this.previewResolution(choice);
-    this.#state = Object.freeze({ kind: "trusted", sample });
+    // Reanchor continuity to the currently observed wall/monotonic pair so subsequent
+    // observe() checks measure forward from the live system clock instead of looping.
+    const observed = this.#state?.kind === "time-review-required" ? this.#state.observed : sample;
+    this.#state = Object.freeze({ kind: "trusted", sample: observed });
     return sample;
   }
 
@@ -153,6 +156,7 @@ export class ExecutionTicker {
   readonly #refreshMilliseconds: number;
   #timer: TimerHandle | undefined;
   #active = false;
+  #generation = 0;
   #lastRefreshMonotonicMs = 0;
 
   constructor(
@@ -180,13 +184,14 @@ export class ExecutionTicker {
   start(): void {
     if (this.#active) return;
     this.#active = true;
+    const generation = ++this.#generation;
     const sample = this.#clock.sample();
     this.#lastRefreshMonotonicMs = sample.monotonicMs;
     try {
       this.#callbacks.onRefresh("startup-all-logbooks", sample);
-      if (this.#active) this.#schedule();
+      if (this.#active && this.#generation === generation) this.#schedule(generation);
     } catch (error) {
-      this.#active = false;
+      if (this.#generation === generation) this.#active = false;
       throw error;
     }
   }
@@ -194,26 +199,29 @@ export class ExecutionTicker {
   stop(): void {
     if (!this.#active) return;
     this.#active = false;
+    this.#generation += 1;
     if (this.#timer !== undefined) this.#clock.clearTimeout(this.#timer);
     this.#timer = undefined;
   }
 
-  #schedule(): void {
+  #schedule(generation: number): void {
     this.#timer = this.#clock.setTimeout(() => {
+      if (!this.#active || this.#generation !== generation) return;
       this.#timer = undefined;
       const sample = this.#clock.sample();
       try {
         this.#callbacks.onTick(sample);
         if (this.#active
+          && this.#generation === generation
           && sample.monotonicMs - this.#lastRefreshMonotonicMs >= this.#refreshMilliseconds) {
           this.#lastRefreshMonotonicMs = sample.monotonicMs;
           this.#callbacks.onRefresh("relevant-tasks", sample);
         }
       } catch (error) {
-        this.#active = false;
+        if (this.#generation === generation) this.#active = false;
         throw error;
       }
-      if (this.#active) this.#schedule();
+      if (this.#active && this.#generation === generation) this.#schedule(generation);
     }, this.#tickMilliseconds);
   }
 }

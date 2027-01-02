@@ -602,17 +602,55 @@ function estimateBlockTokens(lines: readonly string[]): number {
       }
       continue;
     }
+    if (i === 0) {
+      // On the task title line, require an explicit `tok`/`token` unit so prose like "2M rows" is never miscounted.
+      const titleTokenMatch =
+        /(?:^|[\s·(])([0-9]+(?:\.[0-9]+)?)\s*([kKmMbB])\s*tok(?:ens?)?(?=$|[\s.,，。；;)📌])/.exec(
+          line,
+        );
+      if (titleTokenMatch?.[1] && titleTokenMatch[2]) {
+        const value = Number.parseFloat(titleTokenMatch[1]);
+        const unit = titleTokenMatch[2].toLowerCase();
+        const mult = unit === "b" ? 1_000_000_000 : unit === "m" ? 1_000_000 : 1_000;
+        nonTimingSum += Math.round(value * mult);
+      }
+      continue;
+    }
     const tokenMatch =
-      /(?:^|[\s·(])([0-9]+(?:\.[0-9]+)?)(?:([kK]|M)(?:\s*tok(?:ens?)?)?|m\s*tok(?:ens?)?)(?=$|[\s.,，。；;)📌])/.exec(
+      /(?:^|[\s·(])([0-9]+(?:\.[0-9]+)?)(?:([kK]|M|B)(?:\s*tok(?:ens?)?)?|[mb]\s*tok(?:ens?)?)(?=$|[\s.,，。；;)📌])/.exec(
         line,
       );
     if (tokenMatch?.[1]) {
       const value = Number.parseFloat(tokenMatch[1]);
-      const unit = (tokenMatch[2] ?? "m").toLowerCase();
-      nonTimingSum += Math.round(value * (unit === "m" ? 1_000_000 : 1_000));
+      const unit = (tokenMatch[2] ?? (tokenMatch[0].toLowerCase().includes("b") ? "b" : "m")).toLowerCase();
+      const mult = unit === "b" ? 1_000_000_000 : unit === "m" ? 1_000_000 : 1_000;
+      nonTimingSum += Math.round(value * mult);
     }
   }
   return nonTimingSum > 0 ? nonTimingSum : timingSum;
+}
+
+function archiveContainsBlockIdOutsideFences(archiveMarkdown: string, blockId: string): boolean {
+  if (archiveMarkdown.length === 0) return false;
+  const lines = archiveMarkdown.split(/\r?\n/);
+  const pattern = new RegExp(`(?:^|[ \\t]+)\\^${escapeRegExp(blockId)}[ \\t]*$`);
+  let openFence: { char: "`" | "~"; length: number } | undefined;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (openFence) {
+      if (isFenceClose(line, openFence.char, openFence.length)) {
+        openFence = undefined;
+      }
+      continue;
+    }
+    const opened = matchFenceOpen(line);
+    if (opened) {
+      openFence = { char: opened.char, length: opened.length };
+      continue;
+    }
+    if (pattern.test(line)) return true;
+  }
+  return false;
 }
 
 function formatArchiveDateHeader(
@@ -809,9 +847,7 @@ export function archiveCompletedAiTasks(
     }
     const alreadyInArchive =
       block.blockId !== undefined
-      && new RegExp(`\\^${escapeRegExp(block.blockId)}[ \\t]*\\r?$`, "m").test(
-        existingArchiveMarkdown,
-      );
+      && archiveContainsBlockIdOutsideFences(existingArchiveMarkdown, block.blockId);
     if (!alreadyInArchive) {
       toArchive.push(block);
       if (block.blockId) archivedBlockIds.push(block.blockId);

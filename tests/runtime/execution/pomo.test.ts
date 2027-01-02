@@ -117,3 +117,13 @@ test("TC-UP-CLK-08-005 POMO threshold changes projection only and never clears t
   assert.equal(projection.overThreshold, true);
   assert.equal(store.data.taskPomoStartEpochMs, 500);
 });
+
+test("concurrent queued PomoController updates compute against latest persisted state without clobbering each other", async () => {
+  const { store, pomo } = await harness({ standalone: 100 });
+  await Promise.all([
+    pomo.afterClockIn(2_000),
+    pomo.stopStandalone(),
+  ]);
+  assert.equal(store.data.taskPomoStartEpochMs, 2_000);
+  assert.equal(store.data.standalonePomoStartEpochMs, null);
+});

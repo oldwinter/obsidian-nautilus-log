@@ -392,3 +392,30 @@ test("GRI-19 a cleared index rebuilds identical identities exclusively from Mark
   assert.deepEqual(access.writes, []);
   index.dispose();
 });
+
+test("leading unclosed --- thematic break and tasks with [[Link|Alias]] after a GFM table stay indexed", async () => {
+  const access = new MemoryAccess();
+  access.files.set("hr.md", [
+    "---",
+    "<!-- nautilus-log:plan/v1 -->",
+    `- [ ] After HR 30m ^${OWNER}`,
+    "  - LOGBOOK::",
+    `    - CLOCK: [2026-08-28 Fri 09:00:00.000 +00:00] ^${CLOCK}`,
+    "<!-- /nautilus-log:plan -->",
+  ].join("\n"));
+  access.files.set("table.md", [
+    "<!-- nautilus-log:plan/v1 -->",
+    "| A | B |",
+    "| --- | --- |",
+    "| 1 | 2 |",
+    "- [ ] Task [[Project|Alias]] 30m ^after-table",
+    "<!-- /nautilus-log:plan -->",
+  ].join("\n"));
+  const index = new WorkspaceIndex(access);
+  const result = await index.rebuild();
+  assert.equal(result.complete, true);
+  assert.equal(index.identity(OWNER).kind, "unique");
+  assert.equal(result.running.length, 1);
+  assert.equal(index.identity("after-table").kind, "unique");
+  index.dispose();
+});

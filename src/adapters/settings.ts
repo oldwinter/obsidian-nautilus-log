@@ -185,7 +185,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
           await this.#dependencies.update({ language: value === "zh" ? "zh" : "en" });
           this.#dependencies.messages.setLocale(value);
           this.#dependencies.onLocaleChanged();
-          this.display();
+          this.#displayIfCurrent(generation);
         })));
 
     this.#select(containerEl, "settings.chartStart", current.chartStartHour, CHART_START,
@@ -200,7 +200,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
           customStartHour: value,
           customEndHour: latest.chartEndHour,
         });
-        if (prevPreset !== "custom") this.display();
+        if (prevPreset !== "custom") this.#displayIfCurrent(generation);
       });
     this.#select(containerEl, "settings.chartEnd", current.chartEndHour, CHART_END,
       (value) => ({ chartEndHour: value }),
@@ -214,7 +214,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
           customStartHour: latest.chartStartHour,
           customEndHour: value,
         });
-        if (prevPreset !== "custom") this.display();
+        if (prevPreset !== "custom") this.#displayIfCurrent(generation);
       });
     this.#text(containerEl, "settings.componentPrefix", current.componentPrefix,
       (value) => ({ componentPrefix: value }), "settings.componentPrefixDesc");
@@ -234,9 +234,11 @@ export class SpiralDaySettingTab extends PluginSettingTab {
           toggle.setDisabled(true);
           this.#run(generation, async () => {
             const accepted = await this.#dependencies.setExecutionEnabled(enabled);
-            toggle.setValue(accepted ? enabled : !enabled);
+            if (generation === this.#displayGeneration) {
+              toggle.setValue(accepted ? enabled : !enabled);
+            }
             this.#dependencies.onExecutionChanged(accepted ? enabled : !enabled);
-            this.display();
+            this.#displayIfCurrent(generation);
           });
         }));
 
@@ -313,7 +315,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
               dayCutoffHour: presetCfg.cutoffHour,
             });
           }
-          this.display();
+          this.#displayIfCurrent(generation);
         })));
 
     new Setting(containerEl)
@@ -354,7 +356,7 @@ export class SpiralDaySettingTab extends PluginSettingTab {
             if (Object.keys(v1Patch).length > 0) {
               await this.#dependencies.update(v1Patch);
             }
-            this.display();
+            this.#displayIfCurrent(generation);
           } else {
             await v2.update({ dayCutoffHour: nextCutoff });
           }
@@ -790,7 +792,12 @@ export class SpiralDaySettingTab extends PluginSettingTab {
         }));
   }
 
-  #run(_generation: number, operation: () => void | Promise<void>): void {
+  #displayIfCurrent(generation: number): void {
+    if (generation === this.#displayGeneration) this.display();
+  }
+
+  #run(generation: number, operation: () => void | Promise<void>): void {
+    if (generation !== this.#displayGeneration) return;
     void Promise.resolve().then(operation).catch(this.#dependencies.onError);
   }
 }

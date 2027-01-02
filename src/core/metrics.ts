@@ -266,6 +266,37 @@ export function extractSessionIntervals(session: CollectedSession): readonly Tim
   return [];
 }
 
+function nextLocalDayBoundary(dayStartEpochMs: number): number {
+  const d = new Date(dayStartEpochMs);
+  return new Date(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate() + 1,
+    d.getHours(),
+    d.getMinutes(),
+    d.getSeconds(),
+    d.getMilliseconds(),
+  ).getTime();
+}
+
+function sessionOverlapsWindow(
+  session: CollectedSession,
+  window: TimeRangeInterval,
+  intervalCache?: ReadonlyMap<CollectedSession, readonly TimeRangeInterval[]>,
+): boolean {
+  const raw = intervalCache?.get(session) ?? extractSessionIntervals(session);
+  if (raw.length > 0) {
+    for (let i = 0; i < raw.length; i += 1) {
+      const iv = raw[i]!;
+      if (Math.min(window.endMs, iv.endMs) > Math.max(window.startMs, iv.startMs)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return session.lastActiveAtEpochMs >= window.startMs && session.lastActiveAtEpochMs < window.endMs;
+}
+
 function clipIntervalsToWindow(
   intervals: readonly TimeRangeInterval[],
   window?: TimeRangeInterval,
@@ -466,6 +497,7 @@ export function combineTaskSessionMetrics(
     const raw = intervalCache?.get(session) ?? extractSessionIntervals(session);
     const clipped = clipIntervalsToWindow(raw, window);
     const fraction = sessionWindowTokenFraction(session, raw, clipped, window);
+    if (window && fraction <= 0 && clipped.length === 0) continue;
 
     for (let j = 0; j < clipped.length; j += 1) {
       allIntervals.push(clipped[j]!);
@@ -521,6 +553,10 @@ export function combineTaskSessionMetrics(
     }
   }
 
+  let matchedSessionCount = 0;
+  for (const acc of byProvider.values()) matchedSessionCount += acc.sessionCount;
+  if (matchedSessionCount === 0) return EMPTY_COMBINED_METRICS;
+
   const dedupActiveMinutes = sumUnionMinutes(allIntervals);
   const cacheDenominator = (hasInput ? inputTokens : 0) + (hasCacheRead ? cacheReadTokens : 0);
   const cacheHitRate =
@@ -551,7 +587,7 @@ export function combineTaskSessionMetrics(
 
   const finalTotal = hasTotal ? totalTokens : null;
   return Object.freeze({
-    sessionCount: sessions.length,
+    sessionCount: matchedSessionCount,
     dedupActiveMinutes,
     inputTokens: hasInput ? inputTokens : null,
     outputTokens: hasOutput ? outputTokens : null,
@@ -615,7 +651,7 @@ function sweepWindowStats(
 export function computeHourlyConcurrencyBuckets(
   sessions: readonly CollectedSession[],
   dayStartEpochMs: number,
-  dayEndEpochMs = dayStartEpochMs + 24 * 3_600_000,
+  dayEndEpochMs = nextLocalDayBoundary(dayStartEpochMs),
   hourOfEpochMs: (epochMs: number) => number = (ms) => new Date(ms).getHours(),
   intervalCache?: ReadonlyMap<CollectedSession, readonly TimeRangeInterval[]>,
 ): readonly HourlyConcurrencyBucket[] {
@@ -721,11 +757,14 @@ export function summarizeSingleSessionWindow(
   const clipped = clipIntervalsToWindow(raw, window);
   const clippedMs = sumSortedDisjointMs(clipped);
   const dedupActiveMinutes = clippedMs > 0 ? Math.round(clippedMs / 60_000) : 0;
+  const fraction = sessionWindowTokenFraction(session, raw, clipped, window);
+  if (fraction <= 0 && clipped.length === 0) {
+    return { dedupActiveMinutes: 0, totalTokens: null };
+  }
   const resolvedTotal = resolvedSessionTotalTokens(session);
   if (resolvedTotal === null) {
     return { dedupActiveMinutes, totalTokens: null };
   }
-  const fraction = sessionWindowTokenFraction(session, raw, clipped, window);
   return {
     dedupActiveMinutes,
     totalTokens: Math.round(resolvedTotal * fraction),
@@ -751,12 +790,13 @@ export function summarizeWindowMetrics(
     const session = sessions[i]!;
     const raw = intervalCache?.get(session) ?? extractSessionIntervals(session);
     const clipped = clipIntervalsToWindow(raw, window);
+    const fraction = sessionWindowTokenFraction(session, raw, clipped, window);
+    if (fraction <= 0 && clipped.length === 0) continue;
     for (let j = 0; j < clipped.length; j += 1) {
       allIntervals.push(clipped[j]!);
     }
     const resolvedTotal = resolvedSessionTotalTokens(session);
     if (resolvedTotal !== null) {
-      const fraction = sessionWindowTokenFraction(session, raw, clipped, window);
       hasTotal = true;
       totalTokens += Math.round(resolvedTotal * fraction);
     }
@@ -884,12 +924,19 @@ export function computeAgentDeckDayMetrics(
   sessions: readonly CollectedSession[],
   options: AgentDeckDayMetricsOptions,
 ): AgentDeckDayMetrics {
-  const dayEndEpochMs = options.dayEndEpochMs ?? (options.dayStartEpochMs + 24 * 3_600_000);
+  const dayEndEpochMs = options.dayEndEpochMs ?? nextLocalDayBoundary(options.dayStartEpochMs);
   const window: TimeRangeInterval = { startMs: options.dayStartEpochMs, endMs: dayEndEpochMs };
-  const todaySessions = sessions.filter(
-    (s) => s.lastActiveAtEpochMs >= options.dayStartEpochMs && s.startedAtEpochMs < dayEndEpochMs,
-  );
-  const combined = combineTaskSessionMetrics(todaySessions, { window });
+  const intervalCache = new Map<CollectedSession, readonly TimeRangeInterval[]>();
+  const todaySessions: CollectedSession[] = [];
+  for (let i = 0; i < sessions.length; i += 1) {
+    const s = sessions[i]!;
+    const raw = extractSessionIntervals(s);
+    intervalCache.set(s, raw);
+    if (sessionOverlapsWindow(s, window, intervalCache)) {
+      todaySessions.push(s);
+    }
+  }
+  const combined = combineTaskSessionMetrics(todaySessions, { window, intervalCache });
   const includeHourlyBuckets = options.includeHourlyBuckets ?? true;
   const hourlyBuckets = includeHourlyBuckets
     ? computeHourlyConcurrencyBuckets(
@@ -897,6 +944,7 @@ export function computeAgentDeckDayMetrics(
         options.dayStartEpochMs,
         dayEndEpochMs,
         options.hourOfEpochMs,
+        intervalCache,
       )
     : EMPTY_HOURLY_BUCKETS;
   const maxConcurrency = includeHourlyBuckets
@@ -1191,22 +1239,24 @@ export function computeFourteenDayHistory(
 
   const overallStartMs = dayWindows[0]!.window.startMs;
   const overallEndMs = dayWindows[dayWindows.length - 1]!.window.endMs;
+  const overallWindow: TimeRangeInterval = { startMs: overallStartMs, endMs: overallEndMs };
   const intervalCache = new Map<CollectedSession, readonly TimeRangeInterval[]>();
   const relevantSessions: CollectedSession[] = [];
   for (let i = 0; i < sessions.length; i += 1) {
     const session = sessions[i]!;
-    if (session.lastActiveAtEpochMs < overallStartMs || session.startedAtEpochMs >= overallEndMs) {
+    const raw = extractSessionIntervals(session);
+    intervalCache.set(session, raw);
+    if (!sessionOverlapsWindow(session, overallWindow, intervalCache)) {
       continue;
     }
     relevantSessions.push(session);
-    intervalCache.set(session, extractSessionIntervals(session));
   }
 
   const points: DailyProviderHistoryPoint[] = [];
   for (let i = 0; i < dayWindows.length; i += 1) {
     const { dateKey, window } = dayWindows[i]!;
     const daySessions = relevantSessions.filter(
-      (s) => s.lastActiveAtEpochMs >= window.startMs && s.startedAtEpochMs < window.endMs,
+      (s) => sessionOverlapsWindow(s, window, intervalCache),
     );
     if (daySessions.length === 0) {
       points.push(
@@ -1389,19 +1439,37 @@ export function computeSwimlaneTracks(
   dayBounds: SwimlaneDayBounds,
 ): readonly SwimlaneTrack[] {
   const dayStartMs = dayBounds.dayStartEpochMs;
-  const dayEndMs = dayBounds.dayEndEpochMs ?? (dayStartMs + 24 * 3_600_000);
+  const dayEndMs = dayBounds.dayEndEpochMs ?? nextLocalDayBoundary(dayStartMs);
   const safeCutoffMin = Math.max(0, Math.min(12, Math.floor(dayBounds.cutoffHour ?? 0))) * 60;
-  const dayDurationMin = Math.max(60, (dayEndMs - dayStartMs) / 60_000);
   const rangeStart = dayBounds.startMinutes ?? safeCutoffMin;
-  const rangeEnd = dayBounds.endMinutes ?? (safeCutoffMin + dayDurationMin);
+  const rangeEnd = dayBounds.endMinutes ?? (safeCutoffMin + 1440);
   if (!Number.isFinite(rangeStart) || !Number.isFinite(rangeEnd) || rangeEnd <= rangeStart) {
     return Object.freeze([]);
   }
 
   const mergeGapMinutes = Math.max(0, dayBounds.mergeGapMinutes ?? 2);
-  const toMinute =
-    dayBounds.epochMsToMinute
-    ?? ((epochMs: number) => safeCutoffMin + (epochMs - dayStartMs) / 60_000);
+  const customToMinute = dayBounds.epochMsToMinute;
+  const startDate = new Date(dayStartMs);
+  const isLocalDayStart =
+    startDate.getHours() * 60 + startDate.getMinutes() === safeCutoffMin
+    && startDate.getSeconds() === 0
+    && startDate.getMilliseconds() === 0;
+  const defaultToMinute = (epochMs: number): number => {
+    if (epochMs >= dayEndMs) return rangeEnd;
+    if (epochMs <= dayStartMs) return rangeStart;
+    if (isLocalDayStart) {
+      const d = new Date(epochMs);
+      const localMin = d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60;
+      return safeCutoffMin > 0 && localMin < safeCutoffMin ? localMin + 1440 : localMin;
+    }
+    return safeCutoffMin + (epochMs - dayStartMs) / 60_000;
+  };
+  const toStartMinute = (epochMs: number): number =>
+    customToMinute ? customToMinute(epochMs) : defaultToMinute(epochMs);
+  const toEndMinute = (epochMs: number): number => {
+    if (epochMs >= dayEndMs) return rangeEnd;
+    return customToMinute ? customToMinute(epochMs) : defaultToMinute(epochMs);
+  };
   const window: TimeRangeInterval = { startMs: dayStartMs, endMs: dayEndMs };
 
   interface MutableAgentLane {
@@ -1414,7 +1482,6 @@ export function computeSwimlaneTracks(
 
   for (let i = 0; i < sessions.length; i += 1) {
     const session = sessions[i]!;
-    if (session.lastActiveAtEpochMs < dayStartMs || session.startedAtEpochMs >= dayEndMs) continue;
     const rawIntervals = extractSessionIntervals(session);
     const clippedIntervals = clipIntervalsToWindow(rawIntervals, window);
     if (clippedIntervals.length === 0) continue;
@@ -1433,8 +1500,11 @@ export function computeSwimlaneTracks(
     let addedForSession = false;
     for (let j = 0; j < clippedIntervals.length; j += 1) {
       const iv = clippedIntervals[j]!;
-      const startMin = toMinute(iv.startMs);
-      const endMin = toMinute(iv.endMs);
+      const startMin = toStartMinute(iv.startMs);
+      let endMin = toEndMinute(iv.endMs);
+      if (endMin <= startMin && iv.endMs > iv.startMs) {
+        endMin = Math.min(rangeEnd, startMin + (iv.endMs - iv.startMs) / 60_000);
+      }
       if (endMin <= rangeStart || startMin >= rangeEnd || endMin <= startMin) continue;
       addedForSession = true;
       lane.pieces.push({

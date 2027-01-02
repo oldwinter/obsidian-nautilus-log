@@ -796,9 +796,15 @@ function synchronousOutsideFenceLines(text: string): readonly SynchronousPhysica
   let pendingTableHeader: SynchronousPhysicalLine | undefined;
   let inTable = false;
   const listContentIndents: number[] = [];
-  for (const line of synchronousPhysicalLines(text)) {
+  const allLines = [...synchronousPhysicalLines(text)];
+  const firstRaw = allLines[0]?.content.startsWith("\uFEFF")
+    ? allLines[0].content.slice(1)
+    : allLines[0]?.content;
+  const closedFrontmatter = firstRaw === "---"
+    && allLines.slice(1).some((candidate) => candidate.content === "---" || candidate.content === "...");
+  for (const line of allLines) {
     const firstContent = firstLine && line.content.startsWith("\uFEFF") ? line.content.slice(1) : line.content;
-    if (firstLine && firstContent === "---") {
+    if (firstLine && closedFrontmatter && firstContent === "---") {
       frontmatter = true;
       firstLine = false;
       continue;
@@ -819,7 +825,10 @@ function synchronousOutsideFenceLines(text: string): readonly SynchronousPhysica
       pendingTableHeader = undefined;
     }
     if (inTable) {
-      if (synchronousTableRow(container.content)) continue;
+      const interruptsTable = /^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]+/.test(container.content)
+        || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(container.content)
+        || /^ {0,3}(?:`{3,}|~{3,})/.test(container.content);
+      if (!interruptsTable && synchronousTableRow(container.content)) continue;
       inTable = false;
     }
     if (container.quoteDepth !== listQuoteDepth) {

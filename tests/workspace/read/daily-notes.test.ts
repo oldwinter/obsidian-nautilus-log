@@ -144,3 +144,19 @@ test("WSR-DN-006 parsing rejects noncanonical and unrelated paths", () => {
   assert.equal(anotherDate.ok, true);
   if (anotherDate.ok) assert.deepEqual(anotherDate.logicalDate, date(2026, 8, 29));
 });
+
+test("century leap-year rules and unsupported Moment token runs (MMMM/DDDD) fail closed", () => {
+  const nonLeapCentury = resolveDailyNotePath(date(1900, 2, 29), DEFAULT_DAILY_NOTE_CONFIGURATION);
+  assert.equal(nonLeapCentury.ok, false);
+  if (!nonLeapCentury.ok) assert.equal(nonLeapCentury.reason, "invalid-config");
+
+  const quadCentury = resolveDailyNotePath(date(2000, 2, 29), DEFAULT_DAILY_NOTE_CONFIGURATION);
+  assert.equal(quadCentury.ok, true);
+  if (quadCentury.ok) assert.equal(quadCentury.path, "2000-02-29.md");
+
+  for (const format of ["YYYY-MMMM-DD", "YYYY-MMM-DD", "YYYY-DDDD-MM", "YYYYY-MM-DD"]) {
+    const res = resolveDailyNotePath(date(2026, 8, 28), { folder: "", format });
+    assert.equal(res.ok, false, format);
+    if (!res.ok) assert.equal(res.reason, "invalid-config", format);
+  }
+});

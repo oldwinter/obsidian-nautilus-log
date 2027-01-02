@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  clearJournalParseCache,
   extractInnerTrackSpansFromJournal,
   parseJournalDocument,
+  parseJournalDocumentCached,
 } from "../../../src/workspace/journal-parser.ts";
 
 test("parseJournalDocument parses frontmatter, headings, fixed events, nested subtasks, structured AI children, and ignores code fences", () => {
@@ -140,4 +142,26 @@ test("parseJournalDocument surfaces HITLIMIT, 🤖 auto-record, folded timing me
   assert.equal(autoOnly.title, "自动记录的普通任务");
   assert.equal(autoOnly.isAiLinked, true);
   assert.equal(autoOnly.tokens, undefined);
+});
+
+test("parseJournalDocumentCached keys by path+markdown, handles line-0 BOM without frontmatter, and retains spans crossing dayCutoffHour", () => {
+  clearJournalParseCache();
+  const sharedTemplate = "- DOING Shared template task @claude ^shared-1\n";
+  const doc1 = parseJournalDocumentCached("2026-12-01.md", sharedTemplate);
+  const doc2 = parseJournalDocumentCached("2026-12-02.md", sharedTemplate);
+  assert.equal(doc1.path, "2026-12-01.md");
+  assert.equal(doc2.path, "2026-12-02.md");
+  assert.equal(doc2.tasks[0]!.path, "2026-12-02.md");
+
+  // Line-0 BOM without frontmatter must not drop the first task
+  const bomDoc = parseJournalDocument("2026-12-03.md", "\uFEFF- TODO [#A] First BOM task ^bom-1\n- TODO Second ^bom-2\n");
+  assert.equal(bomDoc.tasks.length, 2);
+  assert.equal(bomDoc.tasks[0]!.title, "First BOM task");
+
+  // Time range crossing dayCutoffHour (03:50-04:10 with cutoffHour=4) retains inner span up to day end
+  const crossCutoff = parseJournalDocument("2026-12-04.md", "- DONE 03:50-04:10 Late run @claude ^cc-1\n");
+  const spans = extractInnerTrackSpansFromJournal(crossCutoff, 4);
+  assert.equal(spans.length, 1);
+  assert.equal(spans[0]!.startMinutes, 27 * 60 + 50);
+  assert.equal(spans[0]!.endMinutes, 28 * 60);
 });

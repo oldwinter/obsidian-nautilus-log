@@ -26,14 +26,46 @@ const PRIVATE_FRONTMATTER_RE =
   /^[ \t]*private[ \t]*:[ \t]*(?:true|"true"|'true')(?=[ \t]*(?:#.*)?$)/im;
 const PRIVATE_PATH_SEGMENT_RE = /(?:^|\/)private\//i;
 const PRIVATE_TAG_VALUE_RE = /^#?private(?:\/.+)?$/i;
-const PRIVATE_TAG_RE = /(?:^|[\s,(（])#private(?:\/[^\s,.)），。；;]+)?(?=$|[\s,.)），。；;])/i;
+const PRIVATE_TAG_RE = /(?:^|[\s,(（*_~=`"'\[])#private(?:\/[^\s,.)），。；;*_~=!?:、`"'\]>]+)?(?=$|[\s,.)），。；;*_~=!?:、`"'\]>])/i;
 const PRIVATE_BLOCK_MARKER_RE = /<!--\s*(?:private|spiral-day:private|encrypted)\s*-->|%%[ \t]*private[ \t]*%%/i;
 const AI_CHILD_MARKER_RE =
   /^[ \t]*[-+*][ \t]+(?:🔗|❓|✍️|⬆️|🤖|⏱|…[ \t]+已折叠|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳][ \t]|#[0-9]{1,4}[ \t])/;
 
+function stripInlineCodeSpans(line: string): string {
+  if (!line.includes("`")) return line;
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== "`") {
+      out += line[i]!;
+      i += 1;
+      continue;
+    }
+    let tickEnd = i;
+    while (tickEnd < line.length && line[tickEnd] === "`") tickEnd += 1;
+    const tickCount = tickEnd - i;
+    const delim = "`".repeat(tickCount);
+    let close = line.indexOf(delim, tickEnd);
+    while (close >= 0) {
+      const beforeOk = line[close - 1] !== "`";
+      const afterOk = line[close + tickCount] !== "`";
+      if (beforeOk && afterOk) break;
+      close = line.indexOf(delim, close + 1);
+    }
+    if (close >= 0) {
+      out += " ";
+      i = close + tickCount;
+    } else {
+      out += delim;
+      i = tickEnd;
+    }
+  }
+  return out;
+}
+
 export function isPrivateLine(line: string): boolean {
   if (PRIVATE_BLOCK_MARKER_RE.test(line)) return true;
-  const withoutInlineCode = line.replace(/`[^`]*`/g, " ");
+  const withoutInlineCode = stripInlineCodeSpans(line);
   return PRIVATE_TAG_RE.test(withoutInlineCode);
 }
 
@@ -88,14 +120,40 @@ function hasPrivateFrontmatterTag(frontmatter: string): boolean {
 
   const lines = frontmatter.split(/\r?\n/);
   let inTagsList = false;
+  let inFlowTagsList = false;
   for (const line of lines) {
     const trimmed = line.trim();
+    if (inFlowTagsList) {
+      const closeIdx = trimmed.indexOf("]");
+      const segment = closeIdx >= 0 ? trimmed.slice(0, closeIdx) : trimmed;
+      if (
+        segment
+          .split(",")
+          .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
+          .some((token) => PRIVATE_TAG_VALUE_RE.test(token))
+      ) {
+        return true;
+      }
+      if (closeIdx >= 0) inFlowTagsList = false;
+      continue;
+    }
     if (!inTagsList) {
       const inlineMatch = /^tags?[ \t]*:[ \t]*(.*)$/i.exec(trimmed);
       if (inlineMatch) {
         const rest = (inlineMatch[1] ?? "").trim();
         if (inlineYamlTagsHasPrivate(rest)) return true;
-        if (rest === "" || rest.startsWith("#")) {
+        if (rest.startsWith("[") && !rest.includes("]")) {
+          const initialSegment = rest.slice(1);
+          if (
+            initialSegment
+              .split(",")
+              .map((part) => part.trim().replace(/^["']|["']$/g, "").trim())
+              .some((token) => PRIVATE_TAG_VALUE_RE.test(token))
+          ) {
+            return true;
+          }
+          inFlowTagsList = true;
+        } else if (rest === "" || rest.startsWith("#")) {
           inTagsList = true;
         }
       }
@@ -114,7 +172,8 @@ function hasPrivateFrontmatterTag(frontmatter: string): boolean {
       if (inlineMatch) {
         const rest = (inlineMatch[1] ?? "").trim();
         if (inlineYamlTagsHasPrivate(rest)) return true;
-        if (rest === "" || rest.startsWith("#")) inTagsList = true;
+        if (rest.startsWith("[") && !rest.includes("]")) inFlowTagsList = true;
+        else if (rest === "" || rest.startsWith("#")) inTagsList = true;
       }
     }
   }
@@ -128,6 +187,7 @@ function globToRegExp(glob: string): RegExp {
   const escaped = glob
     .trim()
     .replaceAll("\\", "/")
+    .replace(/^\/+/, "")
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replaceAll("**/", GLOBSTAR_SLASH_TOKEN)
     .replaceAll("**", GLOBSTAR_TOKEN)
@@ -218,7 +278,7 @@ export function isPrivateNote(
     if (isLineInRanges(i, closedFences)) continue;
     const line = lines[i]!;
     if (!PRIVATE_TAG_SUBSTR_RE.test(line)) continue;
-    const withoutInlineCode = line.includes("`") ? line.replace(/`[^`]*`/g, " ") : line;
+    const withoutInlineCode = stripInlineCodeSpans(line);
     if (PRIVATE_TAG_RE.test(withoutInlineCode)) return true;
   }
   return false;

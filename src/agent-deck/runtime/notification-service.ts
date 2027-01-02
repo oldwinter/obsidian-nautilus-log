@@ -353,7 +353,11 @@ export class NotificationService {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    for (const handle of this.#liveHandles) handle.close();
+    for (const handle of this.#liveHandles) {
+      handle.onclick = null;
+      handle.onclose = null;
+      handle.close();
+    }
     this.#liveHandles.clear();
     this.#dedupKeys.clear();
     this.#previousStatuses.clear();

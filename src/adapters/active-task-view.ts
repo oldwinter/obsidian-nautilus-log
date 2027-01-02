@@ -51,6 +51,7 @@ export class SpiralDayActiveTaskView extends ItemView {
   #timer: number | undefined;
   #snapshot: ExecutionApplicationSnapshot;
   #clockOutPending = false;
+  #openGeneration = 0;
 
   constructor(leaf: WorkspaceLeaf, dependencies: ActiveTaskViewDependencies) {
     super(leaf);
@@ -88,6 +89,8 @@ export class SpiralDayActiveTaskView extends ItemView {
   }
 
   #teardown(): void {
+    this.#openGeneration += 1;
+    this.#clockOutPending = false;
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
     this.#unsubscribeLocale?.();
@@ -105,7 +108,7 @@ export class SpiralDayActiveTaskView extends ItemView {
   }
 
   #syncTimer(): void {
-    const needsTick = this.#snapshot.focused !== null;
+    const needsTick = this.#snapshot.focused !== undefined;
     if (needsTick && this.#timer === undefined) {
       this.#timer = this.contentEl.ownerDocument.defaultView?.setInterval(() => this.#tick(), 1_000);
     } else if (!needsTick) {
@@ -145,6 +148,7 @@ export class SpiralDayActiveTaskView extends ItemView {
 
   #clockOut(): void {
     if (this.#clockOutPending || this.#snapshot.writeBlocked || !this.#snapshot.focused) return;
+    const generation = this.#openGeneration;
     this.#clockOutPending = true;
     const button = this.contentEl.querySelector<HTMLButtonElement>(".spiral-day-active-task__clock-out");
     if (button) {
@@ -154,6 +158,7 @@ export class SpiralDayActiveTaskView extends ItemView {
     void Promise.resolve().then(() => this.#dependencies.clockOut()).catch((error: unknown) => {
       this.#dependencies.onError?.(error);
     }).finally(() => {
+      if (this.#openGeneration !== generation) return;
       this.#clockOutPending = false;
       const current = this.contentEl.querySelector<HTMLButtonElement>(".spiral-day-active-task__clock-out");
       if (!current) return;

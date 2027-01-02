@@ -62,6 +62,7 @@ interface ListNode {
 }
 
 const LIST_ITEM = /^([ \t]*)([-+*])([ \t]+)(.*)$/;
+const ORDERED_LIST_ITEM = /^([ \t]*)([0-9]{1,9}[.)])([ \t]+)(.*)$/;
 const CHECKBOX = /^\[[^\]]\](?:[ \t]+|$)/;
 const DRAWER_TEXT = /^logbook:{1,2}$/i;
 
@@ -105,12 +106,14 @@ function semanticBounds(line: PhysicalLine, prefixLength: number): {
   return { fromOffset, toOffset, text: line.content.slice(prefixLength + leading, line.content.length - trailing) };
 }
 
-function fenceMarker(content: string): {
+function fenceMarker(content: string, allowListPrefix: boolean): {
   readonly marker: "`" | "~";
   readonly length: number;
   readonly remainder: string;
 } | undefined {
-  const match = /^[ \t]*(?:[-+*][ \t]+)?(`{3,}|~{3,})(.*)$/.exec(content);
+  const match = allowListPrefix
+    ? /^[ \t]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$/.exec(content)
+    : /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(content);
   if (!match) return undefined;
   const run = match[1]!;
   return { marker: run[0] as "`" | "~", length: run.length, remainder: match[2]! };
@@ -162,18 +165,19 @@ export function readLogbook(
     const line = lines[index]!;
     const lineIndent = indentationWidth(/^([ \t]*)/.exec(line.content)![1]!);
     const blank = /^[ \t]*$/.test(line.content);
-    const marker = fenceMarker(line.content);
     if (fence) {
+      const closingMarker = fenceMarker(line.content, false);
       if (
-        marker
-        && marker.marker === fence.marker
-        && marker.length >= fence.length
-        && /^[ \t]*$/.test(marker.remainder)
+        closingMarker
+        && closingMarker.marker === fence.marker
+        && closingMarker.length >= fence.length
+        && /^[ \t]*$/.test(closingMarker.remainder)
       ) {
         fence = undefined;
       }
       continue;
     }
+    const marker = fenceMarker(line.content, true);
     if (htmlBlock) {
       if (htmlBlock.endsOnBlank && /^[ \t]*$/.test(line.content)) htmlBlock = undefined;
       else if (htmlBlock.closePattern?.test(line.content)) htmlBlock = undefined;
@@ -194,7 +198,10 @@ export function readLogbook(
     }
 
     const match = LIST_ITEM.exec(line.content);
-    while (stack.length > 0 && lineIndent < stack[stack.length - 1]!.contentIndent) stack.pop();
+    const orderedMatch = match ? null : ORDERED_LIST_ITEM.exec(line.content);
+    // Never pop stack[0] (the owner Plan Item) while scanning lines inside its own item span:
+    // lazy continuation lines at column 0 belong to the owner and must not blind subsequent LOGBOOK drawers.
+    while (stack.length > 1 && lineIndent < stack[stack.length - 1]!.contentIndent) stack.pop();
     const parent = stack[stack.length - 1];
     if (separatedByBlank && parent && lineIndent >= parent.contentIndent + 4) {
       indentedCodeAt = parent.contentIndent + 4;
@@ -216,6 +223,16 @@ export function readLogbook(
         };
       }
       separatedByBlank = false;
+      continue;
+    }
+
+    if (orderedMatch) {
+      separatedByBlank = false;
+      stack.push({
+        indent: indentationWidth(orderedMatch[1]!),
+        contentIndent: indentationWidth(orderedMatch[1]! + orderedMatch[2]! + orderedMatch[3]!),
+        kind: "other",
+      });
       continue;
     }
 

@@ -139,7 +139,17 @@ export class TriPaneCoordinator {
   }
 
   #scheduleFlush(event: TriPaneSyncEvent): void {
-    this.#pendingEvent = event;
+    if (
+      this.#pendingEvent?.reason === "journal-mutated"
+      && event.reason === "sessions-updated"
+    ) {
+      this.#pendingEvent = Object.freeze({
+        ...this.#pendingEvent,
+        timestampEpochMs: event.timestampEpochMs,
+      });
+    } else {
+      this.#pendingEvent = event;
+    }
     if (this.#debounceMs === 0) {
       this.flushNow();
       return;

@@ -364,3 +364,25 @@ test("malformed and potential running CLOCKs diagnose without fabricating Actual
   assert.equal(projection.rows[0]?.potentialRunning, true);
   assert.deepEqual(projection.diagnostics, { malformedClocks: 1, potentialRunningClocks: 1 });
 });
+
+test("running CLOCK from previous day at exact midnight boundary is not live on next day", () => {
+  const open = task("midnight-boundary");
+  const bounds = day();
+  const yesterdayClock = running(open.ownerId!, bounds.startEpochMilliseconds - HOUR);
+  const atMidnight = projectReview({
+    tasks: [open],
+    clocks: [yesterdayClock],
+    day: bounds,
+    nowEpochMilliseconds: bounds.startEpochMilliseconds,
+  });
+  assert.equal(atMidnight.rows[0]?.state, "not-started");
+  assert.equal(atMidnight.rows[0]?.actualMilliseconds, 0);
+
+  const startedAtMidnight = projectReview({
+    tasks: [open],
+    clocks: [running(open.ownerId!, bounds.startEpochMilliseconds)],
+    day: bounds,
+    nowEpochMilliseconds: bounds.startEpochMilliseconds,
+  });
+  assert.equal(startedAtMidnight.rows[0]?.state, "live");
+});

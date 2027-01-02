@@ -257,3 +257,53 @@ test("LOGBOOK matching is case-insensitive, checkbox-free, exact, and duplicate-
   assert.equal(result.clocks.every((clock) =>
     clock.parsed.kind === "malformed" && clock.parsed.potentialRunning), true);
 });
+
+test("displayed duration rejects minutes >= 60, lazy continuation preserves LOGBOOK, and ordered/bullet-fenced drawers are ignored", () => {
+  const invalidMinuteDuration = parseClockText(
+    `CLOCK: [2026-08-28 Fri 08:00:00.000 +00:00]--[2026-08-28 Fri 09:00:00.000 +00:00] => 0:60 ^${CLOCK_ID}`,
+  );
+  assert.equal(invalidMinuteDuration.kind, "malformed");
+  if (invalidMinuteDuration.kind === "malformed") {
+    assert.equal(invalidMinuteDuration.potentialRunning, false);
+    assert.equal(invalidMinuteDuration.diagnostics[0]?.code, "invalid-clock-syntax");
+  }
+
+  // Lazy continuation at column 0 must NOT pop the owner node and blind its LOGBOOK drawer
+  const withLazy = [
+    `- [ ] Owner ^${PLAN_ID}`,
+    "lazy continuation line at column zero",
+    "  - LOGBOOK::",
+    `    - CLOCK: [2026-08-28 Fri 09:15:42.137 +08:00] ^${CLOCK_ID}`,
+  ].join("\n");
+  const lazyResult = readLogbook(withLazy, {
+    path: "Daily/2026-08-28.md",
+    itemFromOffset: 0,
+    itemToOffset: withLazy.length,
+    ownerId: PLAN_ID,
+  });
+  assert.equal(lazyResult.kind, "accepted");
+  assert.equal(lazyResult.drawers.length, 1);
+  assert.equal(lazyResult.clocks.length, 1);
+
+  // Ordered-list nested LOGBOOK and bullet-prefixed closing fence inside code block must be ignored
+  const nestedAndFenced = [
+    `- [ ] Owner ^${PLAN_ID}`,
+    "  1. Ordered step",
+    "     - LOGBOOK::",
+    `       - CLOCK: [2026-08-28 Fri 07:00:00.000 +08:00] ^${CLOCK_ID}`,
+    "  ```md",
+    "  - ```",
+    "  - LOGBOOK::",
+    `    - CLOCK: [2026-08-28 Fri 08:00:00.000 +08:00] ^${CLOCK_ID}`,
+    "  ```",
+  ].join("\n");
+  const ignoredResult = readLogbook(nestedAndFenced, {
+    path: "Daily/2026-08-28.md",
+    itemFromOffset: 0,
+    itemToOffset: nestedAndFenced.length,
+    ownerId: PLAN_ID,
+  });
+  assert.equal(ignoredResult.kind, "none");
+  assert.equal(ignoredResult.drawers.length, 0);
+  assert.equal(ignoredResult.clocks.length, 0);
+});

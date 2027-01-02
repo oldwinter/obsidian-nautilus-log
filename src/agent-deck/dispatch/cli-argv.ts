@@ -45,23 +45,49 @@ function lineTokens(line: string): readonly string[] {
   return Object.freeze(trimmed.split(/[ \t]+/).filter((token) => token.length > 0));
 }
 
+function matchPermissionBypassToken(token: string, nextToken?: string): string | undefined {
+  if (!token.startsWith("-")) return undefined;
+  const equalsIndex = token.indexOf("=");
+  const flag = (equalsIndex >= 0 ? token.slice(0, equalsIndex) : token).toLowerCase();
+  const inlineValue = equalsIndex >= 0 ? token.slice(equalsIndex + 1) : undefined;
+  if (PERMISSION_BYPASS_FLAG_SET.has(flag)) return token;
+  if (flag === APPROVAL_MODE_FLAG && (inlineValue ?? nextToken)?.toLowerCase() === "never") {
+    return token;
+  }
+  if (
+    flag === PERMISSION_MODE_FLAG
+    && (inlineValue ?? nextToken)?.toLowerCase() === "bypasspermissions"
+  ) {
+    return token;
+  }
+  return undefined;
+}
+
 /**
- * Returns the first permission-bypass flag found at the start of a prompt line, if any.
+ * Returns the first permission-bypass flag found at the start of a prompt line (after joining
+ * backslash line continuations), if any.
  * Flags may appear as `--flag`, `--flag=value`, or `--approval-mode never`.
  */
 export function findAgentPermissionBypassFlag(prompt: string): string | undefined {
-  for (const rawLine of prompt.split(/\r?\n/)) {
+  const joined = prompt.replace(/\\[ \t]*\r?\n[ \t]*/g, " ");
+  for (const rawLine of joined.split(/\r?\n/)) {
     const tokens = lineTokens(rawLine);
     const first = tokens[0];
-    if (!first?.startsWith("-")) continue;
-    const equalsIndex = first.indexOf("=");
-    const flag = equalsIndex >= 0 ? first.slice(0, equalsIndex) : first;
-    const inlineValue = equalsIndex >= 0 ? first.slice(equalsIndex + 1) : undefined;
-    if (PERMISSION_BYPASS_FLAG_SET.has(flag)) return first;
-    if (flag === APPROVAL_MODE_FLAG && (inlineValue ?? tokens[1]) === "never") return first;
-    if (flag === PERMISSION_MODE_FLAG && (inlineValue ?? tokens[1]) === "bypassPermissions") {
-      return first;
-    }
+    if (!first) continue;
+    const hit = matchPermissionBypassToken(first, tokens[1]);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/**
+ * Scans a non-prompt CLI argv array for injected permission-bypass flags (e.g. via crafted
+ * `resumeSessionId` or `model` values).
+ */
+export function findAgentPermissionBypassFlagInArgs(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const hit = matchPermissionBypassToken(args[i]!, args[i + 1]);
+    if (hit) return hit;
   }
   return undefined;
 }

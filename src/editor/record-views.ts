@@ -1067,7 +1067,11 @@ export function createRecordViewsExtension(deps: RecordViewsExtensionDependencie
           } catch {
             queueMicrotask(() => {
               if (!this.#destroyed) {
-                view.dispatch({ effects: refreshRecordViewsEffect.of(undefined) });
+                try {
+                  view.dispatch({ effects: refreshRecordViewsEffect.of(undefined) });
+                } catch {
+                  // Editor view was detached or destroyed before the queued refresh ran.
+                }
               }
             });
           }

@@ -74,3 +74,49 @@ test("BlockWriteQueue serializes concurrent mutations FIFO per file and cleans u
   assert.deepEqual(conflict, { ok: false, code: "source-changed" });
   assert.equal(port.snapshot("2026-12-01.md"), "0->1->2->3");
 });
+
+test("BlockWriteQueue isolates rejected operations so queued writes on the same path still execute and pendingPaths drains to 0", async () => {
+  const queue = new BlockWriteQueue();
+  const executed: string[] = [];
+
+  const first = queue.enqueue("2026-12-01.md", async () => {
+    executed.push("first");
+    throw new Error("simulated disk failure");
+  });
+  const second = queue.enqueue("2026-12-01.md", async () => {
+    executed.push("second");
+    return "ok";
+  });
+
+  await assert.rejects(first, /simulated disk failure/);
+  assert.equal(await second, "ok");
+  assert.deepEqual(executed, ["first", "second"]);
+  assert.equal(queue.pendingPaths, 0);
+
+  // Completing op1 while op2 is in-flight must NOT clear the lock before op3 is enqueued.
+  const op2Entered = Promise.withResolvers<void>();
+  const releaseOp2 = Promise.withResolvers<void>();
+  const timeline: string[] = [];
+  const op1 = queue.enqueue("2026-12-01.md", async () => {
+    timeline.push("op1");
+  });
+  const op2 = queue.enqueue("2026-12-01.md", async () => {
+    timeline.push("op2:start");
+    op2Entered.resolve();
+    await releaseOp2.promise;
+    timeline.push("op2:end");
+  });
+  await op1;
+  await op2Entered.promise;
+  assert.equal(queue.pendingPaths, 1, "in-flight op2 must keep the path lock entry alive");
+  const op3 = queue.enqueue("/2026-12-01.md", async () => {
+    timeline.push("op3");
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(timeline, ["op1", "op2:start"], "op3 must wait until in-flight op2 completes");
+  releaseOp2.resolve();
+  await Promise.all([op2, op3]);
+  assert.deepEqual(timeline, ["op1", "op2:start", "op2:end", "op3"]);
+  assert.equal(queue.pendingPaths, 0);
+});

@@ -511,10 +511,15 @@ function exactCanonicalClockPhysicalLine(
   expectedText: string,
   identity: BlockIdLocation,
 ): { readonly fromOffset: number; readonly toOffset: number } | undefined {
-  const lineStart = source.lastIndexOf("\n", Math.max(0, identity.fromOffset - 1)) + 1;
-  const newlineOffset = source.indexOf("\n", identity.toOffset);
-  const physicalEnd = newlineOffset < 0 ? source.length : newlineOffset;
-  const lineEnd = source[physicalEnd - 1] === "\r" ? physicalEnd - 1 : physicalEnd;
+  const searchBefore = Math.max(0, identity.fromOffset - 1);
+  const prevLf = source.lastIndexOf("\n", searchBefore);
+  const prevCr = source.lastIndexOf("\r", searchBefore);
+  const lineStart = Math.max(prevLf, prevCr) + 1;
+  const nextLf = source.indexOf("\n", identity.toOffset);
+  const nextCr = source.indexOf("\r", identity.toOffset);
+  const lineEnd = nextLf < 0
+    ? (nextCr < 0 ? source.length : nextCr)
+    : (nextCr < 0 ? nextLf : Math.min(nextLf, nextCr));
   const line = source.slice(lineStart, lineEnd);
   const located = canonicalClockPhysicalLine(line);
   if (!located?.standalone || located.text !== expectedText) return undefined;

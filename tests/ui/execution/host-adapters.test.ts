@@ -4,6 +4,7 @@ import { MarkdownView, TFile } from "obsidian";
 
 import {
   ACTIVE_TASK_VIEW_TYPE,
+  SpiralDayActiveTaskView,
   openActiveTaskView,
 } from "../../../src/adapters/active-task-view";
 import { createLoadedMarkdownEditorResolver } from "../../../src/adapters/editor-buffer";
@@ -344,4 +345,92 @@ test("source navigation disposal during openFile prevents reveal and focus", asy
   assert.deepEqual(await opening, { kind: "unavailable", code: "navigation-disposed" });
   assert.equal(reveals, 0);
   assert.equal(focuses, 0);
+});
+
+test("SpiralDayActiveTaskView starts no 1s interval while idle and clears interval on transition to idle or close", async () => {
+  let nextHandle = 1;
+  const activeTimers = new Set<number>();
+  const ownerWindow = {
+    setInterval() {
+      const id = nextHandle++;
+      activeTimers.add(id);
+      return id;
+    },
+    clearInterval(id: number) {
+      activeTimers.delete(id);
+    },
+  };
+  const makeEl = (): Record<string, unknown> => ({
+    className: "",
+    textContent: "",
+    title: "",
+    disabled: false,
+    dataset: {},
+    classList: { add() {}, remove() {} },
+    ownerDocument: {
+      defaultView: ownerWindow,
+      createElement: () => makeEl(),
+    },
+    append() {},
+    replaceChildren() {},
+    setAttribute() {},
+    addEventListener() {},
+    querySelector: () => null,
+  });
+
+  type Listener = (snap: unknown) => void;
+  let listener: Listener | undefined;
+  const idleSnap = {
+    status: "ready",
+    focused: undefined,
+    execution: { kind: "idle" },
+    standalonePomoStartEpochMs: null,
+    pomoThresholdMinutes: 25,
+    writeBlocked: false,
+  };
+  const activeSnap = {
+    ...idleSnap,
+    execution: { kind: "active", ownerId: "task-1", startEpochMs: 0, elapsedMs: 0, taskPomoStartEpochMs: null },
+    focused: {
+      ownerId: "task-1",
+      path: "Daily/2026-08-29.md",
+      sourceOrder: 0,
+      label: "Active task",
+      clock: {
+        path: "Daily/2026-08-29.md",
+        ownerId: "task-1",
+        clockId: "c1",
+        fromOffset: 0,
+        startEpochMs: 0,
+        targetKey: "c1",
+      },
+    },
+  };
+  const view = new SpiralDayActiveTaskView({} as never, {
+    subscribe: (fn) => {
+      listener = fn as Listener;
+      return () => { listener = undefined; };
+    },
+    snapshot: () => idleSnap as never,
+    now: () => 0,
+    messages: { t: (_ns: string, key: string) => key } as never,
+    openSource: () => undefined,
+    copyLink: () => ({ ok: true } as never),
+    clockOut: () => undefined,
+  });
+  Object.defineProperty(view, "contentEl", { value: makeEl(), configurable: true });
+
+  await (view as unknown as { onOpen(): Promise<void> }).onOpen();
+  assert.equal(activeTimers.size, 0, "idle ActiveTaskView must not allocate a permanent 1s interval");
+
+  listener?.(activeSnap);
+  assert.equal(activeTimers.size, 1, "focused ActiveTaskView allocates exactly one 1s interval");
+
+  listener?.(idleSnap);
+  assert.equal(activeTimers.size, 0, "returning to idle clears the 1s interval");
+
+  listener?.(activeSnap);
+  assert.equal(activeTimers.size, 1);
+  await (view as unknown as { onClose(): Promise<void> }).onClose();
+  assert.equal(activeTimers.size, 0, "onClose clears active interval");
 });

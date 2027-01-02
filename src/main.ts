@@ -178,6 +178,7 @@ import {
   type KanbanMessages,
 } from "./editor/fractal-kanban";
 import {
+  closeActiveStatusMenu,
   createInlineWidgetsExtension,
   createInlineWidgetsPostProcessor,
   refreshInlineWidgetsEffect,
@@ -480,6 +481,7 @@ export default class SpiralDayPlugin extends Plugin {
       editorForPath: editorResolver.editorForPath,
     });
     const hostDailyNote = await readHostDailyNoteConfiguration(this.app);
+    if (this.#stopping) return;
     this.#hostDailyNote = hostDailyNote;
     this.#pluginData = new PluginDataStore({
       load: () => this.loadData(),
@@ -499,6 +501,10 @@ export default class SpiralDayPlugin extends Plugin {
       clock: this.#clock,
     });
     await this.#projectionRuntime.start();
+    if (this.#stopping) {
+      await this.#projectionRuntime.stop().catch(() => undefined);
+      return;
+    }
     this.#messages = createMessages({
       locale: this.#pluginData.data.settings.language,
       namespaces: { execution: executionNamespace },
@@ -1383,6 +1389,7 @@ export default class SpiralDayPlugin extends Plugin {
       });
     }
 
+    if (this.#stopping) return;
     if (this.#pluginData.data.settings.executionEnabled) {
       await this.#activateExecution(true);
     } else {
@@ -1393,6 +1400,9 @@ export default class SpiralDayPlugin extends Plugin {
   override onunload(): void {
     if (this.#stopping) return;
     this.#stopping = true;
+    closeActiveStatusMenu();
+    this.#plannerRibbon = undefined;
+    this.#agentDeckRibbon = undefined;
     this.#clearPomodoroTimer();
     this.#clearHistoryRefreshTimer();
     this.#reviewListenersCount = 0;

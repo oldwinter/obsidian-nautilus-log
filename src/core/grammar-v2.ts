@@ -687,7 +687,11 @@ function isAsciiWhitespaceCode(code: number): boolean {
 /**
  * Replaces the first whole-whitespace-delimited occurrence of `token` in `text` without compiling a `new RegExp`.
  */
-function removeWholeWhitespaceToken(text: string, token: string): string {
+function removeWholeWhitespaceToken(
+  text: string,
+  token: string,
+  allowTrailingPunctuation = false,
+): string {
   const tokenLen = token.length;
   if (tokenLen === 0) return text;
   let from = 0;
@@ -696,9 +700,13 @@ function removeWholeWhitespaceToken(text: string, token: string): string {
     if (idx < 0) return text;
     const beforeOk = idx === 0 || isAsciiWhitespaceCode(text.charCodeAt(idx - 1));
     const afterIdx = idx + tokenLen;
-    const afterOk = afterIdx === text.length || isAsciiWhitespaceCode(text.charCodeAt(afterIdx));
+    const afterChar = afterIdx < text.length ? text[afterIdx] : undefined;
+    const afterOk =
+      afterIdx === text.length
+      || isAsciiWhitespaceCode(text.charCodeAt(afterIdx))
+      || (allowTrailingPunctuation && afterChar !== undefined && ".,，。；;".includes(afterChar));
     if (beforeOk && afterOk) {
-      return text.slice(0, idx) + text.slice(afterIdx);
+      return `${text.slice(0, idx)} ${text.slice(afterIdx)}`;
     }
     from = idx + 1;
   }
@@ -800,19 +808,21 @@ export function parseV2ListLine(line: string): ParsedV2TaskHeader | undefined {
         })
       : undefined;
   const inlineProgress =
-    cursor.includes("%") || cursor.includes("/") ? parseInlineProgress(cursor) : undefined;
+    cursor.includes("%") || cursor.includes("/") || cursor.includes("半")
+      ? parseInlineProgress(cursor)
+      : undefined;
   const mention = parseAgentMention(cursor);
   const { projectLinks, skillLinks } = parseWikiLinks(cursor);
 
   // Build clean display title (preserving semantic text, removing owned prefix/range/duration/priority/mention)
   let title = cursor;
   if (priority) title = title.replace(/(?:^|\s)\[#[ABCabc]\](?=\s|$)/, " ");
-  if (timeRange) title = title.replace(timeRange.rawText, " ");
+  if (timeRange) title = removeWholeWhitespaceToken(title, timeRange.rawText);
   else if (leadingClock) title = removeWholeWhitespaceToken(title, leadingClock.rawText);
   if (duration) title = removeWholeWhitespaceToken(title, duration.rawText);
-  if (mention) title = title.replace(mention.rawText, " ");
+  if (mention) title = removeWholeWhitespaceToken(title, mention.rawText, true);
   if (inlineProgress && !inlineProgress.manual) {
-    title = title.replace(inlineProgress.rawText, " ");
+    title = removeWholeWhitespaceToken(title, inlineProgress.rawText);
   }
   if (status) {
     const trimmedLeading = title.trimStart();

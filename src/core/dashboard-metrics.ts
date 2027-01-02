@@ -130,15 +130,26 @@ function formatCalendarDateKey(day: CalendarDayTuple): string {
   return `${String(day.year).padStart(4, "0")}-${String(day.month).padStart(2, "0")}-${String(day.day).padStart(2, "0")}`;
 }
 
+function isCalendarLeapYear(year: number): boolean {
+  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+function calendarDaysInMonth(year: number, month: number): number {
+  if (month === 2) return isCalendarLeapYear(year) ? 29 : 28;
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
 function parseCalendarDateKey(dateKey?: string): CalendarDayTuple | undefined {
   if (!dateKey) return undefined;
   const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(dateKey.trim());
   if (!match) return undefined;
-  return Object.freeze({
-    year: Number.parseInt(match[1]!, 10),
-    month: Number.parseInt(match[2]!, 10),
-    day: Number.parseInt(match[3]!, 10),
-  });
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > calendarDaysInMonth(year, month)) {
+    return undefined;
+  }
+  return Object.freeze({ year, month, day });
 }
 
 function shiftCalendarDay(base: CalendarDayTuple, deltaDays: number): CalendarDayTuple {
@@ -291,33 +302,64 @@ export function buildCollaborationDashboard(
   const startDateKey = daySlots[0]!.dateKey;
   const endDateKey = daySlots[daySlots.length - 1]!.dateKey;
 
-  const filtered = allSessions.filter((s) => {
-    if (s.lastActiveAtEpochMs < rangeStartMs || s.startedAtEpochMs >= rangeEndMs) return false;
-    if (options.filterProvider && s.provider !== options.filterProvider) return false;
-    if (options.filterModel && (s.model?.trim() || unknownModelLabel) !== options.filterModel) return false;
-    return true;
-  });
-
-  // Precompute merged intervals once per session and bucket sessions onto overlapping DST-safe day slots.
+  // Precompute merged intervals once per session and bucket sessions strictly onto overlapping DST-safe day slots.
   const intervalCache = new Map<CollectedSession, readonly TimeRangeInterval[]>();
   const daySessionsBySlot: Array<CollectedSession[] | undefined> = new Array(daySlots.length);
   const sessionSlotRange = new Map<CollectedSession, readonly [number, number]>();
+  const filtered: CollectedSession[] = [];
 
-  for (let i = 0; i < filtered.length; i += 1) {
-    const s = filtered[i]!;
-    intervalCache.set(s, extractSessionIntervals(s));
-    const firstIdx = findFirstSlotIndex(daySlots, s.startedAtEpochMs);
-    const lastIdx = findLastSlotIndex(daySlots, s.lastActiveAtEpochMs);
-    if (firstIdx <= lastIdx) {
-      sessionSlotRange.set(s, [firstIdx, lastIdx]);
-      for (let slotIdx = firstIdx; slotIdx <= lastIdx; slotIdx += 1) {
+  for (let i = 0; i < allSessions.length; i += 1) {
+    const s = allSessions[i]!;
+    if (options.filterProvider && s.provider !== options.filterProvider) continue;
+    if (options.filterModel && (s.model?.trim() || unknownModelLabel) !== options.filterModel) continue;
+
+    const intervals = extractSessionIntervals(s);
+    intervalCache.set(s, intervals);
+
+    let minMatchedSlot = daySlots.length;
+    let maxMatchedSlot = -1;
+    if (intervals.length > 0) {
+      let lastAddedSlot = -1;
+      for (let ivIdx = 0; ivIdx < intervals.length; ivIdx += 1) {
+        const iv = intervals[ivIdx]!;
+        if (iv.endMs <= rangeStartMs || iv.startMs >= rangeEndMs) continue;
+        const firstIdx = findFirstSlotIndex(daySlots, iv.startMs);
+        const lastIdx = findLastSlotIndex(daySlots, iv.endMs - 1);
+        for (let slotIdx = firstIdx; slotIdx <= lastIdx; slotIdx += 1) {
+          const slot = daySlots[slotIdx]!;
+          if (Math.min(slot.dayEndEpochMs, iv.endMs) <= Math.max(slot.dayStartEpochMs, iv.startMs)) {
+            continue;
+          }
+          if (slotIdx > lastAddedSlot) {
+            let bucket = daySessionsBySlot[slotIdx];
+            if (!bucket) {
+              bucket = [];
+              daySessionsBySlot[slotIdx] = bucket;
+            }
+            bucket.push(s);
+            lastAddedSlot = slotIdx;
+          }
+          if (slotIdx < minMatchedSlot) minMatchedSlot = slotIdx;
+          if (slotIdx > maxMatchedSlot) maxMatchedSlot = slotIdx;
+        }
+      }
+    } else if (s.lastActiveAtEpochMs >= rangeStartMs && s.lastActiveAtEpochMs < rangeEndMs) {
+      const slotIdx = findFirstSlotIndex(daySlots, s.lastActiveAtEpochMs);
+      if (slotIdx < daySlots.length && daySlots[slotIdx]!.dayStartEpochMs <= s.lastActiveAtEpochMs) {
         let bucket = daySessionsBySlot[slotIdx];
         if (!bucket) {
           bucket = [];
           daySessionsBySlot[slotIdx] = bucket;
         }
         bucket.push(s);
+        minMatchedSlot = slotIdx;
+        maxMatchedSlot = slotIdx;
       }
+    }
+
+    if (minMatchedSlot <= maxMatchedSlot) {
+      filtered.push(s);
+      sessionSlotRange.set(s, [minMatchedSlot, maxMatchedSlot]);
     }
   }
 

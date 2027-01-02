@@ -24,7 +24,7 @@ function stopRuntimeEntry<TRuntime extends VaultRuntime>(
   if (entry.stop) return entry.stop;
   entry.stop = Promise.resolve()
     .then(() => entry.runtime.stop())
-    .then(() => {
+    .finally(() => {
       if (vaultRuntimes.get(vault) === entry) vaultRuntimes.delete(vault);
     });
   return entry.stop;
@@ -75,15 +75,18 @@ export async function acquireVaultRuntime<TRuntime extends VaultRuntime>(
     throw error;
   }
 
-  let released = false;
+  let releasePromise: Promise<void> | undefined;
   return Object.freeze({
     runtime: entry.runtime,
-    async release(): Promise<void> {
-      if (released) return;
-      released = true;
+    release(): Promise<void> {
+      if (releasePromise) return releasePromise;
       entry.owners -= 1;
-      if (entry.owners !== 0 || vaultRuntimes.get(vault) !== entry) return;
-      await stopRuntimeEntry(vault, entry);
+      if (entry.owners !== 0 || vaultRuntimes.get(vault) !== entry) {
+        releasePromise = Promise.resolve();
+        return releasePromise;
+      }
+      releasePromise = stopRuntimeEntry(vault, entry);
+      return releasePromise;
     },
   });
 }

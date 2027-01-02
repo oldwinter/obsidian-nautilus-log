@@ -253,6 +253,8 @@ export class MenubarBridge {
   #disposed = false;
   #lastSemanticSignature = "";
   #lastWriteEpochMs = 0;
+  #flushGeneration = 0;
+  #writeTail: Promise<void> = Promise.resolve();
 
   constructor(deps: MenubarBridgeDependencies) {
     this.#deps = deps;
@@ -286,10 +288,12 @@ export class MenubarBridge {
   ): Promise<boolean> {
     if (this.#disposed || !this.#deps.host.isDesktop || !this.#deps.isEnabled()) return false;
     this.#clearTimer();
+    const generation = ++this.#flushGeneration;
     const now = this.#deps.now ? this.#deps.now() : Date.now();
     const resolvedLines = new Map<string, number>();
     if (this.#deps.resolveLineNumber) {
       for (const s of snapshot.todaySessions) {
+        if (this.#disposed || generation !== this.#flushGeneration) return false;
         if (!s.boundNotePath) continue;
         const key = `${s.boundNotePath}#${s.boundBlockId ?? ""}`;
         if (resolvedLines.has(key)) continue;
@@ -301,6 +305,7 @@ export class MenubarBridge {
         }
       }
     }
+    if (this.#disposed || generation !== this.#flushGeneration) return false;
     const locale = this.#deps.getLocale?.();
     const payload = buildMenubarBridgePayload(snapshot, this.#deps.getVaultName(), now, {
       ...(locale ? { locale } : {}),
@@ -311,21 +316,30 @@ export class MenubarBridge {
     // older than 90 s as "Obsidian not running".
     const { updatedAt: _ignoredUpdatedAt, ...semanticBody } = payload;
     const semanticSignature = JSON.stringify(semanticBody);
-    const heartbeatDue =
-      this.#lastWriteEpochMs > 0 && now - this.#lastWriteEpochMs >= MENUBAR_HEARTBEAT_INTERVAL_MS;
-    if (!options.force && !heartbeatDue && semanticSignature === this.#lastSemanticSignature) return false;
     const json = `${JSON.stringify(payload, null, 2)}\n`;
-    const written = await this.#deps.host.writeTextAtomic(this.#statePath, json);
-    if (written) {
-      this.#lastSemanticSignature = semanticSignature;
-      this.#lastWriteEpochMs = now;
-    }
-    return written;
+
+    const operation = this.#writeTail.catch(() => undefined).then(async () => {
+      if (this.#disposed || generation !== this.#flushGeneration) return false;
+      const heartbeatDue =
+        this.#lastWriteEpochMs > 0 && now - this.#lastWriteEpochMs >= MENUBAR_HEARTBEAT_INTERVAL_MS;
+      if (!options.force && !heartbeatDue && semanticSignature === this.#lastSemanticSignature) {
+        return false;
+      }
+      const written = await this.#deps.host.writeTextAtomic(this.#statePath, json);
+      if (written && !this.#disposed && generation === this.#flushGeneration) {
+        this.#lastSemanticSignature = semanticSignature;
+        this.#lastWriteEpochMs = now;
+      }
+      return written;
+    });
+    this.#writeTail = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#flushGeneration += 1;
     this.#clearTimer();
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;

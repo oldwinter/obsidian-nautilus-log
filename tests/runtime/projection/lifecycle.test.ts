@@ -144,3 +144,41 @@ test("TC-OBS-LIFE-001-005 ten enable-disable cycles retain no runtime owner", as
   assert.equal(runtimes.length, 10);
   assert.ok(runtimes.every((runtime) => runtime.starts === 1 && runtime.stops === 1));
 });
+
+test("a rejected stop() cleans up the vault entry so subsequent acquisitions succeed, and concurrent releases await stop()", async () => {
+  const vault = {};
+  const stopStarted = Promise.withResolvers<void>();
+  const finishStop = Promise.withResolvers<void>();
+  let creates = 0;
+  const failingStop: VaultRuntime = {
+    async start() {},
+    async stop() {
+      stopStarted.resolve();
+      await finishStop.promise;
+      throw new Error("stop failed");
+    },
+  };
+  const replacement = new CountingRuntime();
+  const create = (): VaultRuntime => {
+    creates += 1;
+    return creates === 1 ? failingStop : replacement;
+  };
+
+  const firstLease = await acquireVaultRuntime(vault, create);
+  const r1 = firstLease.release();
+  const r2 = firstLease.release();
+  let r2Settled = false;
+  void r2.then(() => { r2Settled = true; }, () => { r2Settled = true; });
+  await stopStarted.promise;
+  await Promise.resolve();
+  assert.equal(r2Settled, false, "second concurrent release() must await the in-flight stop()");
+  finishStop.resolve();
+  await assert.rejects(r1, /stop failed/);
+  await assert.rejects(r2, /stop failed/);
+
+  const secondLease = await acquireVaultRuntime(vault, create);
+  assert.equal(creates, 2);
+  assert.equal(replacement.starts, 1);
+  await secondLease.release();
+  assert.equal(replacement.stops, 1);
+});

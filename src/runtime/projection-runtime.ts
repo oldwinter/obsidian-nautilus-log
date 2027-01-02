@@ -339,7 +339,7 @@ export class NautilusProjectionRuntime {
         this.#notifyConnection(record, entry.snapshot);
       }
       if (!entry.inFlight) this.#invalidateEntry(entry, "immediate");
-    } else {
+    } else if (!hasVisibleConnection(entry)) {
       entry.dirty = true;
     }
 
@@ -526,8 +526,12 @@ export class NautilusProjectionRuntime {
     const next = this.#entry(context);
     record.contextKey = next.key;
     next.connections.add(record);
-    next.dirty = true;
-    if (record.visible) this.#invalidateEntry(next, "immediate");
+    if (record.visible) {
+      next.dirty = true;
+      this.#invalidateEntry(next, "immediate");
+    } else if (!hasVisibleConnection(next)) {
+      next.dirty = true;
+    }
   }
 
   #detach(record: ConnectionRecord): void {
@@ -871,13 +875,16 @@ export class NautilusProjectionRuntime {
     this.#minuteTimer = this.#clock.setTimeout(() => {
       this.#minuteTimer = undefined;
       if (this.#state !== "ready") return;
-      const nextClockKey = this.#clockKey();
-      if (nextClockKey !== this.#lastClockKey) {
-        this.#lastClockKey = nextClockKey;
-        this.#clearCache();
-        for (const entry of this.#contexts.values()) this.#invalidateEntry(entry, "immediate");
+      try {
+        const nextClockKey = this.#clockKey();
+        if (nextClockKey !== this.#lastClockKey) {
+          this.#lastClockKey = nextClockKey;
+          this.#clearCache();
+          for (const entry of this.#contexts.values()) this.#invalidateEntry(entry, "immediate");
+        }
+      } finally {
+        this.#armMinuteTimer();
       }
-      this.#armMinuteTimer();
     }, delay);
   }
 }
